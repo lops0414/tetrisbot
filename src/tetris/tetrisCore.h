@@ -1524,38 +1524,6 @@ public:
 	}
 #endif
 
-	/*void repropagate(TreeNode* from) {
-		if (!from)
-			return;
-		context->is_repropating = true;
-		auto it = from;
-		for (std::unique_lock base(it->mtx); it; it = it->parent) {
-			if (it->children.empty()) {
-				break;
-			}
-			TreeNode* p = it->parent;
-			if (it != from) {
-				sort_children(it->children);
-			}
-			Evaluator::ValueEx improved = it->children.front()->props.evaluation + it->props.raw.reward;
-			for (auto c = it->children.begin() + 1; c != it->children.end(); ++c) {
-				auto every = (*c)->props.evaluation + it->props.raw.reward;
-				improved.improve(every);
-			}
-			if (it->props.evaluation != improved || it == from) {
-				std::unique_lock guard(p ? p->mtx : context->mtx);
-				it->props.evaluation = improved;
-				if (p) {
-					sort_children(p->children);
-				}
-				base = std::move(guard);
-			}
-			else {
-				break;
-			}
-		}
-	}*/
-
 	void repropagate(TreeNode* start, std::vector<TreeNode*>* subs = nullptr) {
 		//std::unique_lock guard(context->only_mtx);
 		if (!start)

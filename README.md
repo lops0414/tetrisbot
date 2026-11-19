@@ -78,7 +78,7 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 
 # 3) 运行
-.\build\bin\Release\bot_demo.exe
+.\bin\Release\bot_demo.exe
 
 # 4) 单元测试
 ctest --test-dir build -C Release --output-on-failure
@@ -108,12 +108,18 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DTETRIS_BUILD_TESTS=OFF -
 
 ### 产物位置
 
+可执行文件直接输出到**项目根的 `bin/`**（不再放进 `build/bin/`）；多配置生成器会自动
+加一层配置名，所以 Release 就是 `bin/Release/`。静态库仍留在构建树里（中间产物）。
+
 ```
 build/TetrisBot.slnx                      VS 解决方案（VS 2026 的 XML 解决方案格式）
-build/bin/Release/bot_demo.exe            主程序
-build/bin/Release/unit_tests.exe          单元测试
+bin/Release/bot_demo.exe                  主程序
+bin/Release/unit_tests.exe                单元测试
 build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 ```
+
+> 输出目录由 `CMakeLists.txt` 的 `TETRIS_RUNTIME_OUTPUT_DIR` 控制，默认 `bin/`；
+> 想换位置就配置时传 `-DTETRIS_RUNTIME_OUTPUT_DIR=D:/somewhere`。
 
 ### 在 Visual Studio 里打开
 

@@ -19,7 +19,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES ON)
 set(CMAKE_CXX_MODULE_STD ON)          # 【RULE-4】一律 import std
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+# ----------------------------------------------------------------------------
+#  产物目录：可执行文件直接落到项目根的 bin/（多配置生成器会自动加一层配置名，
+#  即 bin/Release、bin/Debug），不再塞进 build/bin/。
+# ----------------------------------------------------------------------------
+set(TETRIS_RUNTIME_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/bin" CACHE PATH "可执行文件输出目录")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${TETRIS_RUNTIME_OUTPUT_DIR}")
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY VS_STARTUP_PROJECT bot_demo)
 

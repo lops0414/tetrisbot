@@ -305,11 +305,11 @@ int main() {
 
 				utils::console("{}", sign[idx]);
 				utils::console(" process: {}/{}\033[0K\n", i, matches);
-				utils::console("\033[0K\nplayer@1  use  {} thread{} won: {}  {}\033[0K\n",
+				utils::console("\033[0Kplayer@1  use  {} thread{} won: {}  {}\033[0K\n",
 					static_cast<unsigned>(player[0].unit.bot.thread_num),
 					(!render ? std::format("found nodes : {}", player[0].unit.nodeCounts) : std::string{}),
 					player[0].wins, player[0].unit.gd.clearTextInfo);
-				utils::console("\033[0K\nplayer@2  use  {} thread{} won: {}  {}\033[0K\n",
+				utils::console("\033[0Kplayer@2  use  {} thread{} won: {}  {}\033[0K\n",
 					static_cast<unsigned>(player[1].unit.bot.thread_num),
 					(!render ? std::format("found nodes : {}", player[1].unit.nodeCounts) : std::string{}),
 					player[1].wins, player[1].unit.gd.clearTextInfo);

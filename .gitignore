@@ -7,6 +7,8 @@
 /build/
 /build-*/
 /out/
+# 可执行文件输出目录（见 CMakeLists.txt 的 TETRIS_RUNTIME_OUTPUT_DIR）
+/bin/
 /cmake-build-*/
 CMakeUserPresets.json
 
