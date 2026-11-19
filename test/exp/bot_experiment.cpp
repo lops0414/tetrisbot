@@ -87,7 +87,8 @@ public:
 			.hold = hS.type,
 			.b2b = !!gd.b2b,
 			.combo = gd.combo,
-			.path_sd = false
+			.path_sd = false,
+			.opp_roof = opponent != nullptr ? opponent->field_roof() : 0
 		};
 		bot.run(state, limitTime);
 	}

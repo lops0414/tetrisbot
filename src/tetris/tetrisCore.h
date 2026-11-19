@@ -1156,6 +1156,8 @@ public:
 
 	// 归一化基线：root 盘面的静态评估。
 	double root_phi = 0.0;
+	// 当前决策面对的对手屋顶高度（对手感知价值用）。
+	double opp_roof = 0.0;
 
 	bool changed = false;
 
@@ -2174,6 +2176,7 @@ public:
 		bool b2b;
 		std::size_t combo;
 		bool path_sd;
+		int opp_roof = 0;   // 对手盘面屋顶高度（对手感知）
 
 		GameState& operator=(const GameState& p) {
 			dySpawn = p.dySpawn;
@@ -2186,6 +2189,7 @@ public:
 			b2b = p.b2b;
 			combo = p.combo;
 			path_sd = p.path_sd;
+			opp_roof = p.opp_roof;
 			return *this;
 		}
 	};
@@ -2367,7 +2371,7 @@ public:
 	}
 
 	void run(const GameState& state, int limitTime, bool suppress_monitor_print = false) {
-		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
+		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd, opp_roof_in] = state;
 		const unsigned int thread_num = cfg.thread_num;
 
 #ifdef  CLASSIC
@@ -2384,6 +2388,8 @@ public:
 				context->evalutator.placement_weights = eval_args->placement_weights;
 			}
 		}
+
+		context->opp_roof = static_cast<double>(opp_roof_in);
 
 		beam_plan_.clear();
 		beam_is_hold_ = false;
@@ -2534,7 +2540,7 @@ public:
 	std::size_t last_beam_depth() const { return static_cast<std::size_t>(beam_depth_); }
 
 	std::optional<std::vector<Oper>> suggest(const GameState& state, OutInfo& out_info) {
-		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
+		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd, opp_roof_in] = state;
 		auto& [migrate, landpoint, info, nodeCounts, candidates, pathCost] = out_info;
 
 		std::optional<TetrisNode> best_node = std::nullopt;

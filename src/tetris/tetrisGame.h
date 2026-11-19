@@ -223,6 +223,8 @@ public:
 	}
 
 	bool opers(Oper a);
+	// 对手感知：读取本方盘面屋顶高度（对战评估用）。
+	int field_roof() const { return map.roof; }
 	int sendTrash(const std::tuple<TSpinType, int, bool, int>&);
 	bool hold();
 	bool left();
