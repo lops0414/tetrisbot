@@ -128,6 +128,8 @@ aver::verify(ptr != nullptr, "ptr 不能为空");           // 运行期（失�
 * 作用：把 CRT 断言 / 无效参数 / purecall / SEH / `std::terminate` 变成
   **确定退出码 + 调用栈证据**（写 stderr 与 exe 同目录 `fatal_trap.txt`），
   不再弹 "Debug Assertion Failed" 把进程挂死。
+* `test/exp/` 是**诊断实验台**（`bot_experiment`），不属于单元测试，不参与 `ctest`；
+  它同样导入 `utils.fatal_trap` 以获得崩溃现场。
 
 ## RULE-9 源码编码：UTF-8 **带 BOM**，禁止用 PowerShell / Python 文本改写
 

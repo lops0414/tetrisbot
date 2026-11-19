@@ -364,7 +364,12 @@ bool TetrisGame::hardDrop() {
 }
 
 void TetrisGame::restart() {
-	rS = Random{}, hS = Hold{}, gd = gameData{}, map = TetrisMapEx{ 10, 40 };
+	restart(0u);
+}
+
+void TetrisGame::restart(unsigned seed) {
+	// seed == 0 表示沿用系统时间种子；否则固定发牌序列（实验可复现）。
+	rS = (seed == 0u ? Random{} : Random{ seed }), hS = Hold{}, gd = gameData{}, map = TetrisMapEx{ 10, 40 };
 
     //map = TetrisMapEx(10, 10);
     //dySpawn = 0;

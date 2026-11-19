@@ -1021,6 +1021,71 @@ public:
 	}
 };
 
+// ============================================================================
+//  诊断追踪（默认关闭）
+//
+//  环境变量：
+//    TETRIS_TRACE_FILE=<路径>   开启，每轮 getBest 写一条 turn 记录（JSONL）
+//    TETRIS_TRACE_RUNS=1        额外记录每次扩展的搜索路径与最佳项替换采样
+//
+//  说明：这是诊断证据文件，不是用户可见消息，因此用独立 ofstream 而不是
+//  utils::console（异步队列会干扰时序与吞吐测量）。
+// ============================================================================
+namespace tetris_trace {
+
+	inline const char* trace_path() {
+		const char* path = std::getenv("TETRIS_TRACE_FILE");
+		return (path != nullptr && *path != '\0') ? path : nullptr;
+	}
+
+	inline bool enabled() {
+		static const bool on = trace_path() != nullptr;
+		return on;
+	}
+
+	inline bool detail_enabled() {
+		static const bool on = std::getenv("TETRIS_TRACE_RUNS") != nullptr;
+		return on;
+	}
+
+	inline std::ofstream& out() {
+		static std::ofstream file = [] {
+			const char* path = trace_path();
+			return std::ofstream(path != nullptr ? path : "tetris_trace.jsonl",
+				std::ios::out | std::ios::trunc | std::ios::binary);
+			}();
+		return file;
+	}
+
+	inline void write(const std::string& line) {
+		if (!enabled()) {
+			return;
+		}
+		static std::mutex m;
+		std::lock_guard guard(m);
+		out() << line << '\n';
+	}
+
+	inline std::string num(double v) {
+		char buf[48];
+		std::snprintf(buf, sizeof(buf), "%.5g", v);
+		return buf;
+	}
+
+	// JSON 字符串里只允许 ASCII 安全字符，info 是内部常量，直接透传即可。
+	inline std::string escaped(const std::string& s) {
+		std::string r;
+		r.reserve(s.size());
+		for (char c : s) {
+			if (c == '"' || c == '\\') {
+				r.push_back('\\');
+			}
+			r.push_back(c);
+		}
+		return r;
+	}
+}
+
 export template<class TreeNode>
 class TreeContext :
 	public NodeMemoryAllocator<TreeNode>
@@ -1086,7 +1151,18 @@ public:
 	TreeNode::mutex_type only_mtx;
 	std::atomic<bool> is_repropating = false;
 
+	// 归一化基线：root 盘面的静态评估。
+	double root_phi = 0.0;
+
 	bool changed = false;
+
+	// ---- 诊断统计（只在开启 trace 时可观察；不影响搜索决策）----
+	std::atomic<int> trace_best_idx{ -1 };          // 当前 root 最优子节点下标
+	std::atomic<int> trace_best_flips{ 0 };         // 本次 run 内最优项被替换次数
+	std::atomic<std::uint64_t> trace_expansions{ 0 };
+	int trace_turn_id = 0;
+	bool trace_has_last = false;
+	TetrisNode trace_last_best{};
 
 	TreeContext(bool delete_byself = false) :
 		root(nullptr, NodeDeleter{ this, delete_byself })
@@ -1159,6 +1235,18 @@ public:
 		else {
 			throw std::runtime_error("can't create root");
 		}
+
+		// 归一化基线：root 盘面的静态评估（不含任何落子）。
+		// 之后每个叶子的价值都按 (路径奖励 + 叶面静态评估 - root_phi) / depth 计算，
+		// 使不同深度的节点评估可直接比较。
+		{
+			TetrisMap baseline_map = tree->map;
+			auto baseline_status = tree->props.status;
+			const auto baseline_node = TetrisNode::spawn(node.type, &baseline_map, dySpawn);
+			root_phi = evalutator.evalute(baseline_node, baseline_map, hold, &nexts, 0, 0,
+				baseline_status, baseline_status, 0, 0).eval.value;
+		}
+
 		return update(tree, queue, fn);
 	}
 
@@ -1195,18 +1283,64 @@ public:
 		utils::console("{}", os.str());
 	}
 
+	// root 子节点里 value 最大的下标（诊断用；不加锁，容忍瞬时读撕裂）。
+	int argmax_child(double* out_value = nullptr) const {
+		auto* node = root.get();
+		if (node == nullptr || node->children.empty()) {
+			if (out_value) *out_value = 0.0;
+			return -1;
+		}
+		int best = 0;
+		double best_v = node->children[0]->props.evaluation.value;
+		for (int idx = 1; idx < static_cast<int>(node->children.size()); ++idx) {
+			const double v = node->children[idx]->props.evaluation.value;
+			if (v > best_v) {
+				best_v = v;
+				best = idx;
+			}
+		}
+		if (out_value) *out_value = best_v;
+		return best;
+	}
+
+	// HBTS-MCTS-Adaptive 的探索系数：搜索越久越偏利用。
+	double adaptive_exploration() const {
+		const double n = static_cast<double>(count.load(std::memory_order_relaxed));
+		const double progress = n / (n + 200000.0);
+		return 0.45 - 0.30 * progress;   // 0.45 → 0.15
+	}
+
+	// UCB 选择：同层价值先归一化，再加探索项，避免绝对值尺度被淹没。
+	static TreeNode* ucb_select(TreeNode* parent, double exploration) {
+		auto& childs = parent->children;
+		double mn = std::numeric_limits<double>::max(), mx = std::numeric_limits<double>::lowest();
+		for (auto* c : childs) {
+			const double v = c->props.evaluation.value;
+			mn = (std::min)(mn, v);
+			mx = (std::max)(mx, v);
+		}
+		const double range = (mx - mn) > 1e-9 ? (mx - mn) : 1.0;
+		const double parent_visits = static_cast<double>(parent->visits.load(std::memory_order_relaxed)) + 1.0;
+		const double log_parent = std::log(parent_visits);
+
+		TreeNode* chosen = childs.front();
+		double best = std::numeric_limits<double>::lowest();
+		for (auto* c : childs) {
+			const double q = (c->props.evaluation.value - mn) / range;
+			const double n = static_cast<double>(c->visits.load(std::memory_order_relaxed)) + 1.0;
+			const double score = q + exploration * std::sqrt(log_parent / n);
+			if (score > best) {
+				best = score;
+				chosen = c;
+			}
+		}
+		return chosen;
+	}
+
 	void run(int upAtt, int thread_idx) {
-		using rand_type = //std::mt19937;
-			std::minstd_rand;
-		auto init_seed = []() { return (static_cast<rand_type::result_type>(std::chrono::system_clock::now().time_since_epoch().count()) \
-			^ std::hash<std::thread::id>{}(std::this_thread::get_id())); };
-		static thread_local rand_type rng(init_seed());
-		static thread_local std::uniform_real_distribution<> d(0, 1);
-		static thread_local const double exploration = std::log(2);
-		auto select = [](auto&& vec) {
-			return vec[static_cast<std::size_t>(std::fmod(-std::log(1 - d(rng)) / exploration, vec.size()))];
-			};
-		auto sat_sub = [](auto a, auto b) { return  ((a - b) * (a >= b)); };
+		const bool detail = tetris_trace::detail_enabled();
+		std::ostringstream path_os;
+		int depth = 0;
 		int i = 0, m = 0;
 		TreeNode* branch = root.get();
 		TreeNode* apex = branch;
@@ -1217,20 +1351,62 @@ public:
 			return;
 			};
 
+		const double exploration = adaptive_exploration();
+
 		while (true) {
 			std::shared_lock guard(branch->mtx);
 			test_sorted(branch);
+			branch->visits.fetch_add(1, std::memory_order_relaxed);
 			if (branch->leaf || branch->children.empty())
 				break;
-			branch = select(branch->children);
-			upAtt = sat_sub(upAtt, branch->props.status.attack);
+			auto& childs = branch->children;
+			auto* chosen = ucb_select(branch, exploration);
+			if (detail) {
+				const auto idx = static_cast<int>(std::find(childs.begin(), childs.end(), chosen) - childs.begin());
+				path_os << (depth ? "," : "")
+					<< "{\"i\":" << idx
+					<< ",\"n\":" << childs.size()
+					<< ",\"v\":" << tetris_trace::num(chosen->props.evaluation.value)
+					<< ",\"vis\":" << chosen->visits.load(std::memory_order_relaxed)
+					<< ",\"deep\":" << chosen->deepest.load(std::memory_order_relaxed)
+					<< "}";
+			}
+			branch = chosen;
+			upAtt = (upAtt - branch->props.status.attack) * (upAtt >= branch->props.status.attack);
 			++i += (branch->parent->hold == Piece::None && branch->hold != Piece::None);
 			switch (m) {
 			case 0: apex = branch; m = 1; break;
 			default: break;
 			}
+			++depth;
 		}
-		branch->extend(apex, i, upAtt);
+
+		const int argmax_before = detail ? argmax_child() : -1;
+		branch->extend(apex, i, upAtt, depth);
+
+		if (detail) {
+			double best_v = 0.0;
+			const int argmax_after = argmax_child(&best_v);
+			const auto seq = trace_expansions.fetch_add(1, std::memory_order_relaxed);
+			if (argmax_after != argmax_before) {
+				trace_best_flips.fetch_add(1, std::memory_order_relaxed);
+			}
+			std::ostringstream os;
+			os << "{\"t\":\"expand\""
+				<< ",\"turn\":" << trace_turn_id
+				<< ",\"seq\":" << seq
+				<< ",\"tid\":" << thread_idx
+				<< ",\"depth\":" << depth
+				<< ",\"ndx\":" << i
+				<< ",\"path\":[" << path_os.str() << "]"
+				<< ",\"leaf_kids\":" << branch->children.size()
+				<< ",\"leaf_expanded\":" << (branch->leaf.load(std::memory_order_relaxed) ? 0 : 1)
+				<< ",\"argmax_before\":" << argmax_before
+				<< ",\"argmax_after\":" << argmax_after
+				<< ",\"argmax_value\":" << tetris_trace::num(best_v)
+				<< "}\n";
+			tetris_trace::write(os.str());
+		}
 		return;
 	}
 
@@ -1308,9 +1484,102 @@ public:
 		//std::osyncstream(std::cout) << queue.size() << " node:counts:" << count << "\n";
 	}
 
+	// 每轮搜索结束后的决策证据：root 全部子节点评估、当前最优、是否换将、树深。
+	void trace_turn_dump(const Result& result, int upAtt) {
+		if (!tetris_trace::enabled()) {
+			return;
+		}
+		auto* node = root.get();
+		if (node == nullptr) {
+			return;
+		}
+		auto* best_land = std::get<0>(result);
+		const bool is_hold = std::get<1>(result);
+
+		int chosen_idx = -1;
+		if (best_land != nullptr) {
+			for (int idx = 0; idx < static_cast<int>(node->children.size()); ++idx) {
+				if (node->children[idx]->props.land_node == *best_land) {
+					chosen_idx = idx;
+					break;
+				}
+			}
+		}
+
+		std::ostringstream os;
+		os << "{\"t\":\"turn\""
+			<< ",\"turn\":" << trace_turn_id
+			<< ",\"info\":\"" << tetris_trace::escaped(info) << "\""
+			<< ",\"nodes\":" << count.load()
+			<< ",\"expansions\":" << trace_expansions.load()
+			<< ",\"flips\":" << trace_best_flips.load()
+			<< ",\"root_children\":" << node->children.size()
+			<< ",\"root_deepest\":" << node->deepest.load()
+			<< ",\"upAtt\":" << upAtt
+			<< ",\"found\":" << (best_land != nullptr ? 1 : 0)
+			<< ",\"chosen\":" << chosen_idx
+			<< ",\"chosen_hold\":" << (is_hold ? 1 : 0);
+
+		if (chosen_idx >= 0) {
+			auto* c = node->children[chosen_idx];
+			os << ",\"chosen_value\":" << tetris_trace::num(c->props.evaluation.value)
+				<< ",\"chosen_spike\":" << c->props.evaluation.spike
+				<< ",\"chosen_attack\":" << c->props.raw.reward.attack
+				<< ",\"chosen_clear\":" << c->props.raw.reward.value
+				<< ",\"chosen_vis\":" << c->visits.load(std::memory_order_relaxed)
+				<< ",\"chosen_deep\":" << c->deepest.load(std::memory_order_relaxed)
+				<< ",\"chosen_land\":{\"p\":\"" << to_string(c->props.land_node.type) << "\""
+				<< ",\"x\":" << c->props.land_node.x
+				<< ",\"y\":" << c->props.land_node.y
+				<< ",\"rs\":" << c->props.land_node.rs << "}";
+		}
+
+		const bool changed = trace_has_last && best_land != nullptr && !(*best_land == trace_last_best);
+		os << ",\"changed\":" << (changed ? 1 : 0);
+		if (trace_has_last) {
+			os << ",\"prev_land\":{\"p\":\"" << to_string(trace_last_best.type) << "\""
+				<< ",\"x\":" << trace_last_best.x
+				<< ",\"y\":" << trace_last_best.y
+				<< ",\"rs\":" << trace_last_best.rs << "}";
+		}
+
+		os << ",\"children\":[";
+		for (int idx = 0; idx < static_cast<int>(node->children.size()); ++idx) {
+			auto* c = node->children[idx];
+			if (idx != 0) {
+				os << ",";
+			}
+			os << "{\"i\":" << idx
+				<< ",\"p\":\"" << to_string(c->props.land_node.type) << "\""
+				<< ",\"x\":" << c->props.land_node.x
+				<< ",\"y\":" << c->props.land_node.y
+				<< ",\"rs\":" << c->props.land_node.rs
+				<< ",\"v\":" << tetris_trace::num(c->props.evaluation.value)
+				<< ",\"sp\":" << c->props.evaluation.spike
+				<< ",\"atk\":" << c->props.raw.reward.attack
+				<< ",\"clr\":" << c->props.raw.reward.value
+				<< ",\"vis\":" << c->visits.load(std::memory_order_relaxed)
+				<< ",\"deep\":" << c->deepest.load(std::memory_order_relaxed)
+				<< ",\"exp\":" << (c->leaf.load(std::memory_order_relaxed) ? 0 : 1)
+				<< "}";
+		}
+		os << "]}\n";
+		tetris_trace::write(os.str());
+
+		trace_best_flips.store(0, std::memory_order_relaxed);
+		trace_expansions.store(0, std::memory_order_relaxed);
+		trace_turn_id++;
+		trace_has_last = best_land != nullptr;
+		if (best_land != nullptr) {
+			trace_last_best = *best_land;
+		}
+	}
+
 	Result getBest(int upAtt) {
 		//test_sorted_all(root.get());
-		return root->pick(upAtt);
+		auto result = root->pick(upAtt);
+		trace_turn_dump(result, upAtt);
+		return result;
 	}
 
 	std::vector<std::tuple<TetrisNode, bool>> get_candidates() {
@@ -1319,6 +1588,123 @@ public:
 
 	auto& getNode(Piece type) {
 		return nodes[static_cast<int>(type)];
+	}
+
+	// =================================================================
+	//  定深束搜索（beam search）——修复“价值随搜索深度膨胀”导致的决策漂移
+	//
+	//  规则：
+	//    * 每一层把候选按“从 root 累计到该节点的价值”排序，只保留前 width 个；
+	//    * 所有候选都在同一个固定深度（nexts.size()，即看满整包）上比较，
+	//      因此价值是可比的，不会因为某个分支恰好被搜得更深而虚高；
+	//    * width 越大，保留的候选集合是 width 小时的超集（同样的排序），
+	//      所以最终最佳值单调不降 —— 算力越高，决策不会变差。
+	// =================================================================
+	struct BeamEntry {
+		TreeNode* node = nullptr;
+		// 只累计“落子奖励”（消行 / T-Spin / combo…），不累计中间盘面的静态评估，
+		// 否则同一盘面的静态项会被重复计 6 次，目标函数被扭曲。
+		double reward_sum = 0.0;
+		int ndx = 0;        // 已消耗的 next 个数（换 hold 会多消耗一个）
+		int upAtt = 0;      // 剩余垃圾行压力
+
+		// 束搜索的排序分数：路径奖励 + 当前盘面的静态评估（定深后可比较）。
+		[[nodiscard]] double score() const {
+			return reward_sum + node->props.raw.eval.value;
+		}
+	};
+
+	struct BeamResult {
+		std::vector<TetrisNode> plan;  // root → 最佳叶子的落点序列
+		bool is_hold = false;          // 首步是否要换 hold
+		double value = 0.0;
+		int depth = 0;
+		std::size_t nodes = 0;
+		bool complete = false;
+	};
+
+	template<class ParallelFor>
+	BeamResult beam_search(std::size_t width, int upAtt, ParallelFor&& parallel_for) {
+		BeamResult out{};
+		auto* root_node = root.get();
+		const int max_depth = static_cast<int>(nexts.size());
+		const std::size_t start_count = static_cast<std::size_t>(count.load());
+
+		std::vector<BeamEntry> frontier;
+		frontier.push_back({ root_node, 0.0, 0, upAtt });
+
+		for (int d = 1; d <= max_depth; ++d) {
+			std::vector<std::vector<TreeNode*>> produced(frontier.size());
+			parallel_for(frontier.size(), [&](std::size_t i) {
+				auto&& result = frontier[i].node->search(frontier[i].ndx, frontier[i].upAtt);
+				produced[i] = std::move(result.second.container);
+				});
+
+			std::vector<BeamEntry> next;
+			for (std::size_t i = 0; i < frontier.size(); ++i) {
+				for (auto* child : produced[i]) {
+					const bool used_hold = frontier[i].node->hold == Piece::None && child->hold != Piece::None;
+					const int attack = child->props.status.attack;
+					next.push_back({
+						child,
+						frontier[i].reward_sum + child->props.raw.reward.value,
+						frontier[i].ndx + 1 + (used_hold ? 1 : 0),
+						(frontier[i].upAtt - attack) * (frontier[i].upAtt >= attack)
+						});
+				}
+			}
+
+			// 同一层内按 (路径奖励 + 盘面评估) 排序；确定性 tie-break 保证加宽是超集。
+			pdqsort_branchless(next.begin(), next.end(), [](const BeamEntry& a, const BeamEntry& b) {
+				const double sa = a.score();
+				const double sb = b.score();
+				if (sa != sb) return sa > sb;
+				const auto& la = a.node->props.land_node;
+				const auto& lb = b.node->props.land_node;
+				if (la.type != lb.type) return enum_type_value(la.type) < enum_type_value(lb.type);
+				if (la.x != lb.x) return la.x < lb.x;
+				if (la.y != lb.y) return la.y < lb.y;
+				return la.rs < lb.rs;
+				});
+
+			if (next.size() > width) {
+				for (std::size_t i = width; i < next.size(); ++i) {
+					this->dealloc_node(next[i].node);
+				}
+				next.resize(width);
+			}
+
+			// 只把留下来的节点挂进树，保证 NodeDeleter 能完整回收。
+			for (auto& e : next) {
+				e.node->parent->children.push_back(e.node);
+			}
+
+			if (next.empty()) {
+				break;
+			}
+			frontier = std::move(next);
+			out.depth = d;
+		}
+
+		out.nodes = static_cast<std::size_t>(count.load()) - start_count;
+		out.complete = (out.depth == max_depth);
+
+		if (!frontier.empty()) {
+			auto* best = frontier.front().node;
+			out.value = frontier.front().score();
+			for (TreeNode* n = best; n != nullptr && n->parent != nullptr; n = n->parent) {
+				out.plan.push_back(n->props.land_node);
+			}
+			std::reverse(out.plan.begin(), out.plan.end());
+
+			// 首步节点：深度为 1 的那个。
+			TreeNode* first = best;
+			while (first->parent != nullptr && first->parent != root_node) {
+				first = first->parent;
+			}
+			out.is_hold = first->isHold;
+		}
+		return out;
 	}
 };
 
@@ -1342,6 +1728,9 @@ public:
 		Evaluator::Evaluation raw;
 		Evaluator::ValueEx evaluation;
 		int needSd = 0;
+		// 跨深度归一化所需：从 root 累计的（未折扣）奖励、以及当前深度。
+		double reward_acc = 0.0;
+		int depth = 0;
 
 		bool operator>(const EvalArgs& other) const {
 			return this->evaluation.value > other.evaluation.value;
@@ -1366,6 +1755,9 @@ private:
 	std::atomic<bool> occupied = false;
 	std::atomic<int> inflight{ 0 };
 	std::atomic<int> visit_count{ 0 };
+	// 诊断：被遍历/扩展的次数，以及子树里已展开的最大深度（相对本节点）。
+	std::atomic<int> visits{ 0 };
+	std::atomic<int> deepest{ 0 };
 	std::atomic<bool> marked = false;
 	bool isHold = false, isHoldLock = false;
 	Piece cur = Piece::None, hold = Piece::None;
@@ -1436,13 +1828,29 @@ public:
 			auto raw = context->evalutator.evalute(
 				land_node, map_, _hold, &context->nexts, index, needSd, status, props.status, upAtt, erase_piece
 			);
+
+			// ---- 跨深度公平化 ----
+			// 路径上只累加“落子奖励”，叶子的静态盘面评估相对 root 只计一次，
+			// 最后除以深度得到“每步平均收益”，不同深度的节点才可直接比较。
+			const double reward_acc = props.reward_acc + raw.reward.value;
+			const int depth = props.depth + 1;
+			const double normalized = (reward_acc + raw.eval.value - context->root_phi) / static_cast<double>(depth);
+
+			Evaluator::ValueEx value{};
+			value.value = normalized;
+			value.spike = raw.reward.attack > 0 ? raw.reward.attack : 0;
+			value.potential = raw.eval.value - context->root_phi;
+			value.q_reward = reward_acc;
+
 			EvalArgs props_{
 				land_node,
 				clear,
 				status,
 				raw,
-				raw.eval + raw.reward,
-				needSd
+				value,
+				needSd,
+				reward_acc,
+				depth
 			};
 			new_tree = context->alloc_node(context, this, next_node, std::move(map_), _hold, _isHold, props_);
 			if (!new_tree) goto end;
@@ -1548,16 +1956,16 @@ public:
 			}
 
 			auto& it = node;
-			Evaluator::ValueEx improved = it->children.front()->props.evaluation + it->props.raw.reward;
-			auto& new_eval = improved;
+			// 子节点评估已经过“每步平均”归一化，父节点直接取最大值即可，
+			// 不能再用 + it->props.raw.reward（那会把不同深度的价值再次叠加）。
+			Evaluator::ValueEx improved = it->children.front()->props.evaluation;
 			for (auto c = it->children.begin() + 1; c != it->children.end(); ++c) {
-				auto every = (*c)->props.evaluation + it->props.raw.reward;
-				improved.improve(every);
+				improved.improve((*c)->props.evaluation);
 			}
 
-			if (node->props.evaluation != new_eval || node == start) {
+			if (node->props.evaluation != improved || node == start) {
 				std::unique_lock upper(parent ? parent->mtx : context->mtx);
-				node->props.evaluation = new_eval;
+				node->props.evaluation = improved;
 				if (parent) {
 					sort_children(parent->children);
 				}
@@ -1587,7 +1995,7 @@ public:
 		}
 	}
 
-	bool extend(TreeNode* apex, int ndx, int upAtt) {
+	bool extend(TreeNode* apex, int ndx, int upAtt, int depth) {
 		bool result = false, expected = false;
 		while (!occupied.compare_exchange_strong(expected, true)) {
 			if (expected) {
@@ -1595,6 +2003,21 @@ public:
 			}
 		}
 		if (auto it = this; leaf && cur != Piece::None) {
+			// 诊断：统计访问次数与“子树已展开深度”（相对本节点）。
+			visits.fetch_add(1, std::memory_order_relaxed);
+			{
+				int k = 0;
+				for (TreeNode* n = this; n != nullptr; n = n->parent, ++k) {
+					const int cand = depth - k;
+					if (cand <= 0) {
+						break;
+					}
+					int old = n->deepest.load(std::memory_order_relaxed);
+					while (cand > old &&
+						!n->deepest.compare_exchange_weak(old, cand, std::memory_order_relaxed)) {
+					}
+				}
+			}
 			if (auto&& [tail, carray] = search(ndx, upAtt); true) {
 				/*if (visit_count > 0) {
 					std::exit(-1);
@@ -1718,6 +2141,7 @@ public:
 		bool use_static = false;
 		bool delete_byself = true;
 		unsigned int thread_num = 1;
+		unsigned int beam_width = 0;   // 0 = 按时间预算自适应
 	};
 
 	struct EvalArgs {
@@ -1740,6 +2164,14 @@ private:
 	std::unique_ptr<dp::thread_pool<>> thread_pool;
 	bool eval_args_freshed;
 
+	// 最近一次束搜索的决策与统计（供 suggest 使用）。
+	std::vector<TetrisNode> beam_plan_;
+	bool beam_is_hold_ = false;
+	std::size_t beam_nodes_ = 0;
+	std::size_t beam_width_ = 0;
+	int beam_depth_ = 0;
+	std::string beam_info_;
+
 public:
 	// =================================================================
 	// 统一配置面：全部由 common::Property 管理（替代旧的 set_xxx / get_xxx）
@@ -1755,6 +2187,8 @@ public:
 	common::Property<bool> delete_byself;
 	// 评估权重。
 	common::Property<EvalArgs> board_weights;
+	// 束宽：>0 时使用固定宽度（确定性实验用），0 表示按时间预算自适应加宽。
+	common::Property<unsigned int> beam_width;
 
 private:
 	// 属性持有 lambda，移动之后必须重新绑定到新对象。
@@ -1786,6 +2220,11 @@ private:
 				eval_args = v;
 				eval_args_freshed = true;
 			}
+		};
+
+		beam_width = common::Property<unsigned int>{
+			[this] { return cfg.beam_width; },
+			[this](const unsigned int& v) { cfg.beam_width = v; }
 		};
 	}
 
@@ -1848,9 +2287,7 @@ public:
 
 	void run(const GameState& state, int limitTime, bool suppress_monitor_print = false) {
 		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
-		auto& [use_static, delete_byself, thread_num] = cfg;
-
-		auto reconstruct = false;
+		const unsigned int thread_num = cfg.thread_num;
 
 #ifdef  CLASSIC
 		auto dp = std::vector<Piece>();
@@ -1858,11 +2295,6 @@ public:
 #else
 		auto dp = std::vector(bag->begin(), bag->end());
 #endif
-
-		if (!use_static) {
-			context = std::make_unique<TreeContext<TreeNode>>(delete_byself);
-			eval_args_freshed = true;
-		}
 
 		if (eval_args_freshed) {
 			eval_args_freshed = false;
@@ -1872,7 +2304,51 @@ public:
 			}
 		}
 
-		auto out_exec = [&](auto fn_p, auto ...args) {
+		beam_plan_.clear();
+		beam_is_hold_ = false;
+		beam_nodes_ = 0;
+		beam_width_ = 0;
+		beam_depth_ = 0;
+		beam_info_.clear();
+
+		// ---- 对照实验通道：固定宽度束搜索（cfg.beam_width > 0）----
+		if (cfg.beam_width != 0) {
+			auto parallel_for = [&](std::size_t n, auto&& body) {
+				if (n == 0) {
+					return;
+				}
+				if (thread_num <= 1 || n <= 2) {
+					for (std::size_t i = 0; i < n; ++i) {
+						body(i);
+					}
+					return;
+				}
+				std::vector<std::future<void>> pending;
+				pending.reserve(n);
+				for (std::size_t i = 0; i < n; ++i) {
+					pending.push_back(thread_pool->enqueue([&body, i]() { body(i); }));
+				}
+				for (auto& f : pending) {
+					f.get();
+				}
+				};
+
+			context->root.reset(nullptr);
+			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
+			auto result = context->beam_search(cfg.beam_width, upAtt, parallel_for);
+			if (result.depth > 0) {
+				beam_plan_ = std::move(result.plan);
+				beam_is_hold_ = result.is_hold;
+				beam_nodes_ = result.nodes;
+				beam_width_ = cfg.beam_width;
+				beam_depth_ = result.depth;
+				beam_info_ = std::format("beam w={} d={} v={:.1f}", cfg.beam_width, result.depth, result.value);
+			}
+			return;
+		}
+
+		// ---- HBTS-MCTS-Adaptive：原有树搜索 + UCB 选择 + 自适应探索系数 ----
+		auto out_exec = [&](auto fn_p, auto... args) {
 			Task_manage finished(thread_num);
 			for (auto i = 0u; i < thread_num; i++) {
 				thread_pool->enqueue_detach([&]() {
@@ -1889,30 +2365,24 @@ public:
 			}
 			};
 
-		auto end = std::chrono::steady_clock::now() + /*thread_num **/ std::chrono::milliseconds(limitTime);
+		const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
+		// 归一化价值依赖“root 盘面基线”，跨回合复用旧子树会让旧值失效
+		// （深度分母、root_phi 都变了），因此每回合重建搜索树。
+		context->root.reset(nullptr);
 		auto last = context->createRoot(cur, field, dp, hold, canHold, b2b, combo, dySpawn, out_exec);
 		{
 			Task_manage finished(thread_num);
-			auto work = [&](TreeContext_t* context, std::size_t index) {
-				//for (int i = 0; i < 500; i++) {
-					do {
-					context->run(upAtt, index);
-					} while (std::chrono::steady_clock::now() < end);
-				//}
-			};
-
-			auto taskrun = [&](TreeContext_t* context, std::size_t index) {
-				constexpr auto if_classic = false;
-				if constexpr (!if_classic) {
-					work(context, index);
-				}
-				finished.arrive();
+			auto work = [&](TreeContext_t* ctx, std::size_t index) {
+				do {
+					ctx->run(upAtt, static_cast<int>(index));
+				} while (std::chrono::steady_clock::now() < end);
 				};
-
 			for (auto i = 0u; i < thread_num; i++) {
-				thread_pool->enqueue_detach(taskrun, context.get(), i);
+				thread_pool->enqueue_detach([&, i]() {
+					work(context.get(), i);
+					finished.arrive();
+					});
 			}
-
 			delete_work(delete_byself, context.get(), last);
 			finished.wait();
 		}
@@ -1924,24 +2394,41 @@ public:
 		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
 		auto& [migrate, landpoint, info, nodeCounts, candidates, pathCost] = out_info;
 
-		auto&& [best, ishold] = context->getBest(upAtt);
-		candidates = context->get_candidates();
+		std::optional<TetrisNode> best_node = std::nullopt;
+		bool ishold = false;
+		if (!beam_plan_.empty()) {
+			best_node = beam_plan_.front();
+			ishold = beam_is_hold_;
+			candidates.clear();
+			candidates.reserve(beam_plan_.size());
+			for (auto& land : beam_plan_) {
+				candidates.emplace_back(land, false);
+			}
+		}
+		else {
+			auto&& [node, hold_flag] = context->getBest(upAtt);
+			if (node != nullptr) {
+				best_node = *node;
+				ishold = hold_flag;
+			}
+			candidates = context->get_candidates();
+		}
 		std::optional<std::vector<Oper>> path = std::nullopt;
 
 #ifdef TIMER_MEASURE
 		Timer timer;
 #endif
-		if (!best) {
+		if (!best_node) {
 			landpoint = std::nullopt;
 			goto end;
 		}
 		if (!ishold) {
-			migrate = cur, landpoint = *best;
+			migrate = cur, landpoint = *best_node;
 			//#ifndef  CLASSIC
 #ifdef TIMER_MEASURE
 			timer.reset();
 #endif
-			path = Search::make_path(cur, *best, field, path_sd);
+			path = Search::make_path(cur, *best_node, field, path_sd);
 #ifdef TIMER_MEASURE
 			pathCost = timer.elapsed<Timer::us>();
 #endif
@@ -1949,21 +2436,32 @@ public:
 		}
 		else {
 			auto holdNode = TetrisNode::spawn(hold != Piece::None ? hold : bag()[0], &field(), dySpawn);
-			migrate = holdNode, landpoint = *best;
+			migrate = holdNode, landpoint = *best_node;
 			//#ifndef  CLASSIC
 #ifdef TIMER_MEASURE
 			timer.reset();
 #endif
-			path = Search::make_path(holdNode, *best, field, path_sd);
+			path = Search::make_path(holdNode, *best_node, field, path_sd);
 #ifdef TIMER_MEASURE
 			pathCost = timer.elapsed<Timer::us>();
 #endif
-			path->insert(path->begin(), Oper::Hold);
+			if (path) {
+				path->insert(path->begin(), Oper::Hold);
+			}
+			else {
+				path = std::vector<Oper>{ Oper::Hold, Oper::HardDrop };
+			}
 			//#endif
 		}
 	end:
-		nodeCounts = context->count;
-		info = context->info;
+		if (!beam_plan_.empty()) {
+			nodeCounts = beam_nodes_;
+			info = beam_info_;
+		}
+		else {
+			nodeCounts = context->count;
+			info = context->info;
+		}
 		return path;
 	}
 };

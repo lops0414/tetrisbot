@@ -1,0 +1,289 @@
+﻿// ============================================================================
+//  bot_experiment —— 搜索收敛性 / 胜负的最小实验台（诊断用，不是单元测试）
+//
+//  仿 src/bot.cpp 的 Method::Demo 分支：就是跑真 bot 的 run/suggest/playPath，
+//  只是去掉渲染，并支持固定种子与不同算力，便于做同分布对比。
+//
+//  用法：
+//    bot_experiment --mode single --ms 100 --pieces 300 --seed 12345
+//    bot_experiment --mode single --ms 200 --pieces 300 --seed 12345 --out r200.jsonl
+//    bot_experiment --mode duel --a-ms 100 --b-ms 200 --matches 40 --seed 1000
+//    bot_experiment --mode duel --a-threads 1 --b-threads 2 --matches 40 --seed 1000
+//
+//  环境变量 TETRIS_TRACE_FILE / TETRIS_TRACE_RUNS 见 tetrisCore.h。
+// ============================================================================
+import std;
+
+import Tetris;
+import utils.console;
+import utils.aver;
+import utils.fatal_trap;
+
+namespace {
+
+struct Options {
+	std::string mode = "single";
+	int ms = 100;
+	int a_ms = 100, b_ms = 100;
+	bool a_ms_set = false, b_ms_set = false;
+	int a_threads = 1, b_threads = 1;
+	int width = 0;          // >0：固定束宽（确定性，忽略时间预算）
+	int a_width = 0, b_width = 0;
+	bool a_width_set = false, b_width_set = false;
+	int pieces = 300;
+	int matches = 20;
+	unsigned seed = 12345u;
+	std::string out;
+	bool trace = false;
+};
+
+Options parse(int argc, char** argv) {
+	Options o;
+	for (int i = 1; i < argc; ++i) {
+		const std::string k = argv[i];
+		auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : std::string{}; };
+		if (k == "--mode") o.mode = next();
+		else if (k == "--ms") o.ms = std::stoi(next());
+		else if (k == "--a-ms") { o.a_ms = std::stoi(next()); o.a_ms_set = true; }
+		else if (k == "--b-ms") { o.b_ms = std::stoi(next()); o.b_ms_set = true; }
+		else if (k == "--a-threads") o.a_threads = std::stoi(next());
+		else if (k == "--b-threads") o.b_threads = std::stoi(next());
+		else if (k == "--width") o.width = std::stoi(next());
+		else if (k == "--a-width") { o.a_width = std::stoi(next()); o.a_width_set = true; }
+		else if (k == "--b-width") { o.b_width = std::stoi(next()); o.b_width_set = true; }
+		else if (k == "--pieces") o.pieces = std::stoi(next());
+		else if (k == "--matches") o.matches = std::stoi(next());
+		else if (k == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
+		else if (k == "--out") o.out = next();
+		else if (k == "--trace") o.trace = true;
+		else utils::console("unknown option: {}\n", k);
+	}
+	if (!o.a_ms_set) o.a_ms = o.ms;
+	if (!o.b_ms_set) o.b_ms = o.ms;
+	if (!o.a_width_set) o.a_width = o.width;
+	if (!o.b_width_set) o.b_width = o.width;
+	return o;
+}
+
+// 与 src/bot.cpp 的 MyTetris 等价，只是不画图。
+class HeadlessBot : public TetrisGame {
+public:
+	using TetrisGame::map;
+	using TetrisGame::dySpawn;
+	using TetrisGame::gd;
+	using TetrisGame::tn;
+	using TetrisGame::restart;
+
+	void caculateBot(const TetrisNode& start, const TetrisMap& field, const int limitTime) {
+		// 规则：bag 只能看 6 步，不做任何越界预测。
+		auto dp = std::vector(rS.displayBag.begin(), rS.displayBag.begin() + 6);
+		state = TetrisDelegator::GameState{
+			.dySpawn = dySpawn,
+			.upAtt = std::holds_alternative<Modes::versus>(gm) ? std::get<Modes::versus>(gm).trashLinesCount : 0,
+			.bag = dp,
+			.cur = start,
+			.field = &field,
+			.canHold = hS.able,
+			.hold = hS.type,
+			.b2b = !!gd.b2b,
+			.combo = gd.combo,
+			.path_sd = false
+		};
+		bot.run(state, limitTime);
+	}
+
+	void caculateBot(const int limitTime) {
+		caculateBot(tn, map, limitTime);
+	}
+
+	std::optional<std::vector<Oper>> getStep() {
+		TetrisDelegator::OutInfo tag{};
+		state.upAtt = std::holds_alternative<Modes::versus>(gm) ? std::get<Modes::versus>(gm).trashLinesCount : 0;
+		auto path = bot.suggest(state, tag);
+		if (!path) {
+			path = std::vector<Oper>{ Oper::HardDrop };
+			fallbacks++;
+		}
+		nodeCounts = static_cast<int>(tag.nodeCounts);
+		info = tag.info;
+		migrate = tag.migrate;
+		landpoint = tag.landpoint;
+		pathCost = tag.pathCost;
+		return *path;
+	}
+
+	void playPath(const std::optional<std::vector<Oper>>& path) {
+		if (path) {
+			for (auto& i : *path) {
+				if (!opers(i)) {
+					op_failures++;   // 计划中的操作执行失败 → 实际落点会偏离计划
+				}
+			}
+		}
+		else {
+			if (!opers(Oper::HardDrop)) {
+				op_failures++;
+			}
+		}
+	}
+
+	void setOpponent(TetrisGame* player) { opponent = player; }
+
+	TetrisDelegator::GameState state{};
+	TetrisDelegator bot = TetrisDelegator::launch({
+		.use_static = false,
+		.delete_byself = true,
+		.thread_num = 1u
+		});
+
+	int nodeCounts{}, pathCost{}, fallbacks{}, op_failures{};
+	std::string info;
+	std::optional<TetrisNode> migrate, landpoint;
+
+	// 记录每步决策，用于离线对比同一发牌序列下不同算力的选择。
+	struct MoveRecord {
+		int turn;
+		std::string piece;
+		Piece type;
+		int x, y, rs;
+		int nodes;
+		std::size_t clears;
+		std::size_t pieces_placed;
+		bool dead;
+		std::string tree_info;
+		int hold_used;
+	};
+	std::vector<MoveRecord> moves;
+};
+
+std::string land_text(const std::optional<TetrisNode>& n) {
+	if (!n) {
+		return "-";
+	}
+	return std::format("{}{},{},{}", to_string(n->type), n->x, n->y, n->rs);
+}
+
+int run_single(const Options& o) {
+	std::ofstream out;
+	if (!o.out.empty()) {
+		out.open(o.out, std::ios::out | std::ios::trunc | std::ios::binary);
+	}
+
+	HeadlessBot b;
+	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
+	b.bot.beam_width = static_cast<unsigned>(o.a_width);
+	b.restart(o.seed);
+
+	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
+		const Piece cur_piece = b.tn.type;
+		b.caculateBot(o.ms);
+		auto step = b.getStep();
+		const auto land = b.landpoint;
+		const bool hold_used = step && !step->empty() && step->front() == Oper::Hold;
+		b.playPath(step);
+
+		HeadlessBot::MoveRecord rec{
+			turn, to_string(cur_piece), land ? land->type : Piece::None,
+			land ? land->x : -1, land ? land->y : -1, land ? land->rs : -1,
+			b.nodeCounts, b.gd.clear, b.gd.pieces, b.gd.deaded, b.info, hold_used ? 1 : 0
+		};
+		b.moves.push_back(rec);
+
+		if (out) {
+			// 统一走 utils::console（自带格式化）；wait() 保证异步队列落盘后再继续。
+			utils::console(out,
+				"{{\"t\":\"move\",\"turn\":{},\"piece\":\"{}\",\"land\":\"{}\",\"nodes\":{},\"clears\":{},\"placed\":{},\"dead\":{},\"info\":\"{}\"}}\n",
+				turn, rec.piece, land_text(land), rec.nodes,
+				rec.clears, rec.pieces_placed, rec.dead ? 1 : 0, rec.tree_info).wait();
+		}
+	}
+
+	utils::console("[single] seed={} ms={} threads={} pieces={} clears={} dead={} avg_nodes={} fallbacks={} op_failures={}\n",
+		o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.deaded ? 1 : 0,
+		b.moves.empty() ? 0 : (std::accumulate(b.moves.begin(), b.moves.end(), 0,
+			[](int acc, const auto& m) { return acc + m.nodes; }) / static_cast<int>(b.moves.size())),
+		b.fallbacks, b.op_failures);
+
+	if (out) {
+		utils::console(out,
+			"{{\"t\":\"summary\",\"mode\":\"single\",\"seed\":{},\"ms\":{},\"threads\":{},\"pieces\":{},\"clears\":{},\"dead\":{}}}\n",
+			o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.deaded ? 1 : 0).wait();
+	}
+	return 0;
+}
+
+int run_duel(const Options& o) {
+	std::ofstream out;
+	if (!o.out.empty()) {
+		out.open(o.out, std::ios::out | std::ios::trunc | std::ios::binary);
+	}
+
+	int wins_a = 0, wins_b = 0, draws = 0;
+	for (int m = 0; m < o.matches; ++m) {
+		const unsigned seed = o.seed + static_cast<unsigned>(m);
+
+		HeadlessBot a, b;
+		a.bot.thread_num = static_cast<unsigned>(o.a_threads);
+		b.bot.thread_num = static_cast<unsigned>(o.b_threads);
+		a.bot.beam_width = static_cast<unsigned>(o.a_width);
+		b.bot.beam_width = static_cast<unsigned>(o.b_width);
+		a.restart(seed);
+		b.restart(seed);
+		// 真实对战：互相发垃圾行（与 src/bot.cpp 的 Battle 模式一致）。
+		a.setOpponent(&b);
+		b.setOpponent(&a);
+
+		int turn = 0;
+		for (; turn < o.pieces && !a.gd.deaded && !b.gd.deaded; ++turn) {
+			a.caculateBot(o.a_ms);
+			a.playPath(a.getStep());
+			if (a.gd.deaded) break;
+			b.caculateBot(o.b_ms);
+			b.playPath(b.getStep());
+		}
+
+		int w = 0; // 1=A, 2=B, 0=draw
+		if (a.gd.deaded && !b.gd.deaded) w = 2;
+		else if (b.gd.deaded && !a.gd.deaded) w = 1;
+		else if (a.gd.deaded && b.gd.deaded) w = (a.gd.clear == b.gd.clear) ? 0 : (a.gd.clear > b.gd.clear ? 1 : 2);
+		else w = (a.gd.clear == b.gd.clear) ? 0 : (a.gd.clear > b.gd.clear ? 1 : 2);
+
+		if (w == 1) ++wins_a;
+		else if (w == 2) ++wins_b;
+		else ++draws;
+
+		if (out) {
+			utils::console(out,
+				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{}}}\n",
+				m, seed, w == 1 ? "A" : (w == 2 ? "B" : "D"),
+				a.gd.clear, b.gd.clear, a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn).wait();
+		}
+	}
+
+	utils::console("[duel] A(ms={},thr={}) vs B(ms={},thr={}) matches={} -> A:{} B:{} draw:{}\n",
+		o.a_ms, o.a_threads, o.b_ms, o.b_threads, o.matches, wins_a, wins_b, draws);
+
+	if (out) {
+		utils::console(out,
+			"{{\"t\":\"duel_summary\",\"a_ms\":{},\"b_ms\":{},\"a_threads\":{},\"b_threads\":{},\"matches\":{},\"a_wins\":{},\"b_wins\":{},\"draws\":{}}}\n",
+			o.a_ms, o.b_ms, o.a_threads, o.b_threads, o.matches, wins_a, wins_b, draws).wait();
+	}
+	return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+	utils::fatal::Install();
+	utils::log().prefix = "[exp] ";
+	utils::log().cout_color = "";
+
+	const Options o = parse(argc, argv);
+	utils::console("mode={} ms={} a_ms={} b_ms={} threads={}/{} pieces={} matches={} seed={}\n",
+		o.mode, o.ms, o.a_ms, o.b_ms, o.a_threads, o.b_threads, o.pieces, o.matches, o.seed);
+
+	if (o.mode == "duel") {
+		return run_duel(o);
+	}
+	return run_single(o);
+}

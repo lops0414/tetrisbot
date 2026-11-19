@@ -141,6 +141,21 @@ enable_project_warnings(bot_demo)
 source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} bot_demo_sources)
 
 # ============================================================================
+#  6) test/exp —— 搜索收敛性实验台（诊断用；不是单元测试）
+# ============================================================================
+option(TETRIS_BUILD_EXPERIMENTS "Build diagnostic experiment harness under test/exp" ON)
+
+if(TETRIS_BUILD_EXPERIMENTS)
+    set(experiment_sources "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/bot_experiment.cpp")
+
+    add_executable(bot_experiment ${experiment_sources})
+    target_compile_features(bot_experiment PRIVATE cxx_std_23)
+    target_link_libraries(bot_experiment PRIVATE tetris_modules)
+    enable_project_warnings(bot_experiment)
+    source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} experiment_sources)
+endif()
+
+# ============================================================================
 #  5) test/unit —— 单元测试（必须 import utils.fatal_trap）
 # ============================================================================
 option(TETRIS_BUILD_TESTS "Build unit tests under test/unit" ON)

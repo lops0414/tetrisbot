@@ -5,6 +5,7 @@ C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：�
 
 - 工程规则：[RULES.md](RULES.md)（**改代码前必读**）
 - Agent 入口：[AGENTS.md](AGENTS.md)
+- 搜索诊断报告：[DIAGNOSIS.md](DIAGNOSIS.md)（收敛性证据、修复与实测）
 - 构建脚本：[CMakeLists.txt](CMakeLists.txt) + [cmake/Rules.cmake](cmake/Rules.cmake)
 
 ---
@@ -115,11 +116,31 @@ cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DTETRIS_BUILD_TESTS=OFF -
 build/TetrisBot.slnx                      VS 解决方案（VS 2026 的 XML 解决方案格式）
 bin/Release/bot_demo.exe                  主程序
 bin/Release/unit_tests.exe                单元测试
+bin/Release/bot_experiment.exe            搜索收敛性实验台（诊断用）
 build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 ```
 
 > 输出目录由 `CMakeLists.txt` 的 `TETRIS_RUNTIME_OUTPUT_DIR` 控制，默认 `bin/`；
 > 想换位置就配置时传 `-DTETRIS_RUNTIME_OUTPUT_DIR=D:/somewhere`。
+
+### 搜索实验台（可选）
+
+`bot_experiment` 用于“同种子、只改算力”的对照实验，以及带垃圾行的 AI 对战：
+
+```powershell
+# 单机：同一种子，不同时间预算
+.\bin\Release\bot_experiment.exe --mode single --ms 200 --pieces 300 --seed 12345 --out diag\run.jsonl
+
+# 对战：1 线程 vs 2 线程（对面会真实发垃圾行）
+.\bin\Release\bot_experiment.exe --mode duel --ms 100 --a-threads 1 --b-threads 2 --matches 20 --pieces 200 --seed 3000
+
+# 对战：100ms vs 200ms / 不同束宽
+.\bin\Release\bot_experiment.exe --mode duel --a-ms 100 --b-ms 200 --matches 10 --pieces 150 --seed 3000
+.\bin\Release\bot_experiment.exe --mode duel --a-width 16 --b-width 128 --matches 24 --pieces 120 --seed 500
+```
+
+诊断埋点（JSONL）：设 `TETRIS_TRACE_FILE=<path>` 记录每轮 `getBest` 的完整证据，
+再加 `TETRIS_TRACE_RUNS=1` 记录每次扩展的路径 / 深度 / 最优项替换。产物默认写到 `diag/`（已 gitignore）。
 
 ### 在 Visual Studio 里打开
 

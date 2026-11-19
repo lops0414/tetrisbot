@@ -233,6 +233,8 @@ public:
 	bool ccw();
 	bool cw();
 	void restart();
+	// 用固定种子重开（实验用：两个 bot 可喂完全相同的发牌序列）。
+	void restart(unsigned seed);
 	void switchMode(std::size_t , bool = false);
 	TetrisNode gen_piece(Piece);
 
