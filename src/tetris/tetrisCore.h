@@ -1031,6 +1031,9 @@ public:
 //  说明：这是诊断证据文件，不是用户可见消息，因此用独立 ofstream 而不是
 //  utils::console（异步队列会干扰时序与吞吐测量）。
 // ============================================================================
+// 盘面安全项在价值里的权重（越大越保守；攻击为主，安全用来破等值）。
+inline constexpr double tetris_board_weight = 0.01;
+
 namespace tetris_trace {
 
 	inline const char* trace_path() {
@@ -1619,7 +1622,7 @@ public:
 			const double attack_rate = attack_sum / depth;
 			const double attack_eff = attack_sum / (lines_sum + 1.0);
 			const double board_rate = (reward_sum + node->props.raw.eval.value) / depth;
-			return attack_rate + 0.5 * attack_eff + board_rate * 5e-4;
+			return attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight;
 		}
 	};
 
@@ -1856,7 +1859,7 @@ public:
 			// 攻击效率（发送攻击 / 消行），+1 平滑避免 0 行时爆表；
 			// 目标同时看“总攻击”和“攻击效率”，盘面质量只做极小的 tie-break。
 			const double attack_eff = attack_acc / (lines_acc + 1.0);
-			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * 5e-4;
+			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight;
 
 			Evaluator::ValueEx value{};
 			value.value = normalized;

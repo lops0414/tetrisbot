@@ -244,11 +244,26 @@ int run_duel(const Options& o) {
 
 		int turn = 0;
 		for (; turn < o.pieces && !a.gd.deaded && !b.gd.deaded; ++turn) {
-			a.caculateBot(o.a_ms);
-			a.playPath(a.getStep());
-			if (a.gd.deaded) break;
-			b.caculateBot(o.b_ms);
-			b.playPath(b.getStep());
+			// 逐回合交替先手：避免“A 总是先手”把 A 的垃圾提前压给 B，造成系统性偏差。
+			const bool a_first = (turn % 2 == 0);
+			auto step_a = [&]() {
+				a.caculateBot(o.a_ms);
+				a.playPath(a.getStep());
+				};
+			auto step_b = [&]() {
+				b.caculateBot(o.b_ms);
+				b.playPath(b.getStep());
+				};
+			if (a_first) {
+				step_a();
+				if (a.gd.deaded) break;
+				step_b();
+			}
+			else {
+				step_b();
+				if (b.gd.deaded) break;
+				step_a();
+			}
 		}
 
 		int w = 0; // 1=A, 2=B, 0=draw
