@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  Tetris:Core —— 搜索 / 评估 / 树 / 调度器
 //
 //  规则：本文件是模块分区接口单元，文件名保持 .h。
@@ -2355,7 +2355,7 @@ public:
 		bool delete_byself = true;
 		unsigned int thread_num = 1;
 		unsigned int beam_width = 0;   // >0 = 固定宽度单次束搜索（对照实验）
-		unsigned int mc_width = 1024;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
+		unsigned int mc_width = 1536;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
 		unsigned int mc_seed = 0;      // MC 采样种子（不同 bot 用不同值，避免样本相关）
 	};
 
@@ -2615,25 +2615,28 @@ public:
 		// ????????????????????????????
 		// 100ms ?????400ms ?? 6 ? ?? ???????????????
 		const std::size_t width = cfg.beam_width != 0 ? cfg.beam_width : cfg.mc_width;
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
+		const auto budget = std::chrono::milliseconds(limitTime);
+		const auto t_start = std::chrono::steady_clock::now();
 		const int max_depth = static_cast<int>(dp.size());
 		for (int depth = 1; depth <= max_depth; ++depth) {
+			if (std::chrono::steady_clock::now() - t_start >= budget) {
+				break;
+			}
 			context->root.reset(nullptr);
 			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
-			const auto t0 = std::chrono::steady_clock::now();
 			auto result = context->beam_search(width, upAtt, parallel_for, depth);
-			const auto elapsed = std::chrono::steady_clock::now() - t0;
+			const auto used = std::chrono::steady_clock::now() - t_start;
+			if (used > budget) {
+				break;   // ??????????????????
+			}
 			if (result.depth > 0) {
 				beam_plan_ = std::move(result.plan);
 				beam_is_hold_ = result.is_hold;
 				beam_nodes_ = result.nodes;
 				beam_width_ = width;
 				beam_depth_ = result.depth;
-				beam_info_ = std::format("id w={} d={} v={:.1f}", width, result.depth, result.value);
-			}
-			const auto remain = deadline - std::chrono::steady_clock::now();
-			if (remain <= elapsed) {
-				break;
+				beam_info_ = std::format("id w={} d={} v={:.1f} t={}ms", width, result.depth, result.value,
+					static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(used).count()));
 			}
 		}
 		return;
