@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //  Tetris:Core —— 搜索 / 评估 / 树 / 调度器
 //
 //  规则：本文件是模块分区接口单元，文件名保持 .h。
@@ -1706,7 +1706,8 @@ public:
 			double best_score = -1e18;
 			for (auto* c : node->children) {
 				const double mean = c->mcts_visits > 0 ? c->mcts_sum / c->mcts_visits : 0.0;
-				const double explore = 1.5 * std::sqrt(ln_n / (static_cast<double>(c->mcts_visits) + 1.0));
+				const double n_eff = static_cast<double>(c->mcts_visits + c->mcts_pending) + 1.0;
+				const double explore = 1.5 * std::sqrt(ln_n / n_eff);
 				const double score = mean + explore;
 				if (score > best_score) {
 					best_score = score;
@@ -1717,6 +1718,7 @@ public:
 				break;
 			}
 			const bool used_hold = best->parent->hold == Piece::None && best->hold != Piece::None;
+			best->mcts_pending++;
 			node = best;
 			path.push_back(node);
 			ndx += 1 + (used_hold ? 1 : 0);
@@ -1762,6 +1764,9 @@ public:
 				for (auto* n : it.path) {
 					n->mcts_visits++;
 					n->mcts_sum += it.value;
+					if (n->mcts_pending > 0) {
+						n->mcts_pending--;
+					}
 				}
 			}
 			sims += batch.size();
@@ -1785,10 +1790,10 @@ public:
 		return out;
 	}
 	template<class ParallelFor>
-	BeamResult beam_search(std::size_t width, int upAtt, ParallelFor&& parallel_for) {
+	BeamResult beam_search(std::size_t width, int upAtt, ParallelFor&& parallel_for, int depth_limit = 0) {
 		BeamResult out{};
 		auto* root_node = root.get();
-		const int max_depth = static_cast<int>(nexts.size());
+		const int max_depth = depth_limit > 0 ? (std::min)(depth_limit, static_cast<int>(nexts.size())) : static_cast<int>(nexts.size());
 		const std::size_t start_count = static_cast<std::size_t>(count.load());
 
 		std::vector<BeamEntry> frontier;
@@ -1953,6 +1958,7 @@ private:
 	// 真 MCTS：平均回溯的累计值与访问次数（只在主线程备份，故用普通字段）。
 	int mcts_visits = 0;
 	double mcts_sum = 0.0;
+	int mcts_pending = 0;   // 并行虚拟损失占用
 	std::atomic<bool> marked = false;
 	bool isHold = false, isHoldLock = false;
 	Piece cur = Piece::None, hold = Piece::None;
@@ -2349,7 +2355,7 @@ public:
 		bool delete_byself = true;
 		unsigned int thread_num = 1;
 		unsigned int beam_width = 0;   // >0 = 固定宽度单次束搜索（对照实验）
-		unsigned int mc_width = 32;    // MC 采样时每个样本的束宽
+		unsigned int mc_width = 1024;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
 		unsigned int mc_seed = 0;      // MC 采样种子（不同 bot 用不同值，避免样本相关）
 	};
 
@@ -2606,19 +2612,29 @@ public:
 			}
 			};
 
-		const std::size_t workers = (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(thread_num));
+		// ????????????????????????????
+		// 100ms ?????400ms ?? 6 ? ?? ???????????????
+		const std::size_t width = cfg.beam_width != 0 ? cfg.beam_width : cfg.mc_width;
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
-
-		context->root.reset(nullptr);
-		context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
-		auto result = context->mcts_search(upAtt, workers, parallel_for, deadline);
-		if (result.depth > 0) {
-			beam_plan_ = std::move(result.plan);
-			beam_is_hold_ = result.is_hold;
-			beam_nodes_ = result.nodes;
-			beam_width_ = 0;
-			beam_depth_ = result.depth;
-			beam_info_ = std::format("mcts sims={} v={:.3f}", result.sims, result.value);
+		const int max_depth = static_cast<int>(dp.size());
+		for (int depth = 1; depth <= max_depth; ++depth) {
+			context->root.reset(nullptr);
+			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
+			const auto t0 = std::chrono::steady_clock::now();
+			auto result = context->beam_search(width, upAtt, parallel_for, depth);
+			const auto elapsed = std::chrono::steady_clock::now() - t0;
+			if (result.depth > 0) {
+				beam_plan_ = std::move(result.plan);
+				beam_is_hold_ = result.is_hold;
+				beam_nodes_ = result.nodes;
+				beam_width_ = width;
+				beam_depth_ = result.depth;
+				beam_info_ = std::format("id w={} d={} v={:.1f}", width, result.depth, result.value);
+			}
+			const auto remain = deadline - std::chrono::steady_clock::now();
+			if (remain <= elapsed) {
+				break;
+			}
 		}
 		return;
 	}
