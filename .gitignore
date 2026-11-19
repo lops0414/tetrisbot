@@ -13,6 +13,7 @@ CMakeUserPresets.json
 # ---- Visual Studio 生成物 ----
 /.vs/
 *.sln
+*.slnx
 *.vcxproj
 *.vcxproj.filters
 *.vcxproj.user

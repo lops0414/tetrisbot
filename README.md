@@ -1,0 +1,151 @@
+# TetrisBot
+
+C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：搜索树 + 启发式评估，
+支持双 AI 对战与自动演示。仅保留一个可执行目标 `bot_demo`，配套 `test/unit` 单元测试。
+
+- 工程规则：[RULES.md](RULES.md)（**改代码前必读**）
+- Agent 入口：[AGENTS.md](AGENTS.md)
+- 构建脚本：[CMakeLists.txt](CMakeLists.txt) + [cmake/Rules.cmake](cmake/Rules.cmake)
+
+---
+
+## 项目组织
+
+```
+tetrisBotWip/
+├─ CMakeLists.txt              构建入口（只有 bot_demo / unit_tests 两个可执行目标）
+├─ cmake/Rules.cmake           规则实现：add_module_units / source_group_by_dir / /utf-8
+├─ RULES.md  AGENTS.md         工程约束 / Agent 入口
+├─ 3rdparty/
+│  ├─ traits.h                 模块 traits：只放编译期 / 模板元编程
+│  ├─ tool/                    运行期组件，各自一个模块
+│  │  ├─ bitwise.h             tool.bitwise     bitwise::min/max/abs
+│  │  ├─ containers.h          tool.containers  trivail_vector / dynamic_bitset
+│  │  ├─ sync.h                tool.sync        Spinlock / atomic_mutex / atomic_shared_mutex
+│  │  ├─ stack.h               tool.stack       lock_free_stack
+│  │  └─ coro.h                tool.coro        coro::async_manual_reset_event / task
+│  ├─ pdqsort.h                模块 pdqsort
+│  ├─ thread_pool.h            模块 dp.thread_pool
+│  └─ timer.hpp                模块 utils.timer
+├─ deps/utils/
+│  ├─ property.hpp             模块 utils.property   common::Property
+│  ├─ aver.hpp                 模块 utils.aver       aver::verify
+│  ├─ console.hpp              模块 utils.console    utils::console（异步 + 格式化）
+│  └─ fatal_trap.hpp           模块 utils.fatal_trap 崩溃/断言钩子（Windows）
+├─ src/
+│  ├─ bot.cpp                  bot_demo 主程序（import 使用方）
+│  └─ tetris/
+│     ├─ tetris.h              主模块 Tetris（重导出三个分区）
+│     ├─ tetrisBase.h/.cpp     Tetris:Base   棋盘 / 方块 / 操作 / 旋转表
+│     ├─ tetrisCore.h          Tetris:Core   搜索 / 评估 / 树 / 调度器
+│     └─ tetrisGame.h/.cpp     Tetris:Game   随机 / Hold / 录制 / 模式 / 状态机
+└─ test/unit/test_tetris.cpp   单元测试（aver::verify + utils.fatal_trap）
+```
+
+模块依赖是单向的：
+
+```
+utils.*  ←  traits / tool.*  ←  Tetris:Base  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
+```
+
+`src/tetris/*.h` 是三个**模块分区**的接口单元，`.cpp` 是主模块 `Tetris` 的**实现单元**
+（`module Tetris;`），因此文件名仍然是普通的 `.h` / `.cpp`。
+
+---
+
+## 环境要求
+
+| 项目 | 要求 |
+|---|---|
+| 操作系统 | Windows 10/11 x64（`utils.fatal_trap` 依赖 DbgHelp，故测试目标目前仅 Windows） |
+| 编译器 | MSVC 19.52+ / VS 2026，需支持 C++23 `import std` |
+| 构建工具 | CMake ≥ 4.0 |
+| 生成器 | "Visual Studio 18 2026"（推荐，能在 VS 里看到 `source_group_by_dir` 分组） |
+
+> 关键前提：`CMAKE_CXX_MODULE_STD=ON` + `/std:c++latest`，否则 `import std;` 找不到 std 模块。
+
+---
+
+## 使用 CMake 编译
+
+在仓库根目录执行（PowerShell / cmd 均可）：
+
+```powershell
+# 1) 配置（生成 build/，VS 解决方案为 build/TetrisBot.slnx）
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+
+# 2) 编译（多配置生成器必须带 --config）
+cmake --build build --config Release
+
+# 3) 运行
+.\build\bin\Release\bot_demo.exe
+
+# 4) 单元测试
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Debug 构建把 `--config Release` 换成 `--config Debug` 即可。
+
+### 从头重来
+
+```powershell
+Remove-Item build -Recurse -Force
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release
+```
+
+### 构建选项
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `TETRIS_BUILD_TESTS` | `ON` | 是否构建 `unit_tests`（测试统一在 `test/unit/`） |
+| `TETRIS_STRIP_ANSI_IN_FILE_LOGS` | `ON` | 输出到文件流时是否剥离 ANSI 转义码（对应编译期常量 `utils::strip_ansi_for_file_stream`） |
+
+```powershell
+# 例：不构建测试，并保留写进文件的 ANSI 转义码
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DTETRIS_BUILD_TESTS=OFF -DTETRIS_STRIP_ANSI_IN_FILE_LOGS=OFF
+```
+
+### 产物位置
+
+```
+build/TetrisBot.slnx                      VS 解决方案（VS 2026 的 XML 解决方案格式）
+build/bin/Release/bot_demo.exe            主程序
+build/bin/Release/unit_tests.exe          单元测试
+build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
+```
+
+### 在 Visual Studio 里打开
+
+打开 `build/TetrisBot.slnx`（VS 2026 直接双击即可），启动项目已设为 `bot_demo`；解决方案资源管理器会按真实目录
+分组显示源码（`Sources\src\tetris`、`Sources\deps\utils`、`Sources\3rdparty\tool` 等），
+这是 `source_group_by_dir` 的效果。
+
+---
+
+## 运行行为
+
+- `bot_demo` 默认跑 `1000` 局 **1 线程 vs 2 线程** 的 AI 对战，终端实时刷新棋盘与状态
+  （`nodes` 是每步搜索节点数，`+N comboX` 是攻击信息），`Ctrl+C` 退出。
+- 想改成单人自动演示：把 [src/bot.cpp](src/bot.cpp) 里的 `run_method` 改成
+  `Method::Demo` 后重新编译。
+- 所有打印都走 `utils::console`（后台打印/落盘/回放三线程，异步不阻塞搜索）；
+  输出重定向到文件时默认不写 ANSI 转义码。
+- 断言一律 `aver::verify`，Release 下同样生效；测试进程被 CRT 断言 / SEH 打断时，
+  `utils.fatal_trap` 会以退出码 `3`（断言）或 `4`（SEH）结束，并把调用栈写到
+  exe 同目录的 `fatal_trap.txt`，不会弹模态框挂死。
+
+---
+
+## 常见问题
+
+| 现象 | 原因与处理 |
+|---|---|
+| `error C2230: 无法找到模块 std` | 没启用 `import std`：确认 `CMAKE_CXX_MODULE_STD=ON`、使用 C++23 工具链 |
+| `not scheduled for compilation` | 模块接口单元没走 `add_module_units()`（需要 `LANGUAGE CXX`），见 [cmake/Rules.cmake](cmake/Rules.cmake) |
+| `error C7620: 不是接口单元` | 给模块分区写了独立实现单元；分区实体应由主模块实现单元（`module Tetris;`）定义 |
+| VS 里中文注释乱码 | 源文件必须是 UTF-8 **带 BOM**；不要用 PowerShell / Python 文本级改写源码，见 RULES.md RULE-9（`.md` 文档则是 UTF-8 无 BOM，方便各类 Markdown 工具） |
+| `fatal_trap.txt` 里中文显示成乱码 | 只是控制台编码问题（文件本身是 UTF-8），用 UTF-8 方式打开即可 |
+
+更多硬性约束（文件名、模块化、`import std`、打印/断言、测试位置、编码）见
+[RULES.md](RULES.md)。
