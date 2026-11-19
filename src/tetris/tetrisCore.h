@@ -1644,8 +1644,146 @@ public:
 			double score = 0.0;
 		};
 		std::vector<RootScore> roots;
+		std::size_t sims = 0;   // MCTS 模拟次数
 	};
 
+	int mcts_up_att = 0;
+
+	// 从 start 起用“贪心最优落点”把剩余步数走完（固定总视界 = nexts.size）。
+	double rollout_value(TreeNode* start, int ndx, int up, int depth) {
+		double acc = 0.0;
+		TreeNode* cur = start;
+		std::vector<TreeNode*> temp;
+		const int max_depth = static_cast<int>(nexts.size());
+		while (depth < max_depth && cur->cur != Piece::None) {
+			auto&& result = cur->search(ndx, up);
+			auto& produced = result.second.container;
+			TreeNode* best = nullptr;
+			for (auto* c : produced) {
+				if (best == nullptr || c->props.evaluation.value > best->props.evaluation.value) {
+					best = c;
+				}
+			}
+			for (auto* c : produced) {
+				if (c != best) {
+					this->dealloc_node(c);
+				}
+			}
+			if (best == nullptr) {
+				break;
+			}
+			temp.push_back(best);
+			acc += best->props.raw.reward.value
+				+ 10.0 * static_cast<double>(best->props.status.attack);
+			const int atk = best->props.status.attack;
+			up = (up - atk) * (up >= atk);
+			cur = best;
+			++depth;
+			++ndx;
+		}
+		const double board = (cur->props.raw.eval.value - root_phi)
+			/ static_cast<double>((std::max)(1, max_depth));
+		// 归一化到 ~O(1)，否则 UCB 的探索项（~1）会被几百量级的价值淹没。
+		const double v = (acc + board) / 100.0;
+		for (auto* n : temp) {
+			this->dealloc_node(n);
+		}
+		return v;
+	}
+
+	// UCB 选择到叶子；必要时把叶子展开一次。
+	TreeNode* select_leaf(std::vector<TreeNode*>& path, int& ndx, int& up, int& depth) {
+		TreeNode* node = root.get();
+		path.clear();
+		path.push_back(node);
+		ndx = 0;
+		up = mcts_up_att;
+		depth = 0;
+		const int max_depth = static_cast<int>(nexts.size());
+		while (!node->leaf && !node->children.empty()) {
+			const double ln_n = std::log(static_cast<double>(node->mcts_visits) + 1.0);
+			TreeNode* best = nullptr;
+			double best_score = -1e18;
+			for (auto* c : node->children) {
+				const double mean = c->mcts_visits > 0 ? c->mcts_sum / c->mcts_visits : 0.0;
+				const double explore = 1.5 * std::sqrt(ln_n / (static_cast<double>(c->mcts_visits) + 1.0));
+				const double score = mean + explore;
+				if (score > best_score) {
+					best_score = score;
+					best = c;
+				}
+			}
+			if (best == nullptr) {
+				break;
+			}
+			const bool used_hold = best->parent->hold == Piece::None && best->hold != Piece::None;
+			node = best;
+			path.push_back(node);
+			ndx += 1 + (used_hold ? 1 : 0);
+			const int atk = node->props.status.attack;
+			up = (up - atk) * (up >= atk);
+			++depth;
+		}
+		if (node->leaf && node->cur != Piece::None && depth < max_depth) {
+			auto&& result = node->search(ndx, up);
+			node->children = std::move(result.second.container);
+			node->leaf = false;
+		}
+		return node;
+	}
+
+	// 真 MCTS：叶并行（一批叶子并行 rollout，主线程统一平均回溯）。
+	template<class ParallelFor>
+	BeamResult mcts_search(int upAtt, std::size_t workers, ParallelFor&& parallel_for,
+		std::chrono::steady_clock::time_point deadline) {
+		mcts_up_att = upAtt;
+		BeamResult out{};
+		auto* root_node = root.get();
+		const std::size_t batch_size = (std::max)(std::size_t{ 1 }, workers);
+
+		struct Item {
+			TreeNode* leaf = nullptr;
+			std::vector<TreeNode*> path;
+			int ndx = 0, up = 0, depth = 0;
+			double value = 0.0;
+		};
+
+		std::size_t sims = 0;
+		while (std::chrono::steady_clock::now() < deadline) {
+			std::vector<Item> batch(batch_size);
+			for (auto& it : batch) {
+				it.leaf = select_leaf(it.path, it.ndx, it.up, it.depth);
+			}
+			parallel_for(batch.size(), [&](std::size_t i) {
+				auto& it = batch[i];
+				it.value = rollout_value(it.leaf, it.ndx, it.up, it.depth);
+				});
+			for (auto& it : batch) {
+				for (auto* n : it.path) {
+					n->mcts_visits++;
+					n->mcts_sum += it.value;
+				}
+			}
+			sims += batch.size();
+		}
+
+		TreeNode* best = nullptr;
+		for (auto* c : root_node->children) {
+			if (best == nullptr || c->mcts_visits > best->mcts_visits) {
+				best = c;
+			}
+		}
+		if (best != nullptr) {
+			out.plan = { best->props.land_node };
+			out.is_hold = best->isHold;
+			out.value = best->mcts_visits > 0 ? best->mcts_sum / static_cast<double>(best->mcts_visits) : 0.0;
+			out.depth = 1;
+			out.complete = true;
+			out.nodes = static_cast<std::size_t>(count.load());
+			out.sims = sims;
+		}
+		return out;
+	}
 	template<class ParallelFor>
 	BeamResult beam_search(std::size_t width, int upAtt, ParallelFor&& parallel_for) {
 		BeamResult out{};
@@ -1812,6 +1950,9 @@ private:
 	// 诊断：被遍历/扩展的次数，以及子树里已展开的最大深度（相对本节点）。
 	std::atomic<int> visits{ 0 };
 	std::atomic<int> deepest{ 0 };
+	// 真 MCTS：平均回溯的累计值与访问次数（只在主线程备份，故用普通字段）。
+	int mcts_visits = 0;
+	double mcts_sum = 0.0;
 	std::atomic<bool> marked = false;
 	bool isHold = false, isHoldLock = false;
 	Piece cur = Piece::None, hold = Piece::None;
@@ -2465,77 +2606,23 @@ public:
 			}
 			};
 
-		const std::size_t sample_width = cfg.mc_width != 0 ? cfg.mc_width : 32u;
-		const std::array<Piece, 7> bag_pieces{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+		const std::size_t workers = (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(thread_num));
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
 
-		struct Acc {
-			double sum = 0.0;
-			std::size_t n = 0;
-			bool is_hold = false;
-		};
-		std::vector<std::pair<TetrisNode, Acc>> acc;
-		std::uint32_t sample_idx = 0;
-		std::size_t total_nodes = 0;
-		int last_depth = 0;
-
-		while (true) {
-			auto sample = dp;   // 已知的 6 步
-			std::array<Piece, 7> perm = bag_pieces;
-			std::mt19937 rng(0x9e3779b9u ^ (sample_idx * 0x85ebca6bu)
-				^ static_cast<std::uint32_t>(limitTime) ^ (cfg.mc_seed * 0x27d4eb2du));
-			std::shuffle(perm.begin(), perm.end(), rng);
-			sample.insert(sample.end(), perm.begin(), perm.end());
-
-			context->root.reset(nullptr);
-			context->createRoot(cur, field, sample, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
-			auto result = context->beam_search(sample_width, upAtt, parallel_for);
-
-			if (result.depth > 0 && !result.roots.empty()) {
-				total_nodes += result.nodes;
-				last_depth = result.depth;
-				for (auto& r : result.roots) {
-					bool merged = false;
-					for (auto& a : acc) {
-						if (a.first == r.land) {
-							a.second.sum += r.score;
-							a.second.n++;
-							a.second.is_hold = r.is_hold;
-							merged = true;
-							break;
-						}
-					}
-					if (!merged) {
-						acc.push_back({ r.land, Acc{ r.score, 1, r.is_hold } });
-					}
-				}
-				++sample_idx;
-			}
-
-			if (std::chrono::steady_clock::now() >= deadline || sample_idx >= 4096) {
-				break;
-			}
+		context->root.reset(nullptr);
+		context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
+		auto result = context->mcts_search(upAtt, workers, parallel_for, deadline);
+		if (result.depth > 0) {
+			beam_plan_ = std::move(result.plan);
+			beam_is_hold_ = result.is_hold;
+			beam_nodes_ = result.nodes;
+			beam_width_ = 0;
+			beam_depth_ = result.depth;
+			beam_info_ = std::format("mcts sims={} v={:.3f}", result.sims, result.value);
 		}
-
-		if (!acc.empty()) {
-			auto best = std::max_element(acc.begin(), acc.end(), [](const auto& x, const auto& y) {
-				return (x.second.sum / static_cast<double>(x.second.n))
-					< (y.second.sum / static_cast<double>(y.second.n));
-				});
-			beam_plan_ = { best->first };
-			beam_is_hold_ = best->second.is_hold;
-			beam_nodes_ = total_nodes;
-			beam_width_ = sample_width;
-			beam_depth_ = last_depth;
-			beam_info_ = std::format("mc s={} w={} d={} avg={:.3f}",
-				sample_idx, sample_width, last_depth,
-				best->second.sum / static_cast<double>(best->second.n));
-		}
-
 		return;
 	}
 
-	// 最近一次决策实际使用的束宽/深度（诊断用）。
 	std::size_t last_beam_width() const { return beam_width_; }
 	std::size_t last_beam_depth() const { return static_cast<std::size_t>(beam_depth_); }
 
