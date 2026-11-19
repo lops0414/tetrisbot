@@ -291,10 +291,10 @@ int run_duel(const Options& o) {
 
 		if (out) {
 			utils::console(out,
-				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_attack\":{},\"b_attack\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{}}}\n",
+				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_attack\":{},\"b_attack\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{},\"a_w\":{},\"b_w\":{}}}\n",
 				m, seed, w == 1 ? "A" : (w == 2 ? "B" : "D"),
 				a.gd.clear, b.gd.clear, a.gd.attack, b.gd.attack,
-				a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn).wait();
+				a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn, a.bot.last_beam_width(), b.bot.last_beam_width()).wait();
 		}
 	}
 

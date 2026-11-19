@@ -2191,6 +2191,9 @@ private:
 	std::unique_ptr<dp::thread_pool<>> thread_pool;
 	bool eval_args_freshed;
 
+	// 首回合标定后整局复用的束宽（0 = 尚未标定）。
+	std::size_t calibrated_width_ = 0;
+
 	// 最近一次束搜索的决策与统计（供 suggest 使用）。
 	std::vector<TetrisNode> beam_plan_;
 	bool beam_is_hold_ = false;
@@ -2378,20 +2381,29 @@ public:
 		// 定视界最优优先树搜索：所有候选都在同一个完整深度上比较（跨深度公平），
 		// 宽度按时间预算自适应翻倍（1,2,4,…），只接受“跑完整深度”的结果，
 		// 因此算力越高，保留的候选集越大（含前一次的超集），决策价值单调不降。
+		// 按线程数把 frontier 切成连续块，每块一个任务：避免“每父节点一个 future”
+		// 在宽度几百时被任务调度开销吃掉并行收益。
 		auto parallel_for = [&](std::size_t n, auto&& body) {
 			if (n == 0) {
 				return;
 			}
-			if (thread_num <= 1 || n <= 2) {
+			const std::size_t workers = (std::min)(static_cast<std::size_t>(thread_num), n);
+			if (workers <= 1) {
 				for (std::size_t i = 0; i < n; ++i) {
 					body(i);
 				}
 				return;
 			}
 			std::vector<std::future<void>> pending;
-			pending.reserve(n);
-			for (std::size_t i = 0; i < n; ++i) {
-				pending.push_back(thread_pool->enqueue([&body, i]() { body(i); }));
+			pending.reserve(workers);
+			for (std::size_t w = 0; w < workers; ++w) {
+				const std::size_t begin = n * w / workers;
+				const std::size_t end = n * (w + 1) / workers;
+				pending.push_back(thread_pool->enqueue([&body, begin, end]() {
+					for (std::size_t i = begin; i < end; ++i) {
+						body(i);
+					}
+					}));
 			}
 			for (auto& f : pending) {
 				f.get();
@@ -2399,7 +2411,8 @@ public:
 			};
 
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
-		for (std::size_t width = 1;; width *= 2) {
+
+		for (std::size_t width = (calibrated_width_ != 0 ? calibrated_width_ : 1);; width *= 2) {
 			context->root.reset(nullptr);
 			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
 
@@ -2407,7 +2420,7 @@ public:
 			auto result = context->beam_search(width, upAtt, parallel_for);
 			const auto elapsed = std::chrono::steady_clock::now() - t0;
 
-			if (result.depth > 0 && (result.complete || beam_plan_.empty())) {
+			if (result.depth > 0 && (result.complete || beam_plan_.empty() || result.depth >= beam_depth_)) {
 				beam_plan_ = std::move(result.plan);
 				beam_is_hold_ = result.is_hold;
 				beam_nodes_ = result.nodes;
@@ -2417,17 +2430,25 @@ public:
 					width, result.depth, result.value, result.complete ? "" : "(partial)");
 			}
 
-			if (!result.complete || width >= 4096) {
+			// 已经标定过：整局固定用这个宽度，避免每回合宽度抖动导致策略抖动。
+			if (calibrated_width_ != 0) {
 				break;
 			}
+
+			// 还有足够预算就继续加宽：下一次耗时约等于本次 elapsed。
 			const auto remain = deadline - std::chrono::steady_clock::now();
-			if (remain <= std::chrono::milliseconds(0) || elapsed * 2 > remain) {
+			if (remain <= elapsed || width >= 4096) {
+				calibrated_width_ = beam_width_;
 				break;
 			}
 		}
 
 		return;
 	}
+
+	// 最近一次决策实际使用的束宽/深度（诊断用）。
+	std::size_t last_beam_width() const { return beam_width_; }
+	std::size_t last_beam_depth() const { return static_cast<std::size_t>(beam_depth_); }
 
 	std::optional<std::vector<Oper>> suggest(const GameState& state, OutInfo& out_info) {
 		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
