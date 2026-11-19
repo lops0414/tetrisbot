@@ -236,6 +236,8 @@ int run_duel(const Options& o) {
 		b.bot.thread_num = static_cast<unsigned>(o.b_threads);
 		a.bot.beam_width = static_cast<unsigned>(o.a_width);
 		b.bot.beam_width = static_cast<unsigned>(o.b_width);
+		a.bot.mc_seed = 1;
+		b.bot.mc_seed = 2;
 		a.restart(seed);
 		b.restart(seed);
 		// 真实对战：互相发垃圾行（与 src/bot.cpp 的 Battle 模式一致）。

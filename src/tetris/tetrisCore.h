@@ -1633,6 +1633,15 @@ public:
 		int depth = 0;
 		std::size_t nodes = 0;
 		bool complete = false;
+
+		// 根层每个落点的最佳分数（同一 board/当前块下与后续 bag 无关，
+		// 因此可以跨“采样的后续 bag”求平均 —— Monte Carlo 期望值）。
+		struct RootScore {
+			TetrisNode land;
+			bool is_hold = false;
+			double score = 0.0;
+		};
+		std::vector<RootScore> roots;
 	};
 
 	template<class ParallelFor>
@@ -1706,6 +1715,32 @@ public:
 		if (!frontier.empty()) {
 			auto* best = frontier.front().node;
 			out.value = frontier.front().score();
+
+			// 根层每个落点取“该子树里的最高分”，供跨样本平均。
+			for (auto& entry : frontier) {
+				TreeNode* first = entry.node;
+				while (first->parent != nullptr && first->parent != root_node) {
+					first = first->parent;
+				}
+				if (first->parent != root_node) {
+					continue;
+				}
+				const auto& land = first->props.land_node;
+				double score = entry.score();
+				bool merged = false;
+				for (auto& r : out.roots) {
+					if (r.land == land) {
+						if (score > r.score) {
+							r.score = score;
+						}
+						merged = true;
+						break;
+					}
+				}
+				if (!merged) {
+					out.roots.push_back({ land, first->isHold, score });
+				}
+			}
 			for (TreeNode* n = best; n != nullptr && n->parent != nullptr; n = n->parent) {
 				out.plan.push_back(n->props.land_node);
 			}
@@ -2168,7 +2203,9 @@ public:
 		bool use_static = false;
 		bool delete_byself = true;
 		unsigned int thread_num = 1;
-		unsigned int beam_width = 0;   // 0 = 按时间预算自适应
+		unsigned int beam_width = 0;   // >0 = 固定宽度单次束搜索（对照实验）
+		unsigned int mc_width = 32;    // MC 采样时每个样本的束宽
+		unsigned int mc_seed = 0;      // MC 采样种子（不同 bot 用不同值，避免样本相关）
 	};
 
 	struct EvalArgs {
@@ -2217,8 +2254,12 @@ public:
 	common::Property<bool> delete_byself;
 	// 评估权重。
 	common::Property<EvalArgs> board_weights;
-	// 束宽：>0 时使用固定宽度（确定性实验用），0 表示按时间预算自适应加宽。
+	// 束宽：>0 时使用固定宽度（确定性实验用），0 表示走 Monte Carlo 采样。
 	common::Property<unsigned int> beam_width;
+	// MC 采样时每个样本的束宽（越大单样本越准，但同样预算下样本数越少）。
+	common::Property<unsigned int> mc_width;
+	// MC 采样种子（对抗/对照实验里给两个 bot 不同值）。
+	common::Property<unsigned int> mc_seed;
 
 private:
 	// 属性持有 lambda，移动之后必须重新绑定到新对象。
@@ -2255,6 +2296,16 @@ private:
 		beam_width = common::Property<unsigned int>{
 			[this] { return cfg.beam_width; },
 			[this](const unsigned int& v) { cfg.beam_width = v; }
+		};
+
+		mc_seed = common::Property<unsigned int>{
+			[this] { return cfg.mc_seed; },
+			[this](const unsigned int& v) { cfg.mc_seed = v; }
+		};
+
+		mc_width = common::Property<unsigned int>{
+			[this] { return cfg.mc_width; },
+			[this](const unsigned int& v) { cfg.mc_width = v == 0u ? 1u : v; }
 		};
 	}
 
@@ -2377,12 +2428,10 @@ public:
 			return;
 		}
 
-		// ---- HBTS-MCTS-Adaptive ----
-		// 定视界最优优先树搜索：所有候选都在同一个完整深度上比较（跨深度公平），
-		// 宽度按时间预算自适应翻倍（1,2,4,…），只接受“跑完整深度”的结果，
-		// 因此算力越高，保留的候选集越大（含前一次的超集），决策价值单调不降。
-		// 按线程数把 frontier 切成连续块，每块一个任务：避免“每父节点一个 future”
-		// 在宽度几百时被任务调度开销吃掉并行收益。
+		// ---- Monte Carlo over the unknown future bag ----
+		// 规则上只能看到 6 步（displayBag）；第 7 步之后是未知的 7-bag 排列。
+		// 每次采样一个后续 bag 排列，跑一次定视界束搜索，把“根层每个落点的分数”累加，
+		// 最后按平均分选首步 —— 算力越多，采样越多，期望值方差越小。
 		auto parallel_for = [&](std::size_t n, auto&& body) {
 			if (n == 0) {
 				return;
@@ -2410,37 +2459,71 @@ public:
 			}
 			};
 
+		const std::size_t sample_width = cfg.mc_width != 0 ? cfg.mc_width : 32u;
+		const std::array<Piece, 7> bag_pieces{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
 
-		for (std::size_t width = (calibrated_width_ != 0 ? calibrated_width_ : 1);; width *= 2) {
+		struct Acc {
+			double sum = 0.0;
+			std::size_t n = 0;
+			bool is_hold = false;
+		};
+		std::vector<std::pair<TetrisNode, Acc>> acc;
+		std::uint32_t sample_idx = 0;
+		std::size_t total_nodes = 0;
+		int last_depth = 0;
+
+		while (true) {
+			auto sample = dp;   // 已知的 6 步
+			std::array<Piece, 7> perm = bag_pieces;
+			std::mt19937 rng(0x9e3779b9u ^ (sample_idx * 0x85ebca6bu)
+				^ static_cast<std::uint32_t>(limitTime) ^ (cfg.mc_seed * 0x27d4eb2du));
+			std::shuffle(perm.begin(), perm.end(), rng);
+			sample.insert(sample.end(), perm.begin(), perm.end());
+
 			context->root.reset(nullptr);
-			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
+			context->createRoot(cur, field, sample, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
+			auto result = context->beam_search(sample_width, upAtt, parallel_for);
 
-			const auto t0 = std::chrono::steady_clock::now();
-			auto result = context->beam_search(width, upAtt, parallel_for);
-			const auto elapsed = std::chrono::steady_clock::now() - t0;
-
-			if (result.depth > 0 && (result.complete || beam_plan_.empty() || result.depth >= beam_depth_)) {
-				beam_plan_ = std::move(result.plan);
-				beam_is_hold_ = result.is_hold;
-				beam_nodes_ = result.nodes;
-				beam_width_ = width;
-				beam_depth_ = result.depth;
-				beam_info_ = std::format("hbts w={} d={} v={:.1f}{}",
-					width, result.depth, result.value, result.complete ? "" : "(partial)");
+			if (result.depth > 0 && !result.roots.empty()) {
+				total_nodes += result.nodes;
+				last_depth = result.depth;
+				for (auto& r : result.roots) {
+					bool merged = false;
+					for (auto& a : acc) {
+						if (a.first == r.land) {
+							a.second.sum += r.score;
+							a.second.n++;
+							a.second.is_hold = r.is_hold;
+							merged = true;
+							break;
+						}
+					}
+					if (!merged) {
+						acc.push_back({ r.land, Acc{ r.score, 1, r.is_hold } });
+					}
+				}
+				++sample_idx;
 			}
 
-			// 已经标定过：整局固定用这个宽度，避免每回合宽度抖动导致策略抖动。
-			if (calibrated_width_ != 0) {
+			if (std::chrono::steady_clock::now() >= deadline || sample_idx >= 4096) {
 				break;
 			}
+		}
 
-			// 还有足够预算就继续加宽：下一次耗时约等于本次 elapsed。
-			const auto remain = deadline - std::chrono::steady_clock::now();
-			if (remain <= elapsed || width >= 4096) {
-				calibrated_width_ = beam_width_;
-				break;
-			}
+		if (!acc.empty()) {
+			auto best = std::max_element(acc.begin(), acc.end(), [](const auto& x, const auto& y) {
+				return (x.second.sum / static_cast<double>(x.second.n))
+					< (y.second.sum / static_cast<double>(y.second.n));
+				});
+			beam_plan_ = { best->first };
+			beam_is_hold_ = best->second.is_hold;
+			beam_nodes_ = total_nodes;
+			beam_width_ = sample_width;
+			beam_depth_ = last_depth;
+			beam_info_ = std::format("mc s={} w={} d={} avg={:.3f}",
+				sample_idx, sample_width, last_depth,
+				best->second.sum / static_cast<double>(best->second.n));
 		}
 
 		return;
