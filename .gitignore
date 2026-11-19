@@ -1,0 +1,39 @@
+# ============================================================================
+#  TetrisBot .gitignore
+#  规则：只提交源码 / 构建脚本 / 文档；构建产物与运行期痕迹一律忽略。
+# ============================================================================
+
+# ---- 构建目录（CMake / VS 生成物）----
+/build/
+/build-*/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+
+# ---- Visual Studio 生成物 ----
+/.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.suo
+*.user
+*.VC.db
+
+# ---- 编译 / 链接中间产物 ----
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.exe
+*.ifc
+*.ifc.d.json
+*.module.json
+
+# ---- 运行期产物（utils.console 落盘、fatal_trap 证据、临时测试文件）----
+spill_buffer.bin
+fatal_trap.txt
+monitor.log
+*.log
+tetris_console_ansi_test.txt

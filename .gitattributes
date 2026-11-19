@@ -1,0 +1,13 @@
+# 统一换行：源码保持 LF，避免 Git 在 Windows 上把工作区改成 CRLF
+# （本仓库要求文件内容稳定：UTF-8 BOM + LF，见 RULES.md RULE-9）
+* text=auto eol=lf
+
+*.sln text eol=crlf
+*.vcxproj text eol=crlf
+*.vcxproj.filters text eol=crlf
+
+*.bin binary
+*.exe binary
+*.lib binary
+*.ifc binary
+*.pdb binary

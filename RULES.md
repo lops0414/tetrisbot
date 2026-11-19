@@ -1,0 +1,160 @@
+# TetrisBot 工程规则（RULES）
+
+> 本文件是**硬性规则**，与 `cmake/Rules.cmake` 中的构建实现一一对应。
+> 改代码或加文件前先读这一页。
+
+---
+
+## 0. 模块地图
+
+```
+utils.property        deps/utils/property.hpp    common::Property（统一属性管理）
+utils.aver            deps/utils/aver.hpp        aver::verify（编译期 + 运行期断言）
+utils.console         deps/utils/console.hpp     utils::console（异步 + 格式化打印）
+utils.fatal_trap      deps/utils/fatal_trap.hpp  崩溃/断言钩子（Windows，模块私有区自动安装）
+
+traits               3rdparty/traits.h           只放编译期 / 模板元编程（traits helper）
+tool.bitwise         3rdparty/tool/bitwise.h     bitwise::min/max/abs
+tool.containers      3rdparty/tool/containers.h  trivail_vector / dynamic_bitset
+tool.sync            3rdparty/tool/sync.h        Spinlock / exclusive_lock / atomic_mutex / atomic_shared_mutex
+tool.stack           3rdparty/tool/stack.h       lock_free_stack
+tool.coro            3rdparty/tool/coro.h        coro::async_manual_reset_event / coro::task
+pdqsort              3rdparty/pdqsort.h          模式击败快排
+dp.thread_pool       3rdparty/thread_pool.h      工作窃取线程池
+utils.timer          3rdparty/timer.hpp          线程级定时器
+
+Tetris               src/tetris/tetris.h         主模块，重导出三个分区
+├─ Tetris:Base       src/tetris/tetrisBase.h    棋盘 / 方块 / 操作 / 查表
+├─ Tetris:Core       src/tetris/tetrisCore.h    搜索 / 评估 / 树 / 调度器
+└─ Tetris:Game       src/tetris/tetrisGame.h    随机 / Hold / 录制 / 模式 / 游戏状态机
+   实现单元：src/tetris/tetrisBase.cpp、src/tetris/tetrisGame.cpp（`module Tetris;`）
+
+bot_demo             src/bot.cpp                唯一可执行目标（import 使用方）
+unit_tests           test/unit/test_tetris.cpp  单元测试
+```
+
+依赖方向（单向，禁止回指）：
+
+```
+utils.*  ←  traits / tool.*  ←  Tetris:Base  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
+```
+
+---
+
+## RULE-1 文件名保持 `.h` / `.hpp` / `.cpp`
+
+* **禁止**引入 `.cppm` / `.ixx`。
+* 模块接口单元就是原来的 `.h` / `.hpp` 文件：在 CMake 里用
+  `FILE_SET CXX_MODULES` 声明，并由 `add_module_units()` 统一设置 `LANGUAGE CXX`
+  （否则 CMake 会把 `.h` 当纯头文件，报 "not scheduled for compilation"）。
+* 分区接口单元 = `tetrisBase.h` / `tetrisCore.h` / `tetrisGame.h`；
+  主模块实现单元 = `tetrisBase.cpp` / `tetrisGame.cpp`（`module Tetris;`）。
+* 注意：**模块分区不能有独立的实现单元**（`module Tetris:Base;` 写在 .cpp 里会被
+  MSVC 判成“不是接口单元”，C7620）。分区里的实体统一由主模块实现单元定义。
+
+## RULE-2 一切皆模块：需要用的 `export`，其它一律 `import`
+
+* 每个头文件都是模块接口单元：`export module X;` + `export import std;` + `import ...`。
+* 需要给外部用的实体加 `export`；实现细节不加。
+* **私有模块片段** `module :private;` 只允许出现在主接口单元、且必须在文件末尾，
+  用来放“完全不想让导入方看到”的实现对象。目前用于 `utils.fatal_trap` 的自动安装对象；
+  其它模块的内部实现保持“在模块净区但不 export”即可（类成员无法跨 `module :private;` 拆分）。
+* 禁止 `#include "xxx.h"` 引入本项目头文件；改为 `import X;`。
+
+## RULE-3 一律 `import std;`，禁止散落的 std 头文件
+
+* 模块净区里不允许 `#include <vector>` 之类。
+* 需要宏 / 系统 API 的旧头，放进 `module;` **全局模块片段**（旧头文件原料区）：
+  `windows.h`、`dbghelp.h`、`crtdbg.h`、`intrin.h`、`<version>`、`<stdint.h>` 等。
+* `import std;` 不提供全局命名空间里的 C 名字（如 `size_t`、`stderr`），
+  必须写 `std::size_t` / `std::cerr`。
+
+## RULE-4 `traits.h` 只放编译期 / 模板元编程
+
+* `3rdparty/traits.h`（模块 `traits`）只允许：类型萃取、可变参数展开、编译期序列、
+  编译期数组、`constexpr` 工具函数与字面量（`BitCount`、`operator""_r`、`InitClass`）。
+* 文件名叫 `traits.h` 而非 `tool.h`：避免和存放运行期组件的 `3rdparty/tool/` 目录重名。
+* **运行期组件一律拆到 `3rdparty/tool/` 下并各自成模块**（见模块地图）：
+  容器、同步原语、无锁栈、协程、位运算分别位于
+  `containers.h` / `sync.h` / `stack.h` / `coro.h` / `bitwise.h`。
+* 新增运行期组件时，同样在 `3rdparty/tool/` 下新建文件并注册到 `CMakeLists.txt`，
+  不要再往 `traits.h` 里堆。
+
+## RULE-5 `source_group_by_dir` 必须存在并生效
+
+* 宏定义在 `cmake/Rules.cmake`，**每个 target 都必须调用一次**，
+  这样在 Visual Studio 里能看到按真实目录树的分组（如 `Sources\src\tetris`）。
+* 新增 target 时忘记调用 → 视为违规。
+
+## RULE-6 所有打印必须走 `utils::console`
+
+* 它是异步的（打印线程 + 落盘线程 + 回放线程），自带 `std::format` 格式化，
+  调试输出不会拖慢搜索。
+* 用法：`utils::console("nodes: {}\n", count);`
+* 禁止 `std::cout` / `std::cerr` / `printf` 直接打印。
+* 配置项全部是 `common::Property`（不再有 set_xxx / get_xxx）：
+
+```cpp
+utils::log().prefix          = "[bot] ";
+utils::log().cout_color      = "";        // 关掉 ANSI 颜色
+utils::log().source_location = true;      // 打印 [文件:行:列 函数]
+utils::log().memory_budget   = utils::usage<utils::mb>(64);
+```
+
+### ANSI 转义码与文件流
+
+* 输出到 **非 `std::cout` / `std::cerr` 的流**（文件、`ostringstream`）时，
+  默认**过滤 ANSI 转义码**，避免日志文件里出现 `\033[0K`、`\033[93m` 这类噪音。
+* 这是**编译期**开关：`utils::strip_ansi_for_file_stream`（`constexpr bool`，默认 `true`）。
+  构建期可用 `-DTETRIS_STRIP_ANSI_IN_FILE_LOGS=OFF`（或直接定义
+  `UTILS_CONSOLE_STRIP_ANSI_FOR_FILE=0`）关闭过滤，保留原始转义码。
+* 控制台（cout/cerr）输出不受影响，颜色照常生效。
+
+## RULE-7 断言必须走 `aver::verify`
+
+* 支持运行期与编译期，Release 下不会被忽略：
+
+```cpp
+constexpr bool ok = aver::verify(1 + 1 == 2);          // 编译期
+aver::verify(ptr != nullptr, "ptr 不能为空");           // 运行期（失败 → 退出并打印现场）
+```
+
+* 禁止 `assert` / `std::exit(-1)` 作为断言手段。
+
+## RULE-8 测试统一放 `test/unit/`，且必须装 `fatal_trap` 钩子
+
+* 每个测试 TU 必须 `import utils.fatal_trap;`，并在 `main` 里调用
+  `utils::fatal::Install()`（导入时已自动安装，显式调用幂等）。
+* 作用：把 CRT 断言 / 无效参数 / purecall / SEH / `std::terminate` 变成
+  **确定退出码 + 调用栈证据**（写 stderr 与 exe 同目录 `fatal_trap.txt`），
+  不再弹 "Debug Assertion Failed" 把进程挂死。
+
+## RULE-9 源码编码：UTF-8 **带 BOM**，禁止用 PowerShell / Python 文本改写
+
+* 所有 `.h` / `.hpp` / `.cpp` 保存为 **UTF-8 with BOM**：
+  BOM 让 Visual Studio 按 UTF-8 打开，中文注释不会显示成 `鈥斺€?` 这类乱码；
+  编译器侧由 `/utf-8`（`enable_project_warnings()` 统一设置）保证语义一致。
+* **不要**用 `Get-Content` / `Set-Content`、Python 文本脚本去批量替换源码：
+  它们在 GBK 与 UTF-8 之间转码会破坏中文注释和换行（本仓库已经踩过坑）。
+* 确需批量处理时只做**字节级**操作（不 decode、不 encode 文本），
+  改完必须重新校验：严格 UTF-8 解码通过、无 `U+FFFD`、无 `鈥/銆/鍚` 等乱码特征。
+* 有些编辑器/工具保存时会**丢掉 BOM**：每次大改后用下面这段纯字节检查补齐
+  （先确认能严格 UTF-8 解码，再在开头拼 `EF BB BF`）：
+
+```powershell
+# 只读检查：列出缺 BOM 的源文件
+Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
+    if ((Get-Content -Encoding Byte -TotalCount 3 $_.FullName) -join ',' -ne '239,187,191') { $_.FullName }
+}
+```
+
+---
+
+## 构建
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+.\build\bin\Release\bot_demo.exe
+```
