@@ -152,6 +152,9 @@ public:
 		bool dead;
 		std::string tree_info;
 		int hold_used;
+		// 本步实际造成的攻击与消行（攻击效率 = 攻击 / 消行）。
+		std::size_t attack = 0;
+		std::size_t clear_delta = 0;
 	};
 	std::vector<MoveRecord> moves;
 };
@@ -176,6 +179,8 @@ int run_single(const Options& o) {
 
 	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
 		const Piece cur_piece = b.tn.type;
+		const std::size_t prev_attack = b.gd.attack;
+		const std::size_t prev_clear = b.gd.clear;
 		b.caculateBot(o.ms);
 		auto step = b.getStep();
 		const auto land = b.landpoint;
@@ -185,29 +190,31 @@ int run_single(const Options& o) {
 		HeadlessBot::MoveRecord rec{
 			turn, to_string(cur_piece), land ? land->type : Piece::None,
 			land ? land->x : -1, land ? land->y : -1, land ? land->rs : -1,
-			b.nodeCounts, b.gd.clear, b.gd.pieces, b.gd.deaded, b.info, hold_used ? 1 : 0
+			b.nodeCounts, b.gd.clear, b.gd.pieces, b.gd.deaded, b.info, hold_used ? 1 : 0,
+			b.gd.attack - prev_attack, b.gd.clear - prev_clear
 		};
 		b.moves.push_back(rec);
 
 		if (out) {
 			// 统一走 utils::console（自带格式化）；wait() 保证异步队列落盘后再继续。
 			utils::console(out,
-				"{{\"t\":\"move\",\"turn\":{},\"piece\":\"{}\",\"land\":\"{}\",\"nodes\":{},\"clears\":{},\"placed\":{},\"dead\":{},\"info\":\"{}\"}}\n",
+				"{{\"t\":\"move\",\"turn\":{},\"piece\":\"{}\",\"land\":\"{}\",\"nodes\":{},\"clears\":{},\"placed\":{},\"dead\":{},\"atk\":{},\"lines\":{},\"info\":\"{}\"}}\n",
 				turn, rec.piece, land_text(land), rec.nodes,
-				rec.clears, rec.pieces_placed, rec.dead ? 1 : 0, rec.tree_info).wait();
+				rec.clears, rec.pieces_placed, rec.dead ? 1 : 0, rec.attack, rec.clear_delta, rec.tree_info).wait();
 		}
 	}
 
-	utils::console("[single] seed={} ms={} threads={} pieces={} clears={} dead={} avg_nodes={} fallbacks={} op_failures={}\n",
-		o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.deaded ? 1 : 0,
+	const double eff = b.gd.clear == 0 ? 0.0 : static_cast<double>(b.gd.attack) / static_cast<double>(b.gd.clear);
+	utils::console("[single] seed={} ms={} threads={} pieces={} clears={} attack={} eff={:.3f} dead={} avg_nodes={} fallbacks={} op_failures={}\n",
+		o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.attack, eff, b.gd.deaded ? 1 : 0,
 		b.moves.empty() ? 0 : (std::accumulate(b.moves.begin(), b.moves.end(), 0,
 			[](int acc, const auto& m) { return acc + m.nodes; }) / static_cast<int>(b.moves.size())),
 		b.fallbacks, b.op_failures);
 
 	if (out) {
 		utils::console(out,
-			"{{\"t\":\"summary\",\"mode\":\"single\",\"seed\":{},\"ms\":{},\"threads\":{},\"pieces\":{},\"clears\":{},\"dead\":{}}}\n",
-			o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.deaded ? 1 : 0).wait();
+			"{{\"t\":\"summary\",\"mode\":\"single\",\"seed\":{},\"ms\":{},\"threads\":{},\"pieces\":{},\"clears\":{},\"attack\":{},\"eff\":{:.4f},\"dead\":{}}}\n",
+			o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.attack, eff, b.gd.deaded ? 1 : 0).wait();
 	}
 	return 0;
 }
@@ -219,6 +226,8 @@ int run_duel(const Options& o) {
 	}
 
 	int wins_a = 0, wins_b = 0, draws = 0;
+	std::size_t a_attack_all = 0, b_attack_all = 0, a_clear_all = 0, b_clear_all = 0;
+	std::size_t a_turns_all = 0, b_turns_all = 0;
 	for (int m = 0; m < o.matches; ++m) {
 		const unsigned seed = o.seed + static_cast<unsigned>(m);
 
@@ -243,30 +252,51 @@ int run_duel(const Options& o) {
 		}
 
 		int w = 0; // 1=A, 2=B, 0=draw
+		// 胜负：先看谁先死；都没死（到达手数上限）时按“发送攻击”再按消行判定，
+		// 与目标一致（攻击优先），避免用消行数误判高攻击效率的一方。
+		auto stronger = [](const HeadlessBot& x, const HeadlessBot& y) {
+			if (x.gd.attack != y.gd.attack) return x.gd.attack > y.gd.attack;
+			return x.gd.clear > y.gd.clear;
+			};
 		if (a.gd.deaded && !b.gd.deaded) w = 2;
 		else if (b.gd.deaded && !a.gd.deaded) w = 1;
-		else if (a.gd.deaded && b.gd.deaded) w = (a.gd.clear == b.gd.clear) ? 0 : (a.gd.clear > b.gd.clear ? 1 : 2);
-		else w = (a.gd.clear == b.gd.clear) ? 0 : (a.gd.clear > b.gd.clear ? 1 : 2);
+		else if (a.gd.attack == b.gd.attack && a.gd.clear == b.gd.clear) w = 0;
+		else w = stronger(a, b) ? 1 : 2;
 
 		if (w == 1) ++wins_a;
 		else if (w == 2) ++wins_b;
 		else ++draws;
 
+		a_attack_all += a.gd.attack;
+		b_attack_all += b.gd.attack;
+		a_clear_all += a.gd.clear;
+		b_clear_all += b.gd.clear;
+		a_turns_all += static_cast<std::size_t>(turn);
+		b_turns_all += static_cast<std::size_t>(turn);
+
 		if (out) {
 			utils::console(out,
-				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{}}}\n",
+				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_attack\":{},\"b_attack\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{}}}\n",
 				m, seed, w == 1 ? "A" : (w == 2 ? "B" : "D"),
-				a.gd.clear, b.gd.clear, a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn).wait();
+				a.gd.clear, b.gd.clear, a.gd.attack, b.gd.attack,
+				a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn).wait();
 		}
 	}
 
-	utils::console("[duel] A(ms={},thr={}) vs B(ms={},thr={}) matches={} -> A:{} B:{} draw:{}\n",
-		o.a_ms, o.a_threads, o.b_ms, o.b_threads, o.matches, wins_a, wins_b, draws);
+	const double a_eff = a_clear_all == 0 ? 0.0 : static_cast<double>(a_attack_all) / static_cast<double>(a_clear_all);
+	const double b_eff = b_clear_all == 0 ? 0.0 : static_cast<double>(b_attack_all) / static_cast<double>(b_clear_all);
+	const double a_atk_per_turn = a_turns_all == 0 ? 0.0 : static_cast<double>(a_attack_all) / static_cast<double>(a_turns_all);
+	const double b_atk_per_turn = b_turns_all == 0 ? 0.0 : static_cast<double>(b_attack_all) / static_cast<double>(b_turns_all);
+
+	utils::console("[duel] A(ms={},thr={}) vs B(ms={},thr={}) matches={} -> A:{} B:{} draw:{} | atk A={}/B={} eff A={:.3f}/B={:.3f} atkPerTurn A={:.3f}/B={:.3f}\n",
+		o.a_ms, o.a_threads, o.b_ms, o.b_threads, o.matches, wins_a, wins_b, draws,
+		a_attack_all, b_attack_all, a_eff, b_eff, a_atk_per_turn, b_atk_per_turn);
 
 	if (out) {
 		utils::console(out,
-			"{{\"t\":\"duel_summary\",\"a_ms\":{},\"b_ms\":{},\"a_threads\":{},\"b_threads\":{},\"matches\":{},\"a_wins\":{},\"b_wins\":{},\"draws\":{}}}\n",
-			o.a_ms, o.b_ms, o.a_threads, o.b_threads, o.matches, wins_a, wins_b, draws).wait();
+			"{{\"t\":\"duel_summary\",\"a_ms\":{},\"b_ms\":{},\"a_threads\":{},\"b_threads\":{},\"matches\":{},\"a_wins\":{},\"b_wins\":{},\"draws\":{},\"a_attack\":{},\"b_attack\":{},\"a_eff\":{:.4f},\"b_eff\":{:.4f}}}\n",
+			o.a_ms, o.b_ms, o.a_threads, o.b_threads, o.matches, wins_a, wins_b, draws,
+			a_attack_all, b_attack_all, a_eff, b_eff).wait();
 	}
 	return 0;
 }

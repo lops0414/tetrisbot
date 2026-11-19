@@ -1605,12 +1605,21 @@ public:
 		// 只累计“落子奖励”（消行 / T-Spin / combo…），不累计中间盘面的静态评估，
 		// 否则同一盘面的静态项会被重复计 6 次，目标函数被扭曲。
 		double reward_sum = 0.0;
+		double attack_sum = 0.0;
+		double lines_sum = 0.0;
 		int ndx = 0;        // 已消耗的 next 个数（换 hold 会多消耗一个）
 		int upAtt = 0;      // 剩余垃圾行压力
 
-		// 束搜索的排序分数：路径奖励 + 当前盘面的静态评估（定深后可比较）。
+		// 束搜索的排序分数：与树搜索一致，攻击优先，盘面质量做微小 tie-break。
 		[[nodiscard]] double score() const {
-			return reward_sum + node->props.raw.eval.value;
+			const double depth = static_cast<double>(node->props.depth);
+			if (depth <= 0.0) {
+				return 0.0;
+			}
+			const double attack_rate = attack_sum / depth;
+			const double attack_eff = attack_sum / (lines_sum + 1.0);
+			const double board_rate = (reward_sum + node->props.raw.eval.value) / depth;
+			return attack_rate + 0.5 * attack_eff + board_rate * 5e-4;
 		}
 	};
 
@@ -1631,7 +1640,7 @@ public:
 		const std::size_t start_count = static_cast<std::size_t>(count.load());
 
 		std::vector<BeamEntry> frontier;
-		frontier.push_back({ root_node, 0.0, 0, upAtt });
+		frontier.push_back({ root_node, 0.0, 0.0, 0.0, 0, upAtt });
 
 		for (int d = 1; d <= max_depth; ++d) {
 			std::vector<std::vector<TreeNode*>> produced(frontier.size());
@@ -1648,6 +1657,8 @@ public:
 					next.push_back({
 						child,
 						frontier[i].reward_sum + child->props.raw.reward.value,
+						frontier[i].attack_sum + static_cast<double>(child->props.status.attack),
+						frontier[i].lines_sum + static_cast<double>(child->props.clear),
 						frontier[i].ndx + 1 + (used_hold ? 1 : 0),
 						(frontier[i].upAtt - attack) * (frontier[i].upAtt >= attack)
 						});
@@ -1731,6 +1742,9 @@ public:
 		// 跨深度归一化所需：从 root 累计的（未折扣）奖励、以及当前深度。
 		double reward_acc = 0.0;
 		int depth = 0;
+		// 攻击视角：累计发送攻击 / 累计消行（用于 attack 与攻击效率）。
+		double attack_acc = 0.0;
+		double lines_acc = 0.0;
 
 		bool operator>(const EvalArgs& other) const {
 			return this->evaluation.value > other.evaluation.value;
@@ -1834,7 +1848,15 @@ public:
 			// 最后除以深度得到“每步平均收益”，不同深度的节点才可直接比较。
 			const double reward_acc = props.reward_acc + raw.reward.value;
 			const int depth = props.depth + 1;
-			const double normalized = (reward_acc + raw.eval.value - context->root_phi) / static_cast<double>(depth);
+			const double board_rate = (reward_acc + raw.eval.value - context->root_phi) / static_cast<double>(depth);
+			// 攻击优先：主序是“每步平均攻击量”，盘面质量只作为次级 tie-break。
+			const double attack_acc = props.attack_acc + static_cast<double>(status.attack);
+			const double lines_acc = props.lines_acc + static_cast<double>(clear);
+			const double attack_rate = attack_acc / static_cast<double>(depth);
+			// 攻击效率（发送攻击 / 消行），+1 平滑避免 0 行时爆表；
+			// 目标同时看“总攻击”和“攻击效率”，盘面质量只做极小的 tie-break。
+			const double attack_eff = attack_acc / (lines_acc + 1.0);
+			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * 5e-4;
 
 			Evaluator::ValueEx value{};
 			value.value = normalized;
@@ -1850,7 +1872,9 @@ public:
 				value,
 				needSd,
 				reward_acc,
-				depth
+				depth,
+				attack_acc,
+				lines_acc
 			};
 			new_tree = context->alloc_node(context, this, next_node, std::move(map_), _hold, _isHold, props_);
 			if (!new_tree) goto end;
@@ -2347,44 +2371,56 @@ public:
 			return;
 		}
 
-		// ---- HBTS-MCTS-Adaptive：原有树搜索 + UCB 选择 + 自适应探索系数 ----
-		auto out_exec = [&](auto fn_p, auto... args) {
-			Task_manage finished(thread_num);
-			for (auto i = 0u; i < thread_num; i++) {
-				thread_pool->enqueue_detach([&]() {
-					std::invoke(fn_p, args...);
-					finished.arrive();
-					});
+		// ---- HBTS-MCTS-Adaptive ----
+		// 定视界最优优先树搜索：所有候选都在同一个完整深度上比较（跨深度公平），
+		// 宽度按时间预算自适应翻倍（1,2,4,…），只接受“跑完整深度”的结果，
+		// 因此算力越高，保留的候选集越大（含前一次的超集），决策价值单调不降。
+		auto parallel_for = [&](std::size_t n, auto&& body) {
+			if (n == 0) {
+				return;
 			}
-			finished.wait();
+			if (thread_num <= 1 || n <= 2) {
+				for (std::size_t i = 0; i < n; ++i) {
+					body(i);
+				}
+				return;
+			}
+			std::vector<std::future<void>> pending;
+			pending.reserve(n);
+			for (std::size_t i = 0; i < n; ++i) {
+				pending.push_back(thread_pool->enqueue([&body, i]() { body(i); }));
+			}
+			for (auto& f : pending) {
+				f.get();
+			}
 			};
 
-		auto delete_work = [](bool enable, TreeContext_t* ctx, TreeNode* node) {
-			if (enable) {
-				std::invoke(TreeContext_t::NodeDeleter::treeDelete, ctx, node);
-			}
-			};
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
+		for (std::size_t width = 1;; width *= 2) {
+			context->root.reset(nullptr);
+			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
 
-		const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitTime);
-		// 归一化价值依赖“root 盘面基线”，跨回合复用旧子树会让旧值失效
-		// （深度分母、root_phi 都变了），因此每回合重建搜索树。
-		context->root.reset(nullptr);
-		auto last = context->createRoot(cur, field, dp, hold, canHold, b2b, combo, dySpawn, out_exec);
-		{
-			Task_manage finished(thread_num);
-			auto work = [&](TreeContext_t* ctx, std::size_t index) {
-				do {
-					ctx->run(upAtt, static_cast<int>(index));
-				} while (std::chrono::steady_clock::now() < end);
-				};
-			for (auto i = 0u; i < thread_num; i++) {
-				thread_pool->enqueue_detach([&, i]() {
-					work(context.get(), i);
-					finished.arrive();
-					});
+			const auto t0 = std::chrono::steady_clock::now();
+			auto result = context->beam_search(width, upAtt, parallel_for);
+			const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+			if (result.depth > 0 && (result.complete || beam_plan_.empty())) {
+				beam_plan_ = std::move(result.plan);
+				beam_is_hold_ = result.is_hold;
+				beam_nodes_ = result.nodes;
+				beam_width_ = width;
+				beam_depth_ = result.depth;
+				beam_info_ = std::format("hbts w={} d={} v={:.1f}{}",
+					width, result.depth, result.value, result.complete ? "" : "(partial)");
 			}
-			delete_work(delete_byself, context.get(), last);
-			finished.wait();
+
+			if (!result.complete || width >= 4096) {
+				break;
+			}
+			const auto remain = deadline - std::chrono::steady_clock::now();
+			if (remain <= std::chrono::milliseconds(0) || elapsed * 2 > remain) {
+				break;
+			}
 		}
 
 		return;
