@@ -2355,7 +2355,7 @@ public:
 		bool delete_byself = true;
 		unsigned int thread_num = 1;
 		unsigned int beam_width = 0;   // >0 = 固定宽度单次束搜索（对照实验）
-		unsigned int mc_width = 1536;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
+		unsigned int mc_width = 128;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
 		unsigned int mc_seed = 0;      // MC 采样种子（不同 bot 用不同值，避免样本相关）
 	};
 
