@@ -1034,6 +1034,62 @@ public:
 // 盘面安全项在价值里的权重（越大越保守；攻击为主，安全用来破等值）。
 inline constexpr double tetris_board_weight = 0.01;
 
+// 战略项（对齐人类打法的 b2b + powerstack 思路）：
+//  - 保持 b2b（不消行、或消 4 行 / T-Spin）-> 奖励
+//  - 打断 b2b（消 1~3 行且非 T-Spin）-> 重罚
+//  - 无消行时，若盘面已“堆高且有井且顶面平整”-> 视为 powerstack 蓄爆，给奖励
+inline constexpr double k_b2b_keep_bonus = 0.6;
+inline constexpr double k_b2b_break_penalty = 1.2;
+inline constexpr double k_powerstack_bonus = 0.4;
+
+// “一击必杀”潜力：井深（可做 tetris）+ 待爆行（差一格满）+ 顶面平整度。
+// 高算力的意义就是更深/更广地搜索能把潜力兑现成最大单次攻击的线路。
+inline double burst_potential(const TetrisMap& map) {
+	double well = 0.0;
+	for (int x = 0; x < map.width; ++x) {
+		const int left = x > 0 ? map.top[x - 1] : 20;
+		const int right = x + 1 < map.width ? map.top[x + 1] : 20;
+		const int lowest = (std::min)(left, right);
+		if (lowest - map.top[x] >= 2) {
+			well += static_cast<double>(lowest - map.top[x]);
+		}
+	}
+	int ready_rows = 0;
+	const int full = (1 << map.width) - 1;
+	for (int y = 0; y < map.roof; ++y) {
+		const int row = map[y] & full;
+		if (row != full && std::popcount(static_cast<unsigned>(row)) == map.width - 1) {
+			++ready_rows;
+		}
+	}
+	double roughness = 0.0;
+	for (int x = 0; x + 1 < map.width; ++x) {
+		roughness += std::abs(map.top[x] - map.top[x + 1]);
+	}
+	const double flat = 1.0 / (1.0 + roughness);
+	return well * 0.6 + ready_rows * 0.8 + flat;
+}
+
+inline constexpr double k_burst_weight = 0.06;
+inline constexpr double k_max_hit_weight = 0.25;
+
+inline double powerstack_metric(const TetrisMap& map) {
+	int max_h = 0, min_h = 0x7fffffff;
+	for (int x = 0; x < map.width; ++x) {
+		max_h = (std::max)(max_h, map.top[x]);
+		min_h = (std::min)(min_h, map.top[x]);
+	}
+	if (max_h < 8 || max_h - min_h < 2) {
+		return 0.0;
+	}
+	double roughness = 0.0;
+	for (int x = 0; x + 1 < map.width; ++x) {
+		roughness += std::abs(map.top[x] - map.top[x + 1]);
+	}
+	const double flat = 1.0 - roughness / (static_cast<double>(map.width) * 3.0);
+	return flat > 0.0 ? flat : 0.0;
+}
+
 namespace tetris_trace {
 
 	inline const char* trace_path() {
@@ -2043,7 +2099,23 @@ public:
 			// 攻击效率（发送攻击 / 消行），+1 平滑避免 0 行时爆表；
 			// 目标同时看“总攻击”和“攻击效率”，盘面质量只做极小的 tie-break。
 			const double attack_eff = attack_acc / (lines_acc + 1.0);
-			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight;
+			// 战略项：b2b 维持/打断 + 无消行时的 powerstack 蓄爆。
+			double strategic = 0.0;
+			const bool broke_b2b = props.status.b2b && clear > 0 && clear < 4
+				&& status.tspin == TSpinType::None;
+			if (status.b2b && clear == 0) {
+				strategic += k_b2b_keep_bonus;
+			}
+			if (broke_b2b) {
+				strategic -= k_b2b_break_penalty;
+			}
+			if (clear == 0) {
+				strategic += k_powerstack_bonus * powerstack_metric(map_);
+			}
+			// “一击必杀”取向：单次最大攻击 + 盘面爆发潜力。
+			strategic += k_max_hit_weight * static_cast<double>(status.max_attack);
+			strategic += k_burst_weight * burst_potential(map_);
+			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight + strategic;
 
 			Evaluator::ValueEx value{};
 			value.value = normalized;
