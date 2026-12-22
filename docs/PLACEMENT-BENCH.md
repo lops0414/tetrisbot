@@ -183,6 +183,26 @@ avg per: fast Search 5.2us, SRS BFS 19.4us
 
 没有稳定收益，所以默认仍用快速 `Search`；完整枚举作为可选项保留。
 
+### 5.2 按深度混合（`complete_depth`）
+
+完整枚举只在根/浅层开启，深层继续用快速 Search：
+
+```powershell
+bot_experiment --mode single --ms 60 --pieces 100 --seed 2000 --complete-depth 2
+```
+
+多 seed 单机对照（100 块 / 60 ms / budget 600）：
+
+| 模式 | 8 seed 平均攻击 | 16 seed 平均攻击（fast vs d2） |
+|---|---|---|
+| fast | 68 | 67（min 58 / max 74） |
+| depth=2 | **72** | **69**（min 60 / max 83） |
+| depth=3 | 69 | — |
+| 全部完整 | 66 | — |
+
+`depth=2`（根层 + 第 1 层完整）略有优势但样本还不够大；默认仍是 0（关闭），
+建议用 `--complete-depth 2` 继续做更大样本/对战验证后再考虑改默认。
+
 ## 6. 可吸纳的优化点（按收益排序）
 
 1. **压缩队列状态（收益最大）**：完整枚举的状态数是快速版的 13×，而队列里存的是完整

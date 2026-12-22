@@ -1579,7 +1579,7 @@ public:
 
 	TetrisEnv(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
 		std::vector<Piece> known_next, int up_att, int b2b, int combo,
-		int dy_spawn, std::uint64_t seed, bool complete = false)
+		int dy_spawn, std::uint64_t seed, unsigned int complete_depth = 0)
 		: map_(map),
 		board_(Board::from(map)),
 		cur_(cur),
@@ -1591,11 +1591,14 @@ public:
 		up_att_((std::max)(0, up_att)),
 		b2b_(b2b),
 		combo_(combo),
-		complete_(complete) {
+		complete_depth_(complete_depth) {
 		for (int i = 0; i < 5; ++i) {
 			ensure_queue();
 		}
 		check_top_out();
+		if (complete_depth_ > 0) {
+			build_root_actions();
+		}
 	}
 
 	[[nodiscard]] bool is_terminal() const noexcept { return top_out_; }
@@ -1607,6 +1610,10 @@ public:
 		if (top_out_) {
 			return;
 		}
+		if (pieces_ == 0 && root_actions_) {
+			out.insert(out.end(), root_actions_->begin(), root_actions_->end());
+			return;
+		}
 		auto add_for = [&](Piece p, bool use_hold) {
 			if (p == Piece::None) {
 				return;
@@ -1615,7 +1622,7 @@ public:
 			if (!first.check(map_)) {
 				return;
 			}
-			if (complete_) {
+			if (complete_depth_ > 0 && pieces_ < complete_depth_) {
 				for (auto& land : Search::search_complete(first, map_)) {
 					out.push_back(Action{ land, use_hold });
 				}
@@ -1835,6 +1842,26 @@ private:
 		return s;
 	}
 
+	void build_root_actions() {
+		auto actions = std::make_shared<std::vector<Action>>();
+		auto add_for = [&](Piece p, bool use_hold) {
+			if (p == Piece::None) return;
+			for (const auto& land : Search::search_complete(TetrisNode::spawn(p, &map_, dy_spawn_), map_)) {
+				actions->push_back(Action{ land, use_hold });
+			}
+		};
+		add_for(cur_, false);
+		if (can_hold_) {
+			if (hold_ == Piece::None) {
+				if (!queue_.empty() && queue_.front() != cur_) add_for(queue_.front(), true);
+			}
+			else if (hold_ != cur_) {
+				add_for(hold_, true);
+			}
+		}
+		root_actions_ = std::move(actions);
+	}
+
 	void ensure_queue() {
 		while (queue_.size() < 5) {
 			queue_.push_back(draw());
@@ -1948,10 +1975,12 @@ private:
 	TetrisMap map_;
 	Board board_;
 	Piece cur_ = Piece::None, hold_ = Piece::None;
-	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false, complete_ = false;
+	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false;
 	int dy_spawn_ = 0;
 	std::vector<Piece> known_;
+	std::shared_ptr<const std::vector<Action>> root_actions_;
 	std::size_t known_i_ = 0;
+	unsigned int complete_depth_ = 0;
 	std::deque<Piece> queue_;
 	std::uint8_t bag_mask_ = 0x7Fu;
 	FastRNG rng_;
@@ -2342,6 +2371,7 @@ public:
 		double pw_coef = 2.4;
 		double n0_max = 8.0;
 		bool complete_placements = false;
+		unsigned int complete_depth = 0;
 	};
 
 private:
@@ -2364,6 +2394,7 @@ public:
 	common::Property<double&> pw_coef;
 	common::Property<double&> n0_max;
 	common::Property<bool&> complete_placements;
+	common::Property<unsigned int&> complete_depth;
 
 private:
 	void bind_properties() {
@@ -2397,6 +2428,10 @@ private:
 		complete_placements = common::Property<bool&>{
 			[this] { return cfg.complete_placements; },
 			[this](const bool& v) { cfg.complete_placements = v; }
+		};
+		complete_depth = common::Property<unsigned int&>{
+			[this] { return cfg.complete_depth; },
+			[this](const unsigned int& v) { cfg.complete_depth = v; }
 		};
 	}
 
@@ -2490,7 +2525,7 @@ public:
 
 		pw::TetrisEnv env(field, start.type, state.hold, state.canHold, std::move(known),
 			state.upAtt, state.b2b ? 1 : 0, static_cast<int>(state.combo),
-			state.dySpawn, cfg.search_seed, cfg.complete_placements);
+			state.dySpawn, cfg.search_seed, cfg.complete_placements ? 999u : cfg.complete_depth);
 
 		TreeContext::Config sc{};
 		sc.budget = cfg.search_budget;

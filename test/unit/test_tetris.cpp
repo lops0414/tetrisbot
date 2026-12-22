@@ -115,6 +115,9 @@ void test_delegator_config_properties() {
 	aver::verify(static_cast<bool>(bot.complete_placements) == false, "complete_placements 默认应为 false");
 	bot.complete_placements = true;
 	aver::verify(static_cast<bool>(bot.complete_placements) == true, "complete_placements 写入失败");
+	bot.complete_placements = false;
+	bot.complete_depth = 2;
+	aver::verify(static_cast<unsigned>(bot.complete_depth) == 2u, "complete_depth 写入失败");
 }
 
 void test_column_clear_matches_row_algorithm() {

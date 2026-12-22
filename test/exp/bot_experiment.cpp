@@ -36,6 +36,7 @@ struct Options {
 	std::string out;
 	bool trace = false;
 	bool complete = false;
+	int complete_depth = 0;
 };
 
 Options parse(int argc, char** argv) {
@@ -58,6 +59,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--out") o.out = next();
 		else if (k == "--trace") o.trace = true;
 		else if (k == "--complete") o.complete = true;
+		else if (k == "--complete-depth") o.complete_depth = std::stoi(next());
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -176,6 +178,7 @@ int run_single(const Options& o) {
 	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
 	b.bot.search_budget = static_cast<std::size_t>(o.a_budget);
 	b.bot.complete_placements = o.complete;
+	b.bot.complete_depth = static_cast<unsigned>(std::max(0, o.complete_depth));
 	b.restart(o.seed);
 
 	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
@@ -239,6 +242,8 @@ int run_duel(const Options& o) {
 		b.bot.search_budget = static_cast<std::size_t>(o.b_budget);
 		a.bot.complete_placements = o.complete;
 		b.bot.complete_placements = o.complete;
+		a.bot.complete_depth = static_cast<unsigned>(std::max(0, o.complete_depth));
+		b.bot.complete_depth = static_cast<unsigned>(std::max(0, o.complete_depth));
 		a.bot.search_seed = 1;
 		b.bot.search_seed = 2;
 		a.restart(seed);
