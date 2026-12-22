@@ -30,25 +30,29 @@ body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang 
 .badge.phase.train{color:#7ee787;border-color:rgba(63,185,80,.35);background:rgba(63,185,80,.12)}
 .badge.phase.eval{color:#79c0ff;border-color:rgba(88,166,255,.35);background:rgba(88,166,255,.12)}
 .badge.phase.done{color:#8b949e}
-.dashboard{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr) minmax(0,1fr);gap:16px;max-width:1280px;margin:0 auto;padding:16px 18px 40px}
+.dashboard{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr) minmax(0,1fr);gap:16px;max-width:1280px;margin:0 auto;padding:16px 18px 40px;align-items:start}
 .card{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px;min-width:0;box-shadow:0 12px 40px rgba(0,0,0,.22)}
 .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
 .card-head h2{font-size:13px;margin:0;color:#c9d1d9;letter-spacing:.3px;text-transform:uppercase}
 .conn{font-size:10px;font-weight:800;letter-spacing:1px;color:var(--green);border:1px solid rgba(63,185,80,.3);background:rgba(63,185,80,.1);padding:3px 7px;border-radius:999px}
 .board-row{display:flex;gap:14px;align-items:flex-start;justify-content:center}
 .board-wrap{flex:1 1 auto;display:flex;justify-content:center;min-width:0}
-.board{display:grid;grid-template-columns:repeat(10,1fr);grid-template-rows:repeat(20,1fr);gap:2px;width:min(100%,340px);aspect-ratio:1/2;background:#070b13;border:1px solid rgba(88,166,255,.18);border-radius:10px;padding:5px;outline:none;overflow:hidden;box-shadow:0 0 30px rgba(88,166,255,.08),inset 0 0 18px rgba(0,0,0,.7)}
+.board{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));grid-template-rows:repeat(20,minmax(0,1fr));gap:2px;width:min(100%,360px);max-width:100%;height:auto;min-height:0;aspect-ratio:1/2;background:#070b13;border:1px solid rgba(88,166,255,.18);border-radius:10px;padding:5px;outline:none;overflow:hidden;align-self:flex-start;box-shadow:0 0 30px rgba(88,166,255,.08),inset 0 0 18px rgba(0,0,0,.7)}
 .cell{background:rgba(255,255,255,.025);border-radius:2px}
 .cell.on{background:linear-gradient(145deg,#2ea043,#1f6f33);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 -2px 3px rgba(0,0,0,.35),0 0 6px rgba(63,185,80,.25)}
-.pieces{width:96px;flex:0 0 96px;display:flex;flex-direction:column;gap:10px}
-.piece-line{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
-.piece{display:inline-flex;align-items:center;justify-content:center;min-width:25px;height:25px;padding:0 7px;border-radius:7px;border:1px solid var(--pc,#30363d);color:var(--pc,#e6edf3);background:rgba(255,255,255,.04);font:800 12px/1 var(--mono);text-shadow:0 0 10px rgba(255,255,255,.15)}
-.next-row{display:flex;gap:5px;flex-wrap:wrap}
+.pieces{width:104px;flex:0 0 104px;display:flex;flex-direction:column;gap:8px}
+.piece-line{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:10px;color:var(--muted);width:100%}.plabel{letter-spacing:.6px}
+.slot{display:flex;align-items:center;justify-content:center;width:100%;min-height:38px;background:#0b1220;border:1px solid var(--line);border-radius:8px;padding:4px}
+.shape{display:grid;grid-template-columns:repeat(4,var(--mini,9px));grid-template-rows:repeat(2,var(--mini,9px));gap:2px;place-content:center}
+.mini{width:var(--mini,9px);height:var(--mini,9px);border-radius:2px;background:var(--pc);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -1px 2px rgba(0,0,0,.4)}
+.shape.p0{--pc:#22d3ee}.shape.p1{--pc:#facc15}.shape.p2{--pc:#c084fc}.shape.p3{--pc:#4ade80}.shape.p4{--pc:#fb7185}.shape.p5{--pc:#60a5fa}.shape.p6{--pc:#fb923c}
+.none{color:var(--muted);font:12px/1 var(--mono)}
+.next-list{display:flex;flex-direction:column;gap:6px;width:100%}
 .p0{--pc:#22d3ee}.p1{--pc:#facc15}.p2{--pc:#c084fc}.p3{--pc:#4ade80}.p4{--pc:#fb7185}.p5{--pc:#60a5fa}.p6{--pc:#fb923c}
-.metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
-.metric{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 11px;min-width:0}
+.metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.metric{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:14px 15px;min-width:0}
 .metric .k{font-size:11px;color:var(--muted);margin-bottom:2px}
-.metric .v{font:700 20px/1.2 var(--mono);font-variant-numeric:tabular-nums;color:#f0f6fc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric .v{font:700 24px/1.2 var(--mono);font-variant-numeric:tabular-nums;color:#f0f6fc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .metric.hot .v{color:#79c0ff}
 .gates{display:flex;flex-direction:column;gap:10px}
 .gate{display:grid;grid-template-columns:minmax(76px,1fr) auto;gap:4px 10px;align-items:center}
@@ -67,20 +71,27 @@ body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang 
 }
 @media (max-width:1023px){
  .dashboard{grid-template-columns:1fr;padding:12px 12px 32px;gap:12px}
- .board-row{align-items:stretch}
- .board{width:min(100%,320px)}
- .metric-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
- .pieces{width:88px;flex-basis:88px}
+ .board-row{align-items:flex-start;justify-content:center;gap:10px}
+ .board{width:min(65vw,260px);max-width:100%}
+ .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .pieces{width:64px;flex-basis:64px;--mini:7px}
+ .slot{min-height:32px;padding:3px}
 }
 @media (max-width:640px){
  .topbar{padding:10px 12px}
  .brand h1{font-size:15px}
  .pill{font-size:11px;padding:3px 7px}
- .board-row{flex-direction:column;align-items:center}
- .pieces{width:100%;flex-basis:auto;flex-direction:row;flex-wrap:wrap;justify-content:center;gap:8px 14px}
- .piece-line{gap:6px}
+ .board-row{align-items:flex-start;justify-content:center;gap:9px}
+ .board{width:min(65vw,260px)}
+ .pieces{width:60px;flex-basis:60px;--mini:7px;gap:6px}
  .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
- .metric .v{font-size:18px}
+ .metric .v{font-size:20px}
+}
+@media (max-width:359px){
+ .board-row{flex-direction:column;align-items:center}
+ .pieces{width:100%;flex-basis:auto;flex-direction:row;flex-wrap:wrap;justify-content:center;gap:8px 12px}
+ .piece-line{width:auto}
+ .next-list{flex-direction:row;flex-wrap:wrap;width:auto;justify-content:center}
 }
 </style></head>
 <body>
@@ -101,9 +112,9 @@ body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang 
     <div class="board-row">
       <div class="board-wrap"><div id="board" class="board"></div></div>
       <aside class="pieces">
-        <div class="piece-line"><span>HOLD</span><span id="hold" class="piece">-</span></div>
-        <div class="piece-line"><span>CURRENT</span><span id="cur" class="piece">-</span></div>
-        <div class="piece-line" style="align-items:flex-start"><span>NEXT</span><span id="next" class="next-row"></span></div>
+        <div class="piece-line"><span class="plabel">HOLD</span><div id="hold" class="slot"></div></div>
+        <div class="piece-line"><span class="plabel">CURRENT</span><div id="cur" class="slot"></div></div>
+        <div class="piece-line"><span class="plabel">NEXT</span><div id="next" class="next-list"></div></div>
       </aside>
     </div>
   </section>
@@ -120,8 +131,8 @@ body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang 
 const cells=[];
 const board=document.getElementById('board');
 for(let y=0;y<20;y++)for(let x=0;x<10;x++){const d=document.createElement('div');d.className='cell';board.appendChild(d);cells.push(d);}
-const NAMES=['I','O','T','S','Z','J','L'];
-function piece(id){return (id>=0&&id<7)?`<span class="piece p${id}">${NAMES[id]}</span>`:'<span class="piece">-</span>';}
+const SHAPES=[[[0,0],[1,0],[2,0],[3,0]],[[1,0],[2,0],[1,1],[2,1]],[[0,0],[1,0],[2,0],[1,1]],[[1,0],[2,0],[0,1],[1,1]],[[0,0],[1,0],[1,1],[2,1]],[[0,0],[0,1],[1,1],[2,1]],[[2,0],[0,1],[1,1],[2,1]]];
+function piece(id){if(!(id>=0&&id<7))return '<span class="none">-</span>';return `<span class="shape p${id}">`+SHAPES[id].map(([x,y])=>`<i class="mini" style="grid-column:${x+1};grid-row:${y+1}"></i>`).join('')+'</span>';}
 function fmt(v,n){return (v===undefined||v===null||Number.isNaN(Number(v)))?'-':Number(v).toFixed(n);}
 const LIVE=[['atk','Atk',0,true],['sent','Sent',0,true],['app','APP',3,true],['b2b','B2B%',2,true],['t2','T2',0,false],['t3','T3',0,false],['combo','Combo',0,false],['holes','Holes',0,false]];
 const GATES=[['app','APP','>=',3,'app'],['b2b_pct','B2B%','>=',1,'b2b_pct'],['t2_100','T2/100','>=',1,'t2_100'],['t3_100','T3/100','>=',1,'t3_100'],['combo','Combo','>=',1,'combo'],['pc','PC','>=',1,'pc'],['burst','Burst','>=',1,'burst'],['cancel','Cancel','>=',2,'cancel'],['holes','Holes','<=',1,'holes_max'],['survival','Survival','>=',2,'survival']];
@@ -139,7 +150,7 @@ function render(s){
   for(let y=0;y<20;y++){const row=Number(l.rows?.[y]??0);for(let x=0;x<10;x++)cells[(19-y)*10+x].className='cell'+(((row>>x)&1)?' on':'');}
   document.getElementById('hold').innerHTML=piece(l.hold);
   document.getElementById('cur').innerHTML=piece(l.cur);
-  document.getElementById('next').innerHTML=(l.nq||[]).map(v=>piece(v)).join('');
+  const nq=(l.nq||[]).slice(0,5);while(nq.length<5)nq.push(-1);document.getElementById('next').innerHTML=nq.map(v=>`<div class="slot">${piece(v)}</div>`).join('');
   document.getElementById('metrics').innerHTML=LIVE.map(([k,n,d,hot])=>`<div class="metric${hot?' hot':''}"><div class="k">${n}</div><div class="v">${fmt(l[k],d)}</div></div>`).join('');
   const m=s.metrics||{}, t=s.targets||{};
   document.getElementById('gates').innerHTML=GATES.map(([k,n,op,d,tk])=>{
