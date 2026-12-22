@@ -434,6 +434,139 @@ void test_srs_shapes_match() {
 	}
 }
 
+void test_dt_bt_cannon_slots() {
+	auto build = [](const std::array<int, 7>& rows, bool mirror) {
+		TetrisMap map(10, 40);
+		for (int y = 0; y < 7; ++y) {
+			int row = rows[y];
+			if (mirror) {
+				int rev = 0;
+				for (int x = 0; x < 10; ++x) if ((row >> x) & 1) rev |= 1 << (9 - x);
+				row = rev;
+			}
+			map.set_row(y, static_cast<std::uint64_t>(row));
+		}
+		map.update();
+		return map;
+	};
+	auto has = [&](TetrisMap map, bool complete) {
+		std::array<bool, 4> found{};
+		auto scan = [&](auto& nodes) {
+			for (const auto& node : nodes) {
+				TetrisMap copy = map;
+				TetrisNode placed = node;
+				const auto clear = placed.attach(copy);
+				if (node.lastRotate && node.spin && clear >= 2 && clear <= 3) found[clear] = true;
+			}
+		};
+		if (complete) {
+			auto nodes = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+			scan(nodes);
+		}
+		else {
+			auto nodes = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
+			scan(nodes);
+		}
+		return found[2] || found[3];
+	};
+	// Hard Drop Wiki: Double Triple Cannon 的标准槽位（G/SG 视为已占用，空为空格）。
+	const std::array<int, 7> dt{ 0x3DF, 0x3DF, 0x38F, 0x3CF, 0x3DF, 0x040, 0x060 };
+	aver::verify(has(build(dt, false), true), "DT Cannon 完整枚举缺少 T2/T3");
+	aver::verify(has(build(dt, false), false), "DT Cannon 快速枚举缺少 T2/T3");
+	aver::verify(has(build(dt, true), true), "BT Cannon 镜像完整枚举缺少 T2/T3");
+	aver::verify(has(build(dt, true), false), "BT Cannon 镜像快速枚举缺少 T2/T3");
+}
+
+void test_tspin_lastrotate_regression() {
+	struct SlotCase {
+		const char* name;
+		std::vector<int> rows;
+		int x, y, rs, clear;
+	};
+	const std::vector<SlotCase> cases{
+		{ "T2-a", { 575, 1020, 1023, 1022, 911, 975, 911 }, 4, 3, 0, 2 },
+		{ "T2-b", { 999, 639, 127, 1023, 967, 975, 963 }, 3, 3, 0, 2 },
+		{ "T2-c", { 639, 959, 1017, 1023, 1023, 993, 999 }, 2, 4, 0, 2 },
+		{ "T3-a", { 999, 1023, 1023, 799, 511, 127 }, 8, 4, 3, 3 },
+		{ "T3-b", { 963, 1023, 1023, 967, 999 }, 3, 2, 0, 3 },
+		{ "T3-c", { 1020, 831, 799, 1023, 1023, 1020, 799, 927 }, 5, 5, 0, 3 },
+		{ "mixed-DT-like-T2", { 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 }, 2, 6, 0, 2 },
+		{ "mixed-DT-like-T3", { 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 }, 2, 6, 3, 3 },
+	};
+
+	for (const auto& c : cases) {
+		TetrisMap map(10, 40);
+		for (int y = 0; y < static_cast<int>(c.rows.size()); ++y) {
+			map.set_row(y, static_cast<std::uint64_t>(c.rows[y]));
+		}
+		map.update();
+
+		struct Inspection {
+			bool present = false;
+			bool correct = false;
+			std::size_t clear = 0;
+			bool lr = false, spin = false;
+		};
+		auto inspect = [&](auto& nodes) {
+			Inspection result;
+			for (const auto& raw : nodes) {
+				if (raw.type != Piece::T || raw.x != c.x || raw.y != c.y || raw.rs != c.rs) continue;
+				result.present = true;
+				TetrisNode placed = raw;
+				TetrisMap copy = map;
+				const std::size_t clear = placed.attach(copy);
+				const bool spin = raw.lastRotate && raw.spin;
+				result.clear = clear;
+				result.lr = raw.lastRotate;
+				result.spin = raw.spin;
+				if (clear == static_cast<std::size_t>(c.clear) && spin && raw.lastRotate) {
+					result.correct = true;
+				}
+			}
+			return result;
+		};
+
+		const auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto fast_vec = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
+		const auto complete_result = inspect(complete);
+		const auto fast_result = inspect(fast_vec);
+		const std::string msg_complete = std::format("{} 完整枚举缺少/错误 T-Spin 落点", c.name);
+		aver::verify(complete_result.correct, msg_complete);
+		// 快速 Search 已知会漏部分中途旋转落点：允许缺席，但如果出现就必须标记正确。
+		const std::string msg_fast = std::format("{} 快速枚举给错了 T-Spin 标记", c.name);
+		aver::verify(!fast_result.present || fast_result.correct, msg_fast);
+	}
+	// BT-like：混合槽位左右镜像，验证 lastRotate 在另一侧同样有效。
+	{
+		const std::array<int, 9> rows{ 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 };
+		TetrisMap map(10, 40);
+		for (int y = 0; y < static_cast<int>(rows.size()); ++y) {
+			int rev = 0;
+			for (int x = 0; x < 10; ++x) {
+				if ((rows[y] >> x) & 1) rev |= 1 << (9 - x);
+			}
+			map.set_row(y, static_cast<std::uint64_t>(rev));
+		}
+		map.update();
+		const auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto fast_vec = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto has = [&](auto& nodes) {
+			bool c2 = false, c3 = false;
+			for (const auto& node : nodes) {
+				TetrisMap copy = map;
+				TetrisNode placed = node;
+				const auto clear = placed.attach(copy);
+				if (node.lastRotate && node.spin && clear == 2) c2 = true;
+				if (node.lastRotate && node.spin && clear == 3) c3 = true;
+			}
+			return c2 && c3;
+		};
+		aver::verify(has(complete), "BT-like 镜像盘面缺少 T2/T3");
+		aver::verify(has(fast_vec), "BT-like 镜像盘面快速枚举缺少 T2/T3");
+	}
+
+}
+
 // ---- utils.console --------------------------------------------------------
 void test_console_file_stream_ansi() {
 	// 编译期可选项 utils::strip_ansi_for_file_stream 决定文件流是否保留 ANSI 转义码。
@@ -492,6 +625,8 @@ int main() {
 	test_pw_env_rules();
 	test_pw_delegator_move();
 	test_console_file_stream_ansi();
+	test_tspin_lastrotate_regression();
+	test_dt_bt_cannon_slots();
 
 	utils::console("all unit tests passed\n");
 	return utils::fatal::kExitAssert == 3 ? 0 : 1;

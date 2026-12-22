@@ -203,7 +203,29 @@ bot_experiment --mode single --ms 60 --pieces 100 --seed 2000 --complete-depth 2
 `depth=2`（根层 + 第 1 层完整）略有优势但样本还不够大；默认仍是 0（关闭），
 建议用 `--complete-depth 2` 继续做更大样本/对战验证后再考虑改默认。
 
-## 6. 可吸纳的优化点（按收益排序）
+## 5.3 T-Spin `lastRotate` 回归
+
+单元测试 `test_tspin_lastrotate_regression` 用 6 个手工 T 槽 + Hard Drop Wiki 的
+DT/BT Cannon 标准槽位做回归：
+
+| 夹具 | 期望 |
+|---|---|
+| `T2-a/b/c` | T-Spin Double（clear=2，`lastRotate && spin`） |
+| `T3-a/b/c` | T-Spin Triple（clear=3） |
+| `mixed-DT-like` | 同一盘面同时存在 T2 + T3 落点 |
+| `BT-like` | mixed 盘面左右镜像 |
+| `DT/BT Cannon` | Wiki 标准 DT 槽位及其镜像，至少存在一个 T2/T3 |
+
+关键发现：快速 `Search` 曾在 mixed 盘面的同一个 `(x,y,rs)` 上给出
+`clear=3, spin=true, lastRotate=false`——位置到了，但最后一步不是旋转，
+会被判定成 **非 T-Spin**。原因是快速路径的 visited key 只含 `(front cell, rs)`，
+旋转路径和非旋转路径被合并，`lastRotate` 丢失。
+
+修复：`Search::search` 对 **T 块**直接转 `search_complete`（约 15 µs，只影响 T），
+lastRotate 不再丢；快速路径的总漏点从 528 降到 394（`[search-vs-naive]`）。
+单元测试同时验证完整枚举必须正确、快速枚举如果出现该落点则标记必须正确。
+
+## 6. 可吸纳的优化点（按收益排序）## 6. 可吸纳的优化点（按收益排序）
 
 1. **压缩队列状态（收益最大）**：完整枚举的状态数是快速版的 13×，而队列里存的是完整
    `TetrisNode`（type/x/y/rs/step/moves/3 个 bool）。可改成 `{int16 x, int16 y, uint8 rs, uint8 lr}`

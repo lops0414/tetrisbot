@@ -53,8 +53,15 @@ export struct Search {
 	template<std::size_t index = 0, class Container = trivail_vector<TetrisNode>>
 	static Container search(const TetrisNode& first, const TetrisMap& map) {
 		if constexpr (index == 0) {
-			if (first.type == Piece::T)
-				return Search::search<1, Container>(first, map);
+			if (first.type == Piece::T) {
+				// T 的 lastRotate 决定 T-Spin，快速路径的去重会丢这个状态；
+				// 直接走完整枚举（约 15us，只影响 T 块）。
+				Container result{};
+				for (auto& node : Search::search_complete(first, map)) {
+					result.push_back(node);
+				}
+				return result;
+			}
 			else if (first.type == Piece::I || first.type == Piece::Z || first.type == Piece::S)
 				return Search::search<2, Container>(first, map);
 		}
