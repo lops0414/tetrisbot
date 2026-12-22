@@ -686,6 +686,21 @@ void test_tspin_lastrotate_regression() {
 
 }
 
+void test_env_hold_queue_semantics() {
+	TetrisMap map(10, 40);
+	std::vector<Piece> known{ Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv env(map, Piece::I, Piece::None, true, known, 0, 0, 0, 0, 1);
+	std::vector<pw::TetrisEnv::Action> actions;
+	env.fill_legal_actions(actions);
+	const auto it = std::find_if(actions.begin(), actions.end(),
+		[](const auto& a) { return a.use_hold; });
+	aver::verify(it != actions.end(), "空 hold 时应有 use_hold 动作");
+	env.step(*it);
+	aver::verify(env.current_piece() == Piece::T, "hold 后当前块应为 next[1]");
+	aver::verify(env.hold_piece() == Piece::I, "hold 后 hold 应为原当前块");
+	aver::verify(env.next_piece() == Piece::L, "hold 后 next 应为原 next[2]");
+}
+
 void test_nnue_format_roundtrip() {
 	const auto data_path = std::filesystem::current_path() / "nnue_format_test.bin";
 	{
@@ -785,6 +800,7 @@ int main() {
 	test_pw_env_rules();
 	test_pw_delegator_move();
 	test_console_file_stream_ansi();
+	test_env_hold_queue_semantics();
 	test_nnue_format_roundtrip();
 	test_tspin_lastrotate_regression();
 	test_dt_bt_cannon_slots();

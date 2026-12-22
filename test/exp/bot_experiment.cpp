@@ -43,6 +43,9 @@ struct Options {
 	std::string gen_data;
 	int games = 1;
 	std::string stage;
+	int expand_depth = 0;
+	int expand_samples = 3;
+	bool no_hold = false;
 };
 
 Options parse(int argc, char** argv) {
@@ -70,6 +73,9 @@ Options parse(int argc, char** argv) {
 		else if (k == "--stage6a") o.stage = "6a";
 		else if (k == "--stage6b") o.stage = "6b";
 		else if (k == "--stage6c") o.stage = "6c";
+		else if (k == "--expand-depth") o.expand_depth = std::stoi(next());
+		else if (k == "--expand-samples") o.expand_samples = std::stoi(next());
+		else if (k == "--no-hold") o.no_hold = true;
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -473,6 +479,44 @@ int run_stage6c(const Options& o, const NNUEEngine* nn) {
 	return 0;
 }
 
+void expand_rec(pw::TetrisEnv env, int depth, bool hold, std::size_t& nodes) {
+	if (depth <= 0) return;
+	std::vector<pw::TetrisEnv::Action> actions;
+	env.fill_legal_actions(actions);
+	for (const auto& a : actions) {
+		if (!hold && a.use_hold) continue;
+		auto child = env;
+		child.step(a);
+		++nodes;
+		expand_rec(std::move(child), depth - 1, hold, nodes);
+	}
+}
+
+int run_expand(const Options& o) {
+	for (int d = 1; d <= o.expand_depth; ++d) {
+		std::size_t total_nodes = 0;
+		double total_ms = 0.0;
+		for (int s = 0; s < o.expand_samples; ++s) {
+			std::mt19937 rng(static_cast<unsigned>(o.seed + s));
+			auto bag = make_bag(rng);
+			const Piece cur = bag.front();
+			bag.erase(bag.begin());
+			TetrisMap map(10, 40);
+			pw::TetrisEnv env(map, cur, Piece::None, !o.no_hold, bag, 0, 0, 0, 0, o.seed + s);
+			std::size_t nodes = 0;
+			const auto t0 = std::chrono::steady_clock::now();
+			expand_rec(env, d, !o.no_hold, nodes);
+			const auto t1 = std::chrono::steady_clock::now();
+			total_nodes += nodes;
+			total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+		}
+		utils::console("expand depth={} hold={} samples={} nodes={} ms/sample={:.2f} ",
+			d, o.no_hold ? 0 : 1, o.expand_samples, total_nodes,
+			total_ms / o.expand_samples);
+	}
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	utils::fatal::Install();
 	utils::log().prefix = "[exp] ";
@@ -493,6 +537,7 @@ int main(int argc, char** argv) {
 			utils::console("nnue load failed: {} ", o.nnue_path);
 		}
 	}
+	if (o.expand_depth > 0) return run_expand(o);
 	if (o.stage == "6a") { ref_stage6a(); return 0; }
 	if (o.stage == "6b") { ref_stage6b(); return 0; }
 	if (o.stage == "6c") { ref_stage6c(); return 0; }

@@ -1523,6 +1523,9 @@ public:
 	[[nodiscard]] int current_player() const noexcept { return 0; }
 
 	void set_seed(std::uint64_t s) noexcept { rng_.reseed(s); }
+	[[nodiscard]] Piece current_piece() const noexcept { return cur_; }
+	[[nodiscard]] Piece hold_piece() const noexcept { return hold_; }
+	[[nodiscard]] Piece next_piece() const noexcept { return queue_.empty() ? Piece::None : queue_.front(); }
 
 	void fill_legal_actions(std::vector<Action>& out) const {
 		g_legal_calls.fetch_add(1, std::memory_order_relaxed);
@@ -1599,7 +1602,7 @@ public:
 
 		if (act.use_hold) {
 			if (hold_ == Piece::None) {
-				// 存入当前块，打出的 next 是“被放置的块”；之后的新当前块再取一个。
+				// 存入当前块，打出 next[0]；新当前块是 next[1]，从 future 队列移除。
 				hold_ = cur_;
 				queue_.pop_front();
 				cur_ = queue_.front();
