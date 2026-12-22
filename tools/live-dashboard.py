@@ -1,21 +1,39 @@
 #!/usr/bin/env python3
-"""Live training/eval dashboard over HTTP (no dependencies)."""
-import argparse, json, re
+"""Minimal zero-dependency HTTP/SSE backend for TetrisBot Live Dashboard."""
+import argparse
+import json
+import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PIECES = "IOTSZJL"
+HTML_PATH = Path(__file__).with_name("dashboard.html")
 
-def latest_round(run_dir: Path):
-    files = sorted(run_dir.glob("round*.json"), key=lambda p: p.stat().st_mtime)
-    if not files:
-        return None
+
+def read_json(path: Path):
     try:
-        return json.loads(files[-1].read_text(encoding="utf-8"))
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        pass
+    return None
 
-def last_line(path: Path):
+
+def load_rounds(run_dir: Path):
+    rounds = []
+    for p in run_dir.glob("round*.json"):
+        m = re.match(r"round(\d+)\.json$", p.name)
+        if not m:
+            continue
+        data = read_json(p)
+        if isinstance(data, dict):
+            data.setdefault("round", int(m.group(1)))
+            rounds.append(data)
+    rounds.sort(key=lambda r: r.get("round", 0))
+    return rounds
+
+
+def last_jsonl(path: Path):
     if not path.exists():
         return None
     try:
@@ -32,30 +50,35 @@ def last_line(path: Path):
         return None
     return None
 
-HTML = (Path(__file__).with_name("dashboard.html")).read_text(encoding="utf-8")
 
-def build_state():
-    r = latest_round(Handler.run_dir) or {}
-    live = last_line(Handler.live_path)
-    status = None
-    try:
-        status = json.loads((Handler.run_dir / "status.json").read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    targets = {}
-    try:
-        targets = json.loads(Handler.targets_path.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {"round": r.get("round"), "pass": r.get("pass"),
-            "metrics": r.get("metrics", {}), "targets": targets,
-            "live": live, "status": status}
+def build_state(run_dir: Path, live_path: Path, targets_path: Path):
+    rounds = load_rounds(run_dir)
+    latest = rounds[-1] if rounds else {}
+    return {
+        "round": latest.get("round"),
+        "pass": latest.get("pass"),
+        "metrics": latest.get("metrics", {}),
+        "rounds": rounds[-50:],
+        "targets": read_json(targets_path) or {},
+        "live": last_jsonl(live_path),
+        "status": read_json(run_dir / "status.json"),
+        "train": read_json(run_dir / "train_progress.json"),
+        "ts": int(time.time() * 1000),
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
     run_dir = Path("runs")
     live_path = Path("runs/live.jsonl")
     targets_path = Path("tools/train-targets.json")
+
+    def _send(self, code: int, ctype: str, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if self.path.startswith("/events"):
@@ -64,36 +87,52 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
-            import time
             try:
-                for _ in range(240):
-                    body = json.dumps(build_state(), ensure_ascii=False)
-                    self.wfile.write(("data: " + body + chr(10) + chr(10)).encode("utf-8"))
+                while True:
+                    payload = json.dumps(
+                        build_state(self.run_dir, self.live_path, self.targets_path),
+                        ensure_ascii=False,
+                    )
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     time.sleep(0.25)
-            except Exception:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
             return
+
         if self.path.startswith("/api/state"):
-            body = json.dumps(build_state(), ensure_ascii=False).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            body = json.dumps(
+                build_state(self.run_dir, self.live_path, self.targets_path),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", body)
             return
-        body = HTML.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+
+        body = HTML_PATH.read_text(encoding="utf-8").encode("utf-8")
+        self._send(200, "text/html; charset=utf-8", body)
 
     def log_message(self, *args):
         pass
 
+
+class DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        # 浏览器关闭 SSE/刷新时 Windows 会抛 10053，静默处理
+        pass
+
+class QuietServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--run-dir", default="runs")
     ap.add_argument("--live", default="runs/live.jsonl")
@@ -102,8 +141,9 @@ def main():
     Handler.run_dir = Path(a.run_dir)
     Handler.live_path = Path(a.live)
     Handler.targets_path = Path(a.targets)
-    print(f"http://127.0.0.1:{a.port}/", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()
+    print(f"Dashboard listening on http://{a.host}:{a.port}/", flush=True)
+    QuietServer((a.host, a.port), Handler).serve_forever()
+
 
 if __name__ == "__main__":
     main()
