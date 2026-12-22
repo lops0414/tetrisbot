@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //  bot_experiment —— 搜索收敛性 / 胜负的最小实验台（诊断用，不是单元测试）
 //
 //  仿 src/bot.cpp 的 Method::Demo 分支：就是跑真 bot 的 run/suggest/playPath，
@@ -218,11 +218,11 @@ int run_single(const Options& o, const NNUEEngine* nn = nullptr) {
 	}
 
 	const double eff = b.gd.clear == 0 ? 0.0 : static_cast<double>(b.gd.attack) / static_cast<double>(b.gd.clear);
-	utils::console("[single] seed={} ms={} threads={} pieces={} clears={} attack={} eff={:.3f} dead={} avg_nodes={} fallbacks={} op_failures={}\n",
+	utils::console("[single] seed={} ms={} threads={} pieces={} clears={} attack={} eff={:.3f} dead={} avg_nodes={} last_sims={} last_expanded={} fallbacks={} op_failures={}\n",
 		o.seed, o.ms, o.a_threads, b.gd.pieces, b.gd.clear, b.gd.attack, eff, b.gd.deaded ? 1 : 0,
 		b.moves.empty() ? 0 : (std::accumulate(b.moves.begin(), b.moves.end(), 0,
 			[](int acc, const auto& m) { return acc + m.nodes; }) / static_cast<int>(b.moves.size())),
-		b.fallbacks, b.op_failures);
+		b.bot.last_sims(), b.bot.last_expanded(), b.fallbacks, b.op_failures);
 
 	if (out) {
 		utils::console(out,
