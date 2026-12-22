@@ -14,7 +14,7 @@ import tool.containers;
 import tool.sync;
 import tool.stack;
 import pdqsort;
-import dp.thread_pool;
+import utils.concurrency;
 import utils.property;
 import utils.console;
 import utils.aver;
@@ -2448,7 +2448,7 @@ private:
 	Config cfg;
 	std::optional<EvalArgs> eval_args;
 	std::unique_ptr<TreeContext_t> context;
-	std::unique_ptr<dp::thread_pool<>> thread_pool;
+	std::unique_ptr<async::thread_pool> thread_pool;
 	bool eval_args_freshed;
 
 	// 首回合标定后整局复用的束宽（0 = 尚未标定）。
@@ -2470,37 +2470,37 @@ public:
 	// =================================================================
 
 	// 计算线程数（写入会重建线程池）。
-	common::Property<unsigned int> thread_num;
+	common::Property<unsigned int&> thread_num;
 	// 是否复用已有的搜索树。
-	common::Property<bool> use_static;
+	common::Property<bool&> use_static;
 	// 删除树时是否由自身负责。
-	common::Property<bool> delete_byself;
+	common::Property<bool&> delete_byself;
 	// 评估权重。
-	common::Property<EvalArgs> board_weights;
+	common::Property<EvalArgs&> board_weights;
 	// 束宽：>0 时使用固定宽度（确定性实验用），0 表示走 Monte Carlo 采样。
-	common::Property<unsigned int> beam_width;
+	common::Property<unsigned int&> beam_width;
 	// MC 采样时每个样本的束宽（越大单样本越准，但同样预算下样本数越少）。
-	common::Property<unsigned int> mc_width;
+	common::Property<unsigned int&> mc_width;
 	// MC 采样种子（对抗/对照实验里给两个 bot 不同值）。
-	common::Property<unsigned int> mc_seed;
+	common::Property<unsigned int&> mc_seed;
 
 private:
 	// 属性持有 lambda，移动之后必须重新绑定到新对象。
 	void bind_properties() {
-		thread_num = common::Property<unsigned int>{
+		thread_num = common::Property<unsigned int&>{
 			[this] { return cfg.thread_num; },
 			[this](const unsigned int& v) {
 				cfg.thread_num = v == 0u ? 1u : v;
-				thread_pool = std::make_unique<dp::thread_pool<>>(cfg.thread_num);
+				thread_pool = std::make_unique<async::thread_pool>(cfg.thread_num);
 			}
 		};
 
-		use_static = common::Property<bool>{
+		use_static = common::Property<bool&>{
 			[this] { return cfg.use_static; },
 			[this](const bool& v) { cfg.use_static = v; }
 		};
 
-		delete_byself = common::Property<bool>{
+		delete_byself = common::Property<bool&>{
 			[this] { return cfg.delete_byself; },
 			[this](const bool& v) {
 				cfg.delete_byself = v;
@@ -2508,7 +2508,7 @@ private:
 			}
 		};
 
-		board_weights = common::Property<EvalArgs>{
+		board_weights = common::Property<EvalArgs&>{
 			[this] { return eval_args ? *eval_args : EvalArgs::default_args(); },
 			[this](const EvalArgs& v) {
 				eval_args = v;
@@ -2516,17 +2516,17 @@ private:
 			}
 		};
 
-		beam_width = common::Property<unsigned int>{
+		beam_width = common::Property<unsigned int&>{
 			[this] { return cfg.beam_width; },
 			[this](const unsigned int& v) { cfg.beam_width = v; }
 		};
 
-		mc_seed = common::Property<unsigned int>{
+		mc_seed = common::Property<unsigned int&>{
 			[this] { return cfg.mc_seed; },
 			[this](const unsigned int& v) { cfg.mc_seed = v; }
 		};
 
-		mc_width = common::Property<unsigned int>{
+		mc_width = common::Property<unsigned int&>{
 			[this] { return cfg.mc_width; },
 			[this](const unsigned int& v) { cfg.mc_width = v == 0u ? 1u : v; }
 		};
@@ -2555,7 +2555,7 @@ private:
 		cfg(_cfg),
 		eval_args(_eval_args),
 		context(std::make_unique<TreeContext<TreeNode>>(cfg.delete_byself)),
-		thread_pool(std::make_unique<dp::thread_pool<>>(cfg.thread_num)),
+		thread_pool(std::make_unique<async::thread_pool>(cfg.thread_num)),
 		eval_args_freshed(true)
 	{
 		bind_properties();

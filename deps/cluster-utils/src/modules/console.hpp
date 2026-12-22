@@ -1,47 +1,34 @@
-﻿// ============================================================================
-//  utils.console —— 异步、带格式化的统一控制台输出
-//
-//  规则：
-//    * 源码中一切“打印消息”必须走 utils::console，它自带 std::format 格式化，
-//      并通过后台打印 / 落盘 / 回放三条线程异步完成，不拖慢计算。
-//    * 所有 set_xxx / get_xxx 配置项一律由 common::Property 统一管理：
-//          utils::log().prefix          = "[bot] ";
-//          utils::log().cout_color      = "";
-//          utils::log().source_location = true;
-//          utils::log().memory_budget   = utils::usage<utils::mb>(64);
-//    * 本文件是模块接口单元，文件名保持 .hpp；不出现散落的 std 头文件。
-// ============================================================================
+﻿// @brief utils.console —— 异步格式化控制台：配置走 Property，队列走 mpmc_queue。
 export module utils.console;
 
-export import std;
-import utils.property;
-
-// ---------------------------------------------------------------------------
-//  编译期可选项：非控制台流（文件 / 字符串流）是否过滤 ANSI 转义码。
-//  默认 1 = 过滤：写进文件的 \033[0K、\033[93m 这类序列是阅读噪音。
-//  想保留（例如输出到支持 ANSI 的终端转发文件）时，在构建系统里定义
-//      UTILS_CONSOLE_STRIP_ANSI_FOR_FILE=0
-// ---------------------------------------------------------------------------
+// @brief 文件流是否过滤 ANSI 转义码（可用编译定义覆盖）。
 #ifndef UTILS_CONSOLE_STRIP_ANSI_FOR_FILE
 #define UTILS_CONSOLE_STRIP_ANSI_FOR_FILE 1
 #endif
 
-export namespace utils {
+import std;
+import utils.aver;
+import utils.property;
+import utils.concurrency;
 
-	// 文件流是否过滤 ANSI 转义码（编译期常量，默认 true）。
-	inline constexpr bool strip_ansi_for_file_stream =
+namespace utils {
+
+	export inline constexpr bool strip_ansi_for_file_stream =
 		(UTILS_CONSOLE_STRIP_ANSI_FOR_FILE != 0);
 
+	// @brief 按 1024 进制缩放容量数值。
 	template <std::size_t N, typename T>
 	constexpr T scale(T v) {
 		if constexpr (N == 0) return v;
 		else return scale<N - 1>(v * static_cast<T>(1024));
 	}
 
-	enum class unit { b, kb, mb, gb };
-	using enum unit;
+	// @brief 容量单位。
+	export enum class unit { b, kb, mb, gb };
+	export using enum unit;
 
-	template <unit U, typename T>
+	// @brief 把数值按指定单位换算成字节数。
+	export template <unit U, typename T>
 		requires std::is_arithmetic_v<T>
 	constexpr std::uint64_t usage(T v) {
 		if constexpr (std::is_floating_point_v<T>) {
@@ -63,109 +50,55 @@ export namespace utils {
 		return std::format("[{:%Y-%m-%d %H:%M:%S}] ", zt);
 	}
 
-	class last_puller : public std::enable_shared_from_this<last_puller> {
-	public:
-		using StopFunc = std::function<bool()>;
-		using WorkFunc = std::function<void(const StopFunc&)>;
-		using PullFunc = std::function<void()>;
-
-		static std::shared_ptr<last_puller> create(
-			std::vector<WorkFunc> workers,
-			PullFunc puller = nullptr
-		) {
-			auto p = std::shared_ptr<last_puller>(
-				new last_puller(static_cast<std::ptrdiff_t>(workers.size()))
-			);
-			p->start(std::move(workers), std::move(puller));
-			return p;
+	template <typename T>
+	void drain_chunk(common::mpmc_queue<T>& queue, std::vector<T>& chunk, std::size_t limit) {
+		for (std::size_t i = 0; i < limit; ++i) {
+			auto item = queue.pop();
+			if (!item) break;
+			chunk.push_back(std::move(*item));
 		}
+	}
 
-		void request_stop() {
-			bool expected = false;
-			if (stop_.compare_exchange_strong(
-				expected, true, std::memory_order_acq_rel
-			)) {
-				for (auto& t : threads_) {
-					if (t.joinable()) t.detach();
-				}
-			}
-		}
+	template <typename T>
+	void drain_all(common::mpmc_queue<T>& queue, std::vector<T>& batch) {
+		while (auto item = queue.pop()) batch.push_back(std::move(*item));
+	}
 
-		~last_puller() { request_stop(); }
-		bool is_stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
-		void wait_for_exit() noexcept { exit_latch_.wait(); }
-
-	private:
-		explicit last_puller(std::ptrdiff_t thread_count) : exit_latch_(thread_count) {}
-
-		struct exit_guard {
-			last_puller* self;
-			~exit_guard() noexcept {
-				if (self->running_count_.fetch_sub(1, std::memory_order_acq_rel) == 1
-					&& self->puller_) {
-					try {
-						self->puller_();
-					}
-					catch (...) {
-						// 吞掉扫尾异常，防止 terminate 崩溃
-					}
-				}
-				self->exit_latch_.count_down();
-			}
-		};
-
-		void start(std::vector<WorkFunc> workers, PullFunc puller) {
-			running_count_.store(
-				static_cast<int>(workers.size()),
-				std::memory_order_release
-			);
-			puller_ = std::move(puller);
-			auto self = shared_from_this();
-
-			for (auto& w : workers) {
-				threads_.emplace_back([self, w = std::move(w)]() {
-					exit_guard guard{ self.get() };
-					StopFunc stop = [self]() { return self->is_stop_requested(); };
-					w(stop);
-					});
-			}
-		}
-
-		std::latch exit_latch_;
-		std::atomic<bool> stop_{ false };
-		std::atomic<int> running_count_{ 0 };
-		std::vector<std::thread> threads_;
-		PullFunc puller_;
-	};
-
-	// =================================================================
-	// 侵入式无锁状态复用节点
-	// =================================================================
+	// @brief 协程日志的同步状态节点（可侵入复用）。
 	struct log_sync_state {
 		std::atomic<void*> coro_handle{ nullptr };
+		std::atomic<void*> pending_handle{ nullptr };
+		std::atomic<bool> suspended{ false };
 		std::atomic<bool> printed{ false }, caller_waiting{ false };
 		std::size_t coro_frame_size = 0;
 		std::atomic<int> ref_count{ 0 };
 		log_sync_state* next = nullptr;
 	};
 
-	// =================================================================
-	// 侵入式智能指针：对象池与生命周期管理完全隐藏在类内部
-	// =================================================================
+	// @brief 侵入式智能指针：对象池与引用计数隐藏在内部。
 	class sync_state_ptr {
 	private:
 		class sync_state_pool {
 		private:
-			alignas(64) std::atomic<log_sync_state*> head_{ nullptr };
+
+			struct alignas(16) tagged_head {
+				log_sync_state* ptr{ nullptr };
+				std::uint64_t tag{ 0 };
+			};
+			static_assert(sizeof(tagged_head) == 2 * sizeof(void*));
+			static_assert(alignof(tagged_head) == 16);
+			static_assert(std::is_trivially_copyable_v<tagged_head>);
+
+			common::atomic16<tagged_head> head_{};
 
 		public:
 			sync_state_pool() = default;
 			~sync_state_pool() {
-				log_sync_state* curr = head_.load(std::memory_order_relaxed);
-				while (curr) {
-					log_sync_state* next = curr->next;
-					delete curr;
-					curr = next;
+				tagged_head current = head_.load(std::memory_order_acquire);
+				while (current.ptr) {
+					log_sync_state* next = current.ptr->next;
+					delete current.ptr;
+					current.ptr = next;
 				}
 			}
 
@@ -173,33 +106,34 @@ export namespace utils {
 			sync_state_pool& operator=(const sync_state_pool&) = delete;
 
 			log_sync_state* acquire() {
-				log_sync_state* old_head = head_.load(std::memory_order_acquire);
-				while (old_head) {
-					if (head_.compare_exchange_weak(
-						old_head, old_head->next,
-						std::memory_order_release,
-						std::memory_order_acquire
-					)) {
-						old_head->printed.store(false, std::memory_order_relaxed);
-						old_head->caller_waiting.store(false, std::memory_order_relaxed);
-						old_head->coro_handle.store(nullptr, std::memory_order_relaxed);
-						old_head->ref_count.store(1, std::memory_order_relaxed);
-						old_head->next = nullptr;
-						return old_head;
+				tagged_head old = head_.load(std::memory_order_acquire);
+				for (;;) {
+					if (old.ptr == nullptr) {
+						auto* p = new log_sync_state();
+						p->ref_count.store(1, std::memory_order_relaxed);
+						return p;
+					}
+					tagged_head desired{ old.ptr->next, old.tag + 1 };
+					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+						log_sync_state* p = old.ptr;
+						p->printed.store(false, std::memory_order_relaxed);
+						p->caller_waiting.store(false, std::memory_order_relaxed);
+						p->coro_handle.store(nullptr, std::memory_order_relaxed);
+						p->pending_handle.store(nullptr, std::memory_order_relaxed);
+						p->suspended.store(false, std::memory_order_relaxed);
+						p->ref_count.store(1, std::memory_order_relaxed);
+						p->next = nullptr;
+						return p;
 					}
 				}
-				auto* p = new log_sync_state();
-				p->ref_count.store(1, std::memory_order_relaxed);
-				return p;
 			}
 
 			void release(log_sync_state* p) {
-				p->next = head_.load(std::memory_order_acquire);
-				while (!head_.compare_exchange_weak(
-					p->next, p,
-					std::memory_order_release,
-					std::memory_order_acquire
-				)) {
+				tagged_head old = head_.load(std::memory_order_acquire);
+				for (;;) {
+					p->next = old.ptr;
+					tagged_head desired{ p, old.tag + 1 };
+					if (head_.compare_exchange_strong(old, desired, std::memory_order_acq_rel, std::memory_order_acquire)) return;
 				}
 			}
 		};
@@ -270,14 +204,12 @@ export namespace utils {
 		}
 	};
 
-	// =================================================================
-	// 物理实体定义：置于 mpmc_queue 之前，保障完整类型特征
-	// =================================================================
 	struct LogLocation {
 		std::string file_name, function_name;
 		std::uint32_t line = 0, column = 0;
 	};
 
+	// @brief 队列中的日志记录。
 	struct LogRecord {
 		std::uint64_t seq = 0;
 		std::ostream* os = nullptr;
@@ -338,124 +270,7 @@ export namespace utils {
 		}
 	};
 
-	template <typename T>
-	class mpmc_queue {
-	public:
-		struct node {
-			T value;
-			std::atomic<std::shared_ptr<node>> next{ nullptr };
-			node(auto&& val) : value(std::forward<decltype(val)>(val)) {}
-			node() : value{} {}
-		};
-
-	private:
-		alignas(64) std::atomic<std::shared_ptr<node>> head;
-		alignas(64) std::atomic<std::shared_ptr<node>> tail;
-		alignas(64) std::atomic<std::int64_t> m_size{ 0 };
-
-	public:
-		mpmc_queue() {
-			auto dummy = std::make_shared<node>();
-			head.store(dummy, std::memory_order_relaxed);
-			tail.store(dummy, std::memory_order_relaxed);
-		}
-
-		~mpmc_queue() { while (pop()); }
-		mpmc_queue(const mpmc_queue&) = delete;
-		mpmc_queue& operator=(const mpmc_queue&) = delete;
-
-		std::size_t size() const {
-			std::int64_t s = m_size.load(std::memory_order_relaxed);
-			return s < 0 ? 0 : static_cast<std::size_t>(s);
-		}
-
-		bool empty() const {
-			return head.load(std::memory_order_relaxed) == tail.load(std::memory_order_relaxed);
-		}
-
-		template <typename U>
-		void push(U&& val) {
-			auto new_node = std::make_shared<node>(std::forward<U>(val));
-			std::shared_ptr<node> old_tail = tail.load(std::memory_order_relaxed);
-			for (;;) {
-				std::shared_ptr<node> next_node = old_tail->next.load(std::memory_order_acquire);
-				if (old_tail == tail.load(std::memory_order_relaxed)) {
-					if (next_node == nullptr) {
-						std::shared_ptr<node> null_node = nullptr;
-						if (old_tail->next.compare_exchange_weak(
-							null_node, new_node,
-							std::memory_order_release,
-							std::memory_order_relaxed
-						)) {
-							tail.compare_exchange_strong(
-								old_tail, new_node,
-								std::memory_order_release,
-								std::memory_order_relaxed
-							);
-							m_size.fetch_add(1, std::memory_order_relaxed);
-							return;
-						}
-					}
-					else {
-						tail.compare_exchange_strong(
-							old_tail, next_node,
-							std::memory_order_release,
-							std::memory_order_relaxed
-						);
-					}
-				}
-				old_tail = tail.load(std::memory_order_relaxed);
-			}
-		}
-
-		std::optional<T> pop() {
-			std::shared_ptr<node> old_head = head.load(std::memory_order_relaxed);
-			for (;;) {
-				std::shared_ptr<node> old_tail = tail.load(std::memory_order_relaxed),
-					next_node = old_head->next.load(std::memory_order_acquire);
-				if (old_head == head.load(std::memory_order_relaxed)) {
-					if (old_head == old_tail) {
-						if (next_node == nullptr) return std::nullopt;
-						tail.compare_exchange_strong(
-							old_tail, next_node,
-							std::memory_order_release,
-							std::memory_order_relaxed
-						);
-					}
-					else {
-						if (next_node) {
-							if (head.compare_exchange_strong(
-								old_head, next_node,
-								std::memory_order_release,
-								std::memory_order_relaxed
-							)) {
-								T val = std::move(next_node->value);
-								m_size.fetch_sub(1, std::memory_order_relaxed);
-								old_head->next.store(nullptr, std::memory_order_release);
-								return val;
-							}
-						}
-					}
-				}
-				old_head = head.load(std::memory_order_relaxed);
-			}
-		}
-
-		void pop_chunk(std::vector<T>& chunk, std::size_t chunk_size = 256) {
-			std::size_t count = 0;
-			while (count < chunk_size) {
-				auto item = pop();
-				if (!item) break;
-				chunk.push_back(std::move(*item));
-				count++;
-			}
-		}
-
-		void pop_all(std::vector<T>& batch) {
-			while (auto item = pop()) batch.push_back(std::move(*item));
-		}
-	};
-
+	// @brief 协程 awaitable：等待后台打印完成。
 	struct log_awaiter {
 		sync_state_ptr state;
 
@@ -463,28 +278,16 @@ export namespace utils {
 			return state->printed.load(std::memory_order_acquire);
 		}
 
-		void await_suspend(std::coroutine_handle<> h) noexcept {
-			void* expected = nullptr;
-			if (state->coro_handle.compare_exchange_strong(
-				expected, h.address(), std::memory_order_acq_rel
-			)) {
-				if (state->printed.load(std::memory_order_acquire)) {
-					void* addr = state->coro_handle.exchange(
-						nullptr, std::memory_order_acq_rel
-					);
-					if (addr) {
-						std::coroutine_handle<>::from_address(addr).resume();
-					}
-				}
-			}
+		bool await_suspend(std::coroutine_handle<> h) noexcept {
+			if (state->printed.load(std::memory_order_acquire)) return false;
+			state->pending_handle.store(h.address(), std::memory_order_release);
+			state->suspended.store(true, std::memory_order_release);
+			return true;
 		}
 
 		void await_resume() const noexcept {}
 	};
 
-	// =================================================================
-	// 协程内部适配器
-	// =================================================================
 	template <typename Promise>
 	struct promise_awaiter {
 		Promise* promise = nullptr;
@@ -496,7 +299,8 @@ export namespace utils {
 		Promise* await_resume() noexcept { return promise; }
 	};
 
-	class log_future {
+	// @brief 异步日志句柄，可等待后台打印完成。
+	export class log_future {
 	public:
 		struct promise_type {
 			sync_state_ptr state = sync_state_ptr::acquire();
@@ -527,6 +331,9 @@ export namespace utils {
 		log_future() = default;
 		explicit log_future(sync_state_ptr s) : m_state(std::move(s)) {}
 
+		[[nodiscard]] const sync_state_ptr& state() const noexcept { return m_state; }
+
+		// @brief 阻塞等待本条日志打印完成。
 		void wait() const {
 			if (m_state) {
 				m_state->caller_waiting.store(true, std::memory_order_release);
@@ -540,12 +347,13 @@ export namespace utils {
 		sync_state_ptr m_state;
 	};
 
-	// =================================================================
-	// 异步核心执行器：打印线程 + 落盘线程 + 回放线程
-	// =================================================================
-	class async_print : public std::enable_shared_from_this<async_print> {
+	struct async_print_access;
+
+	// @brief 异步打印器：热队列入队、批量打印、超预算溢写并回放。
+	export class async_print : public std::enable_shared_from_this<async_print> {
 	private:
 		inline static std::atomic<std::uint64_t> seq_counter{ 0 };
+		friend struct async_print_access;
 
 		static LogLocation decompose(const std::source_location& loc) {
 			std::string_view full_path = loc.file_name();
@@ -614,15 +422,10 @@ export namespace utils {
 			return 0;
 		}
 
-		template <typename T>
-		static constexpr std::size_t estimate_make_shared_overhead() {
-			constexpr std::size_t control_block_sz = sizeof(void*) * 2,
-				alignment = alignof(T) > sizeof(void*) * 2 ? alignof(T) : sizeof(void*) * 2;
-			return (control_block_sz + sizeof(T) + (alignment - 1)) & ~(alignment - 1);
-		}
+		static constexpr std::size_t queue_node_overhead = sizeof(void*) * 2 + 16 + 16 + 16;
 
 		static std::size_t calculate_record_footprint(const LogRecord& r, std::size_t coro_frame_sz) {
-			std::size_t total = estimate_make_shared_overhead<typename mpmc_queue<LogRecord>::node>();
+			std::size_t total = queue_node_overhead;
 			total += estimate_string_heap(r.message) +
 				estimate_string_heap(r.prefix) +
 				estimate_string_heap(r.loc.file_name) +
@@ -638,9 +441,6 @@ export namespace utils {
 			batch.reserve(1024);
 		}
 
-		// 去掉 ANSI 转义序列：
-		//   CSI : ESC '[' 参数... 终止字节(0x40-0x7E)
-		//   其它: ESC + 一个字符
 		static void strip_ansi_sequences(std::string& text) {
 			if (text.find('\033') == std::string::npos) {
 				return;
@@ -680,13 +480,8 @@ export namespace utils {
 		using PrefixFunc = std::string(*)();
 		using PostPrintFunc = void(*)();
 
-		// =================================================================
-		// 统一配置面：全部由 common::Property 管理（替代散落的 set_xxx/get_xxx）
-		// getter/setter 直接操作原子存储，读写在多线程下安全。
-		// =================================================================
-
-		// 静态前缀，例如 "[bot] "。
-		common::Property<std::string> prefix{
+		// @brief 静态前缀。
+		common::Property<std::string&> prefix{
 			[this] {
 				const auto sp = static_prefix_.load(std::memory_order_acquire);
 				return sp ? *sp : std::string{};
@@ -696,14 +491,14 @@ export namespace utils {
 			}
 		};
 
-		// 动态前缀回调，优先于 prefix。
-		common::Property<PrefixFunc> prefix_callback{
+		// @brief 动态前缀回调（优先于静态前缀）。
+		common::Property<PrefixFunc&> prefix_callback{
 			[this] { return prefix_func_.load(std::memory_order_acquire); },
 			[this](const PrefixFunc& v) { prefix_func_.store(v, std::memory_order_release); }
 		};
 
-		// std::cout 颜色（ANSI 转义），空串表示不着色。
-		common::Property<std::string> cout_color{
+		// @brief std::cout 颜色转义序列。
+		common::Property<std::string&> cout_color{
 			[this] {
 				const auto sp = cout_color_.load(std::memory_order_acquire);
 				return sp ? *sp : std::string{};
@@ -713,8 +508,8 @@ export namespace utils {
 			}
 		};
 
-		// std::cerr 颜色（ANSI 转义）。
-		common::Property<std::string> cerr_color{
+		// @brief std::cerr 颜色转义序列。
+		common::Property<std::string&> cerr_color{
 			[this] {
 				const auto sp = cerr_color_.load(std::memory_order_acquire);
 				return sp ? *sp : std::string{};
@@ -724,23 +519,25 @@ export namespace utils {
 			}
 		};
 
-		// 是否在每条日志前打印 [文件:行:列 函数]。
-		common::Property<bool> source_location{
+		// @brief 是否打印源码位置前缀。
+		common::Property<bool&> source_location{
 			[this] { return print_source_location_.load(std::memory_order_acquire); },
 			[this](const bool& v) { print_source_location_.store(v, std::memory_order_release); }
 		};
 
-		// 每条消息落屏后的回调（可用于进度条等）。
-		common::Property<PostPrintFunc> post_print{
+		// @brief 每条日志打印后的回调。
+		common::Property<PostPrintFunc&> post_print{
 			[this] { return post_print_func_.load(std::memory_order_acquire); },
 			[this](const PostPrintFunc& v) { post_print_func_.store(v, std::memory_order_release); }
 		};
 
-		// 异步打印的内存预算（字节），写入即重算水位线。
-		common::Property<std::uint64_t> memory_budget{
+		// @brief 内存预算（字节），超限触发溢写。
+		common::Property<std::uint64_t&> memory_budget{
 			[this] { return memory_budget_.load(std::memory_order_acquire); },
 			[this](const std::uint64_t& v) { update_watermarks_from_budget(v); }
 		};
+
+	private:
 
 		struct instance_holder {
 			std::shared_ptr<async_print> ptr;
@@ -751,13 +548,18 @@ export namespace utils {
 					ptr->stop_daemon();
 					if (crew_ptr) {
 						if constexpr (sync_exit) {
-							crew_ptr->wait_for_exit();
+							// 后台循环协作退出后回收 worker，最后做一次兜底 flush。
+							crew_ptr->shutdown(async::thread_pool::shutdown_policy::cancel_pending);
+							ptr->on_thread_exit();
 						}
 					}
 				}
 			}
 		};
 
+	public:
+
+		// @brief 全局单例，首次访问时启动后台线程。
 		static async_print& get() {
 			static instance_holder holder = []() {
 				auto p = std::shared_ptr<async_print>(new async_print(), &async_print::deleter);
@@ -767,11 +569,11 @@ export namespace utils {
 			return *(holder.ptr);
 		}
 
+	private:
+
 		void stop_daemon() {
-			stop_requested_.store(true, std::memory_order_release);
 			if (crew_) {
 				crew_->request_stop();
-				crew_.reset();
 			}
 			spill_needed.store(1, std::memory_order_release);
 			spill_needed.notify_all();
@@ -783,19 +585,16 @@ export namespace utils {
 
 		void start_threads() {
 			auto self = shared_from_this();
-			crew_ = last_puller::create({
-				[self](const std::function<bool()>& stop) { self->print_loop(stop); },
-				[self](const std::function<bool()>& stop) { self->spill_loop(stop); },
-				[self](const std::function<bool()>& stop) { self->replay_loop(stop); }
-				}, [self]() { self->on_thread_exit(); });
+			crew_ = std::make_shared<async::thread_pool>(3);
+			crew_->enqueue_detach([self](std::stop_token stop) { self->print_loop(stop); });
+			crew_->enqueue_detach([self](std::stop_token stop) { self->spill_loop(stop); });
+			crew_->enqueue_detach([self](std::stop_token stop) { self->replay_loop(stop); });
 		}
 
 		void on_thread_exit() {
 			force_flush_remaining();
 			std::remove(spill_filename.c_str());
 		}
-
-		bool is_stopped() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
 
 		void update_watermarks_from_budget(std::uint64_t budget_bytes) {
 			std::uint64_t critical = budget_bytes,
@@ -896,14 +695,14 @@ export namespace utils {
 		bool has_spilled_data() const { return file_read_pos.load(std::memory_order_acquire) < committed_write_pos.load(std::memory_order_acquire); }
 		bool has_printable_work() const { return !replay_queue.empty() || (!hot_queue.empty() && !has_spilled_data() && !is_spilling.load(std::memory_order_acquire)); }
 
-		void print_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void print_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				work_available.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
 				while (true) {
-					if (stop()) break;
-					bool printed = drain_and_print(stop);
+					if (stop.stop_requested()) break;
+					bool printed = drain_and_print();
 
 					if (allocated_memory.load(std::memory_order_acquire) < low_watermark.load(std::memory_order_acquire)) {
 						int expected = 0;
@@ -923,25 +722,25 @@ export namespace utils {
 			}
 		}
 
-		void spill_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void spill_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				spill_needed.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
 				while (hot_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
-					if (stop()) break;
+					if (stop.stop_requested()) break;
 					spill_batch();
 				}
 				spill_needed.store(0, std::memory_order_release);
 			}
 		}
 
-		void replay_loop(const std::function<bool()>& stop) {
-			while (!stop()) {
+		void replay_loop(std::stop_token stop) {
+			while (!stop.stop_requested()) {
 				replay_needed.wait(0, std::memory_order_acquire);
-				if (stop()) break;
+				if (stop.stop_requested()) break;
 
-				while (has_spilled_data() && !stop()) {
+				while (has_spilled_data() && !stop.stop_requested()) {
 					if (replay_queue.size() > 0 && allocated_memory.load(std::memory_order_acquire) > high_watermark.load(std::memory_order_acquire)) {
 						std::this_thread::sleep_for(std::chrono::milliseconds(5));
 						continue;
@@ -970,7 +769,7 @@ export namespace utils {
 			std::size_t dynamic_chunk_size = calculate_dynamic_chunk_size();
 
 			std::vector<LogRecord> popped_batch, disk_batch;
-			hot_queue.pop_chunk(popped_batch, dynamic_chunk_size);
+			drain_chunk(hot_queue, popped_batch, dynamic_chunk_size);
 
 			if (popped_batch.empty()) {
 				is_spilling.store(false, std::memory_order_release);
@@ -995,24 +794,21 @@ export namespace utils {
 			}
 
 			if (!disk_batch.empty()) {
-				// 1. 内存内预序列化：无锁高速组包
+
 				std::vector<char> ram_buf;
 				ram_buf.reserve(65536);
 				std::uint32_t count = static_cast<std::uint32_t>(disk_batch.size());
 				append_to_buf(ram_buf, &count, sizeof(count));
 				for (const auto& r : disk_batch) serialize_record_to_memory(ram_buf, r);
 
-				// 2. 标记活跃写计数，避开文件重置窗口
 				active_writers.fetch_add(1, std::memory_order_acq_rel);
 				while (reset_in_progress.load(std::memory_order_acquire)) {
 					std::this_thread::yield();
 				}
 
-				// 3. 原子预留绝对文件偏移
 				std::uint64_t payload_size = ram_buf.size();
 				std::uint64_t my_offset = file_write_pos.fetch_add(payload_size, std::memory_order_acq_rel);
 
-				// 4. 打开独立物理流并直接 seek 写入，不阻塞回放线程
 				std::fstream out(spill_filename, std::ios::in | std::ios::out | std::ios::binary);
 				if (!out) {
 					std::ofstream create_file(spill_filename, std::ios::binary | std::ios::out);
@@ -1027,7 +823,6 @@ export namespace utils {
 					out.close();
 				}
 
-				// 5. 单调递增提交写位置
 				while (committed_write_pos.load(std::memory_order_acquire) != my_offset) {
 					std::this_thread::yield();
 				}
@@ -1058,7 +853,6 @@ export namespace utils {
 				return false;
 			}
 
-			// 无锁独立读流，只读取已提交区间
 			std::ifstream in(spill_filename, std::ios::binary);
 			if (!in) return false;
 
@@ -1101,7 +895,6 @@ export namespace utils {
 			return true;
 		}
 
-		// 安全清理并重置单文件空间
 		void try_recycle_spill_file() {
 			if (file_read_pos.load(std::memory_order_acquire) >= committed_write_pos.load(std::memory_order_acquire)
 				&& file_write_pos.load(std::memory_order_acquire) == committed_write_pos.load(std::memory_order_acquire)
@@ -1134,7 +927,7 @@ export namespace utils {
 				flush_cerr = false,
 				p_loc = print_source_location_.load(std::memory_order_relaxed);
 			const char* reset = "\033[0m";
-			PostPrintFunc post_print = post_print_func_.load(std::memory_order_relaxed);
+			PostPrintFunc post_print_callback = post_print_func_.load(std::memory_order_relaxed);
 
 			static thread_local std::string print_buffer;
 			auto& buf = print_buffer;
@@ -1162,7 +955,7 @@ export namespace utils {
 					}
 					buf.append(item.message);
 					if (use_color) buf.append(reset);
-					// 非控制台流（文件 / 字符串流）默认过滤 ANSI，避免日志文件里充满转义码。
+
 					if constexpr (strip_ansi_for_file_stream) {
 						const bool is_console_stream = (target_os == &std::cout) || (target_os == &std::cerr);
 						if (!is_console_stream) {
@@ -1180,7 +973,7 @@ export namespace utils {
 					}
 				}
 
-				if (post_print && !is_internal) post_print();
+				if (post_print_callback && !is_internal) post_print_callback();
 
 				if (item.sync) {
 					item.sync->printed.store(true, std::memory_order_release);
@@ -1219,14 +1012,14 @@ export namespace utils {
 			if (!ordered_batch.empty()) output_records(ordered_batch);
 		}
 
-		bool drain_and_print(const std::function<bool()>& stop) {
+		bool drain_and_print() {
 			std::size_t consumer_chunk_size = 256, total_backlog = hot_queue.size() + replay_queue.size();
 			if (total_backlog > 2000) {
 				consumer_chunk_size = std::clamp(total_backlog / 8, std::size_t(256), std::size_t(1024));
 			}
 
 			if (!replay_queue.empty()) {
-				replay_queue.pop_chunk(batch, consumer_chunk_size);
+				drain_chunk(replay_queue, batch, consumer_chunk_size);
 			}
 			else if (has_spilled_data() || is_spilling.load(std::memory_order_acquire)) {
 				if (has_spilled_data()) {
@@ -1240,7 +1033,7 @@ export namespace utils {
 				return false;
 			}
 			else {
-				hot_queue.pop_chunk(batch, consumer_chunk_size);
+				drain_chunk(hot_queue, batch, consumer_chunk_size);
 			}
 
 			if (batch.empty()) return false;
@@ -1251,18 +1044,17 @@ export namespace utils {
 		void force_flush_remaining() {
 			while (replay_next_batch());
 			std::vector<LogRecord> remaining;
-			replay_queue.pop_all(remaining);
-			hot_queue.pop_all(remaining);
+			drain_all(replay_queue, remaining);
+			drain_all(hot_queue, remaining);
 			reorder_and_output(remaining);
 		}
 
-		utils::mpmc_queue<LogRecord> hot_queue, replay_queue;
+		common::mpmc_queue<LogRecord> hot_queue, replay_queue;
 		utils::lock_free_pid pid_controller;
 		std::atomic<int> work_available{ 0 }, spill_needed{ 0 }, replay_needed{ 0 };
-		std::shared_ptr<last_puller> crew_;
+		std::shared_ptr<async::thread_pool> crew_;
 		std::vector<LogRecord> batch;
 
-		// 文件读写物理双工控制协议原子量
 		std::atomic<std::uint64_t> file_write_pos{ 0 }, committed_write_pos{ 0 }, file_read_pos{ 0 };
 		std::atomic<int> active_writers{ 0 };
 		std::atomic<bool> reset_in_progress{ false };
@@ -1277,17 +1069,29 @@ export namespace utils {
 
 		std::atomic<PrefixFunc> prefix_func_{ nullptr };
 		std::atomic<PostPrintFunc> post_print_func_{ nullptr };
-		std::atomic<bool> print_source_location_{ false }, stop_requested_{ false }, is_spilling{ false };
+		std::atomic<bool> print_source_location_{ false }, is_spilling{ false };
 		std::deque<std::optional<LogRecord>> reorder_deque;
 		std::uint64_t next_print_seq{ 0 };
 	};
 
-	// 全局唯一控制台实例；配置通过 Property 访问。
-	inline async_print& log() { return async_print::get(); }
+	struct async_print_access {
+		static log_awaiter enqueue(async_print& self, std::ostream* os, std::source_location loc,
+			std::string msg, sync_state_ptr sync_state) {
+			return self.enqueue(os, loc, std::move(msg), std::move(sync_state));
+		}
+	};
 
-	template <class T> struct AsStream { const T& v; };
+	// @brief 获取全局异步打印器。
+	export inline async_print& log() { return async_print::get(); }
 
-	template <class T> decltype(auto) wrap(const T& arg) {
+	// @brief 把仅有 operator<< 的类型适配为可被 std::format 格式化。
+	export template <class T>
+	struct AsStream {
+		const T& v;
+	};
+
+	template <class T>
+	decltype(auto) wrap(const T& arg) {
 		if constexpr (requires { std::formatter<std::remove_cvref_t<T>, char>(); }) return arg;
 		else return AsStream<T>{arg};
 	}
@@ -1295,7 +1099,8 @@ export namespace utils {
 	template <class... Args>
 	using mapped_string = std::basic_format_string<char, decltype(wrap(std::declval<Args>()))...>;
 
-	struct log_format {
+	// @brief 格式串与源码位置打包，供 console 延迟格式化。
+	export struct log_format {
 		std::string_view fmt;
 		std::source_location loc;
 
@@ -1318,34 +1123,70 @@ export namespace utils {
 			}(fmt, wrap(args)...);
 	}
 
+	inline void publish_suspension(log_future& future);
+
+	inline log_future log_coro_empty(std::ostream* os, std::source_location loc) {
+		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
+		async_print_access::enqueue(
+			async_print::get(), os, loc, "",
+			sync_state_ptr(promise->state));
+		co_await log_awaiter{ sync_state_ptr(promise->state) };
+	}
+
 	template <typename... Args>
+	log_future log_coro(std::ostream* os, log_format fl, Args&&... args) {
+		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
+		async_print_access::enqueue(
+			async_print::get(), os, fl.loc,
+			vformat_to(fl.fmt, std::forward<Args>(args)...),
+			sync_state_ptr(promise->state));
+		co_await log_awaiter{ sync_state_ptr(promise->state) };
+	}
+
+	// @brief 向指定流异步格式化打印。
+	export template <typename... Args>
 	log_future console(std::ostream& os, log_format fl, Args&&... args) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		auto fut = async_print::get().enqueue(
-			&os, fl.loc, vformat_to(fl.fmt, std::forward<Args>(args)...), sync_state_ptr(promise->state)
-		);
-		co_await fut;
+		log_future future = log_coro(&os, fl, std::forward<Args>(args)...);
+		publish_suspension(future);
+		return future;
 	}
 
-	template <class... Args>
+	// @brief 向 std::cout 异步格式化打印。
+	export template <class... Args>
 	log_future console(log_format fl, Args&&... args) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		auto fut = async_print::get().enqueue(
-			&std::cout, fl.loc, vformat_to(fl.fmt, std::forward<Args>(args)...), sync_state_ptr(promise->state)
-		);
-		co_await fut;
+		log_future future = log_coro(&std::cout, fl, std::forward<Args>(args)...);
+		publish_suspension(future);
+		return future;
 	}
 
-	inline log_future console(std::source_location loc = std::source_location::current()) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		auto fut = async_print::get().enqueue(&std::cout, loc, "", sync_state_ptr(promise->state));
-		co_await fut;
+	// @brief 向 std::cout 异步打印空消息。
+	export inline log_future console(std::source_location loc = std::source_location::current()) {
+		log_future future = log_coro_empty(&std::cout, loc);
+		publish_suspension(future);
+		return future;
 	}
 
-	inline log_future console(std::ostream& os, std::source_location loc = std::source_location::current()) {
-		auto* promise = co_await promise_awaiter<log_future::promise_type>{};
-		auto fut = async_print::get().enqueue(&os, loc, "", sync_state_ptr(promise->state));
-		co_await fut;
+	// @brief 向指定流异步打印空消息。
+	export inline log_future console(std::ostream& os, std::source_location loc = std::source_location::current()) {
+		log_future future = log_coro_empty(&os, loc);
+		publish_suspension(future);
+		return future;
+	}
+
+	inline void publish_suspension(log_future& future) {
+		const sync_state_ptr& state = future.state();
+		if (!state) return;
+		if (!state->suspended.load(std::memory_order_acquire)) return;
+
+		void* handle = state->pending_handle.exchange(nullptr, std::memory_order_acq_rel);
+		if (handle == nullptr) return;
+
+		state->coro_handle.store(handle, std::memory_order_release);
+		if (state->printed.load(std::memory_order_acquire)) {
+			if (state->coro_handle.exchange(nullptr, std::memory_order_acq_rel) == handle) {
+				std::coroutine_handle<>::from_address(handle).resume();
+			}
+		}
 	}
 }
 
@@ -1363,3 +1204,218 @@ namespace std {
 		}
 	};
 }
+
+namespace Test {
+namespace console {
+
+namespace detail {
+
+struct only_stream {
+	int v;
+};
+
+std::ostream& operator<<(std::ostream& os, const only_stream& s) {
+	return os << "os:" << s.v;
+}
+
+std::string dynamic_prefix() {
+	return "[cb] ";
+}
+
+std::atomic<int> g_post_print_hits{ 0 };
+
+void on_post_print() {
+	g_post_print_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+// @brief 保存并还原全局日志配置，避免用例间相互影响。
+struct log_guard {
+	std::string prefix;
+	utils::async_print::PrefixFunc prefix_callback;
+	std::string cout_color;
+	std::string cerr_color;
+	bool source_location;
+	utils::async_print::PostPrintFunc post_print;
+	std::uint64_t memory_budget;
+
+	log_guard()
+		: prefix(static_cast<std::string>(utils::log().prefix)),
+		prefix_callback(static_cast<utils::async_print::PrefixFunc>(utils::log().prefix_callback)),
+		cout_color(static_cast<std::string>(utils::log().cout_color)),
+		cerr_color(static_cast<std::string>(utils::log().cerr_color)),
+		source_location(static_cast<bool>(utils::log().source_location)),
+		post_print(static_cast<utils::async_print::PostPrintFunc>(utils::log().post_print)),
+		memory_budget(static_cast<std::uint64_t>(utils::log().memory_budget)) {
+		restore_defaults();
+	}
+
+	~log_guard() {
+		auto& log = utils::log();
+		log.prefix_callback = nullptr;
+		log.post_print = nullptr;
+		log.prefix = prefix;
+		log.cout_color = cout_color;
+		log.cerr_color = cerr_color;
+		log.source_location = source_location;
+		log.memory_budget = memory_budget;
+		log.prefix_callback = prefix_callback;
+		log.post_print = post_print;
+	}
+
+	static void restore_defaults() {
+		auto& log = utils::log();
+		log.cout_color = "";
+		log.cerr_color = "";
+		log.prefix = "";
+		log.prefix_callback = nullptr;
+		log.post_print = nullptr;
+		log.source_location = false;
+	}
+
+	log_guard(const log_guard&) = delete;
+	log_guard& operator=(const log_guard&) = delete;
+};
+
+} // namespace detail
+using namespace detail;
+
+// @brief 容量单位换算：b/kb/mb/gb 与整数/浮点入参。
+void test_usage_units() {
+	aver::verify(utils::usage<utils::b>(7) == 7, "b 单位原样返回");
+	aver::verify(utils::usage<utils::kb>(2) == 2048, "kb 换算为 1024 倍");
+	aver::verify(utils::usage<utils::mb>(1) == 1024ULL * 1024, "mb 换算为 1024^2");
+	aver::verify(utils::usage<utils::gb>(1) == 1024ULL * 1024 * 1024, "gb 换算为 1024^3");
+	aver::verify(utils::usage<utils::gb>(1.5) == 1610612736ULL, "gb 支持浮点入参");
+}
+
+// @brief 7 个 Property 配置面：读写往返、指针回调与内存预算。
+void test_config_properties() {
+	log_guard guard;
+	auto& log = utils::log();
+	aver::verify(&utils::log() == &utils::log(), "log() 返回单例");
+
+	log.prefix = "[pfx] ";
+	aver::verify(static_cast<std::string>(log.prefix) == "[pfx] ", "prefix 读写往返");
+	log.cout_color = "\033[93m";
+	aver::verify(static_cast<std::string>(log.cout_color) == "\033[93m", "cout_color 读写往返");
+	log.cerr_color = "\033[91m";
+	aver::verify(static_cast<std::string>(log.cerr_color) == "\033[91m", "cerr_color 读写往返");
+
+	log.prefix_callback = &dynamic_prefix;
+	aver::verify(static_cast<utils::async_print::PrefixFunc>(log.prefix_callback) == &dynamic_prefix,
+		"prefix_callback 读写往返");
+	log.prefix_callback = nullptr;
+
+	log.post_print = &on_post_print;
+	aver::verify(static_cast<utils::async_print::PostPrintFunc>(log.post_print) == &on_post_print,
+		"post_print 读写往返");
+	log.post_print = nullptr;
+
+	log.source_location = true;
+	aver::verify(static_cast<bool>(log.source_location), "source_location 写入 true");
+	log.source_location = false;
+	aver::verify(!static_cast<bool>(log.source_location), "source_location 写入 false");
+
+	const std::uint64_t budget = utils::usage<utils::mb>(64);
+	log.memory_budget = budget;
+	aver::verify(static_cast<std::uint64_t>(log.memory_budget) == budget, "memory_budget 读写往返");
+}
+
+// @brief ostream 重载的格式化、空前缀/空消息、源码位置、动态前缀与 ANSI 清理。
+void test_console_ostream_format() {
+	log_guard guard;
+	auto& log = utils::log();
+	log.prefix = "[pfx] ";
+
+	std::ostringstream os;
+	utils::console(os, "hello {}", 42).wait();
+	aver::verify(os.str() == "[pfx] hello 42", "ostream 重载格式化并带静态前缀");
+
+	std::ostringstream empty_os;
+	utils::console(empty_os).wait();
+	aver::verify(empty_os.str() == "[pfx] ", "console(os) 空消息仍输出前缀");
+
+	log.source_location = true;
+	std::ostringstream loc_os;
+	utils::console(loc_os, "loc {}", 7).wait();
+	const std::string loc_text = loc_os.str();
+	aver::verify(loc_text.find("console.hpp:") != std::string::npos, "source_location 输出文件名与行号");
+	aver::verify(loc_text.find("loc 7") != std::string::npos, "source_location 下消息完整");
+	log.source_location = false;
+
+	log.prefix_callback = &dynamic_prefix;
+	std::ostringstream cb_os;
+	utils::console(cb_os, "cb").wait();
+	aver::verify(cb_os.str() == "[cb] cb", "prefix_callback 优先于静态前缀");
+	log.prefix_callback = nullptr;
+
+	log.prefix = "\033[93mP\033[0m ";
+	std::ostringstream ansi_os;
+	utils::console(ansi_os, "\033[31mred\033[0m").wait();
+	const std::string ansi_text = ansi_os.str();
+	aver::verify(ansi_text.find('\033') == std::string::npos, "非控制台流过滤 ANSI 转义");
+	aver::verify(ansi_text == "P red", "过滤 ANSI 后保留可见文本");
+
+	log.prefix = "";
+	std::ostringstream plain_os;
+	utils::console(plain_os, "plain {}", 1).wait();
+	aver::verify(plain_os.str() == "plain 1", "清空前缀后无前缀输出");
+}
+
+// @brief 仅有 operator<< 的类型通过 AsStream 包装进入 std::format。
+void test_as_stream_format() {
+	log_guard guard;
+	std::ostringstream os;
+	utils::console(os, "as={}", only_stream{ 9 }).wait();
+	aver::verify(os.str() == "as=os:9", "AsStream 适配 operator<< 类型");
+}
+
+// @brief log_format 预处理与 log_future 等待状态。
+void test_log_format_and_future() {
+	utils::log_format fmt{ "x {}" };
+	aver::verify(fmt.fmt == "x {}", "log_format 保留格式串");
+	aver::verify(fmt.loc.line() > 0, "log_format 捕获源码位置");
+
+	utils::log_future default_future;
+	default_future.wait();
+	aver::verify(!default_future.is_active_wait(), "默认 log_future 不处于活动等待");
+}
+
+// @brief post_print 回调在日志打印后触发。
+void test_post_print_callback() {
+	log_guard guard;
+	g_post_print_hits.store(0, std::memory_order_relaxed);
+	utils::log().post_print = &on_post_print;
+
+	std::ostringstream os;
+	utils::console(os, "post print {}", 1).wait();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (g_post_print_hits.load(std::memory_order_relaxed) == 0
+		&& std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	aver::verify(g_post_print_hits.load(std::memory_order_relaxed) >= 1, "post_print 在打印后被调用");
+	utils::log().post_print = nullptr;
+}
+
+// @brief std::cout 重载与格式化重载（真实输出一行以验证可用性）。
+void test_console_cout_overloads() {
+	log_guard guard;
+	utils::console("utils.console test: cout overload ok\n").wait();
+	utils::console(std::cout, "utils.console test: ostream overload ok\n").wait();
+	aver::verify(true, "std::cout 与显式 std::cout 重载均可调用并等待");
+}
+
+// @brief console 模块自测入口。
+export void run() {
+	test_usage_units();
+	test_config_properties();
+	test_console_ostream_format();
+	test_as_stream_format();
+	test_log_format_and_future();
+	test_post_print_callback();
+	test_console_cout_overloads();
+}
+
+} // namespace console
+} // namespace Test

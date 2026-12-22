@@ -25,14 +25,18 @@ tetrisBotWip/
 │  │  ├─ sync.h                tool.sync        Spinlock / atomic_mutex / atomic_shared_mutex
 │  │  ├─ stack.h               tool.stack       lock_free_stack
 │  │  └─ coro.h                tool.coro        coro::async_manual_reset_event / task
-│  ├─ pdqsort.h                模块 pdqsort
-│  ├─ thread_pool.h            模块 dp.thread_pool
-│  └─ timer.hpp                模块 utils.timer
-├─ deps/utils/
-│  ├─ property.hpp             模块 utils.property   common::Property
-│  ├─ aver.hpp                 模块 utils.aver       aver::verify
-│  ├─ console.hpp              模块 utils.console    utils::console（异步 + 格式化）
-│  └─ fatal_trap.hpp           模块 utils.fatal_trap 崩溃/断言钩子（Windows）
+│  └─ pdqsort.h                模块 pdqsort
+├─ deps/
+│  ├─ cluster-utils/           C++23 模块工具库（替代旧 deps/utils + thread_pool/timer）
+│  │  └─ src/modules/
+│  │     ├─ aver.hpp           模块 utils.aver        aver::verify
+│  │     ├─ primitives.hpp     模块 utils.primitives  mpmc_queue / atomic16
+│  │     ├─ property.hpp       模块 utils.property    common::Property
+│  │     ├─ concurrency.hpp    模块 utils.concurrency async::thread_pool
+│  │     ├─ console.hpp        模块 utils.console     utils::console（异步 + 格式化）
+│  │     ├─ timer.hpp          模块 utils.timer       线程级定时器
+│  │     └─ lazy.hpp           模块 utils.lazy        惰性并行求值
+│  └─ fatal_trap.hpp           模块 utils.fatal_trap  崩溃/断言钩子（Windows）
 ├─ src/
 │  ├─ bot.cpp                  bot_demo 主程序（import 使用方）
 │  └─ tetris/

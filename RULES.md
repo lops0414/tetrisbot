@@ -8,10 +8,14 @@
 ## 0. 模块地图
 
 ```
-utils.property        deps/utils/property.hpp    common::Property（统一属性管理）
-utils.aver            deps/utils/aver.hpp        aver::verify（编译期 + 运行期断言）
-utils.console         deps/utils/console.hpp     utils::console（异步 + 格式化打印）
-utils.fatal_trap      deps/utils/fatal_trap.hpp  崩溃/断言钩子（Windows，模块私有区自动安装）
+utils.aver            deps/cluster-utils/src/modules/aver.hpp         aver::verify（编译期 + 运行期断言）
+utils.primitives      deps/cluster-utils/src/modules/primitives.hpp   mpmc_queue / mpmc_pool_resource / atomic16
+utils.property        deps/cluster-utils/src/modules/property.hpp     common::Property（统一属性管理；值形态与 Property<T&> 引用视图）
+utils.concurrency     deps/cluster-utils/src/modules/concurrency.hpp  async::thread_pool（线程池，替代旧 dp.thread_pool）
+utils.console         deps/cluster-utils/src/modules/console.hpp      utils::console（异步 + 格式化打印）
+utils.timer           deps/cluster-utils/src/modules/timer.hpp        线程级定时器（替代旧 3rdparty/timer.hpp）
+utils.lazy            deps/cluster-utils/src/modules/lazy.hpp         惰性并行求值
+utils.fatal_trap      deps/fatal_trap.hpp                             崩溃/断言钩子（Windows，模块私有区自动安装）
 
 traits               3rdparty/traits.h           只放编译期 / 模板元编程（traits helper）
 tool.bitwise         3rdparty/tool/bitwise.h     bitwise::min/max/abs
@@ -20,8 +24,6 @@ tool.sync            3rdparty/tool/sync.h        Spinlock / exclusive_lock / ato
 tool.stack           3rdparty/tool/stack.h       lock_free_stack
 tool.coro            3rdparty/tool/coro.h        coro::async_manual_reset_event / coro::task
 pdqsort              3rdparty/pdqsort.h          模式击败快排
-dp.thread_pool       3rdparty/thread_pool.h      工作窃取线程池
-utils.timer          3rdparty/timer.hpp          线程级定时器
 
 Tetris               src/tetris/tetris.h         主模块，重导出三个分区
 ├─ Tetris:Base       src/tetris/tetrisBase.h    棋盘 / 方块 / 操作 / 查表

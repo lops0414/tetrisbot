@@ -36,7 +36,11 @@
 #  3rdparty/...
 # ----------------------------------------------------------------------------
 set(THIRDPARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty" CACHE INTERNAL "")
-set(DEPS_UTILS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/utils" CACHE INTERNAL "")
+# cluster-utils：C++23 模块工具库（utils.aver / primitives / property /
+# concurrency / console / timer / lazy），整目录替代旧的 deps/utils。
+set(CLUSTER_UTILS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/cluster-utils" CACHE INTERNAL "")
+# 本项目自有的崩溃/断言钩子模块（utils.fatal_trap）。
+set(CLUSTER_UTILS_FATAL_TRAP "${CMAKE_CURRENT_SOURCE_DIR}/deps/fatal_trap.hpp" CACHE INTERNAL "")
 
 # ----------------------------------------------------------------------------
 #  add_module_units(<target> <visibility> <file>...)

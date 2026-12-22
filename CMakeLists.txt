@@ -31,29 +31,47 @@ set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY VS_STARTUP_PROJECT
 find_package(Threads REQUIRED)
 
 # ============================================================================
-#  1) deps/utils —— 四个文件各自成为模块
-#       property.hpp   -> utils.property
-#       console.hpp    -> utils.console
-#       aver.hpp       -> utils.aver
-#       fatal_trap.hpp -> utils.fatal_trap
+#  1) deps/cluster-utils —— C++23 模块工具库（统一替代旧的 deps/utils）
+#       utils.aver / utils.primitives / utils.property / utils.concurrency /
+#       utils.console / utils.timer / utils.lazy
+#     目标 utils_modules 由它自带的 src/utils.cmake 创建（CXX_MODULES 文件集 +
+#     16 字节 CAS 的 PUBLIC 编译/链接选项）；这里只补本项目的自有模块，
+#     以及 RULE-6 的 ANSI 过滤开关。
 # ============================================================================
-set(utils_module_units
-    "${DEPS_UTILS_DIR}/property.hpp"
-    "${DEPS_UTILS_DIR}/console.hpp"
-    "${DEPS_UTILS_DIR}/aver.hpp"
-    "${DEPS_UTILS_DIR}/fatal_trap.hpp"
-)
+include(${CLUSTER_UTILS_DIR}/src/utils.cmake)
 
-add_library(utils_modules)
-add_module_units(utils_modules PUBLIC ${utils_module_units})
-target_compile_features(utils_modules PUBLIC cxx_std_23)
+# 本项目的崩溃/断言钩子（RULE-7）：独立模块目标，避免和 cluster-utils 的
+# CXX_MODULES 文件集（BASE_DIRS 固定在其 modules 目录）冲突。
+set(utils_extra_module_units "${CLUSTER_UTILS_FATAL_TRAP}")
+add_library(utils_fatal_trap)
+add_module_units(utils_fatal_trap PUBLIC ${utils_extra_module_units})
+target_compile_features(utils_fatal_trap PUBLIC cxx_std_23)
+target_link_libraries(utils_fatal_trap PUBLIC utils_modules)
+set_target_properties(utils_fatal_trap PROPERTIES
+    LINKER_LANGUAGE CXX
+    FOLDER "modules"
+)
+enable_project_warnings(utils_fatal_trap)
+source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} utils_extra_module_units)
+
 target_link_libraries(utils_modules PUBLIC Threads::Threads)
 set_target_properties(utils_modules PROPERTIES
     LINKER_LANGUAGE CXX
     FOLDER "modules"
 )
 enable_project_warnings(utils_modules)
-source_group_by_dir(${DEPS_UTILS_DIR} utils_module_units)
+
+# cluster-utils 的接口单元也按目录树分组（RULE-5）。
+set(cluster_utils_module_units
+    "${CLUSTER_UTILS_DIR}/src/modules/aver.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/primitives.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/property.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/concurrency.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/console.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/timer.hpp"
+    "${CLUSTER_UTILS_DIR}/src/modules/lazy.hpp"
+)
+source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} cluster_utils_module_units)
 
 # 编译期可选项（RULE-6）：写进文件流的日志是否过滤 ANSI 转义码。
 # 默认 ON：文件里不出现 \033[0K / \033[93m 之类噪音。
@@ -70,8 +88,8 @@ endif()
 #       traits.h     -> traits           （只放编译期 / 模板元编程）
 #       tool/*.h     -> tool.containers / tool.sync / tool.stack / tool.coro
 #       pdqsort.h    -> pdqsort
-#       thread_pool.h-> dp.thread_pool
-#       timer.hpp    -> utils.timer
+#       （thread_pool / timer 已由 deps/cluster-utils 的 utils.concurrency /
+#         utils.timer 完全替代，不再作为本项目的 thirdparty 模块）
 # ============================================================================
 set(thirdparty_module_units
     "${THIRDPARTY_DIR}/traits.h"
@@ -81,14 +99,12 @@ set(thirdparty_module_units
     "${THIRDPARTY_DIR}/tool/stack.h"
     "${THIRDPARTY_DIR}/tool/coro.h"
     "${THIRDPARTY_DIR}/pdqsort.h"
-    "${THIRDPARTY_DIR}/thread_pool.h"
-    "${THIRDPARTY_DIR}/timer.hpp"
 )
 
 add_library(thirdparty_modules)
 add_module_units(thirdparty_modules PUBLIC ${thirdparty_module_units})
 target_compile_features(thirdparty_modules PUBLIC cxx_std_23)
-target_link_libraries(thirdparty_modules PUBLIC utils_modules)
+target_link_libraries(thirdparty_modules PUBLIC utils_modules utils_fatal_trap)
 set_target_properties(thirdparty_modules PROPERTIES
     LINKER_LANGUAGE CXX
     FOLDER "modules"
