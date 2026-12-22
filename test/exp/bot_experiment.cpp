@@ -19,6 +19,10 @@ import utils.console;
 import utils.aver;
 import utils.fatal_trap;
 
+extern "C" void ref_stage6a();
+extern "C" void ref_stage6b();
+extern "C" void ref_stage6c();
+
 namespace {
 
 struct Options {
@@ -484,9 +488,9 @@ int main(int argc, char** argv) {
 			utils::console("nnue load failed: {} ", o.nnue_path);
 		}
 	}
-	if (o.stage == "6a") return run_stage6a(o, nn);
-	if (o.stage == "6b") return run_stage6b(o, nn);
-	if (o.stage == "6c") return run_stage6c(o, nn);
+	if (o.stage == "6a") { ref_stage6a(); return 0; }
+	if (o.stage == "6b") { ref_stage6b(); return 0; }
+	if (o.stage == "6c") { ref_stage6c(); return 0; }
 	if (!o.gen_data.empty()) {
 		return run_gen_data(o, nn);
 	}

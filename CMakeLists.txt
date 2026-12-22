@@ -163,7 +163,9 @@ source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} bot_demo_sources)
 option(TETRIS_BUILD_EXPERIMENTS "Build diagnostic experiment harness under test/exp" ON)
 
 if(TETRIS_BUILD_EXPERIMENTS)
-    set(experiment_sources "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/bot_experiment.cpp")
+    set(experiment_sources
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/bot_experiment.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/ref_stage6_api.cpp")
 
     add_executable(bot_experiment ${experiment_sources})
     target_compile_features(bot_experiment PRIVATE cxx_std_23)

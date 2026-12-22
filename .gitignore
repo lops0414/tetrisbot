@@ -43,3 +43,5 @@ tetris_console_ansi_test.txt
 
 # ---- 诊断追踪（TETRIS_TRACE_FILE 输出，体积大，不入库）----
 /diag/
+__pycache__/
+*.pyc
