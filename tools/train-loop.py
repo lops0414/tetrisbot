@@ -33,6 +33,11 @@ def parse_summary(text):
             "burst", "cancel", "holes", "mh", "survival"]
     return {k: float(v) for k, v in zip(keys, m.groups())}
 
+def write_status(run_dir, phase, round_no, note=""):
+    (run_dir / "status.json").write_text(
+        json.dumps({"phase": phase, "round": round_no, "note": note}, ensure_ascii=False),
+        encoding="utf-8")
+
 def check(metrics, targets):
     rows = []
     ok = True
@@ -67,14 +72,17 @@ def main():
         data = run_dir / f"gen{r}.bin"
         cand = run_dir / f"cand{r}.nnue"
         with log_path.open("w", encoding="utf-8") as log:
+            write_status(run_dir, "gen", r, f"CPU 采样 {args.gen_games} 局")
             run([BOT, "--gen-data", data, "--games", args.gen_games,
                  "--pieces", args.gen_pieces, "--budget", args.gen_budget,
                  "--seed", 5000 + r], log)
+            write_status(run_dir, "train", r, f"GPU 训练 {args.epochs} epochs")
             train = [sys.executable, TRAIN, "--data", data, "--out", cand,
                      "--mode", "rl", "--epochs", args.epochs]
             if best_pt.exists():
                 train += ["--resume", best_pt]
             run(train, log)
+            write_status(run_dir, "eval", r, "CPU 评估")
             run([BOT, "--eval-games", args.eval_games, "--eval-budget", args.eval_budget,
                  "--nnue", cand, "--live-out", run_dir / "live.jsonl",
                  "--seed", 6000 + r], log)
@@ -84,6 +92,7 @@ def main():
             print(f"\n=== round {r} / {'PASS' if ok else 'FAIL'} ===")
             for key, got, op, need, good in rows:
                 print(f"{key:10s} {got:8.3f} {op} {need:8.3f}  {'OK' if good else '--'}")
+            write_status(run_dir, "done", r, "PASS" if ok else "FAIL")
             (run_dir / f"round{r}.json").write_text(
                 json.dumps({"round": r, "pass": ok, "metrics": metrics}, indent=2),
                 encoding="utf-8")
