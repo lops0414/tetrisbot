@@ -434,6 +434,47 @@ void test_srs_shapes_match() {
 	}
 }
 
+void test_terrain_suite() {
+	struct Terrain {
+		const char* name;
+		std::vector<int> rows;
+		bool expect_tsd_only;
+	};
+	const std::vector<Terrain> terrains{
+		{ "Iso-TSD", { 0b1111111011, 0b1111111001, 0b0000000011, 0b0000000001, 0b0000001111, 0b0000000000 }, true },
+		{ "Imperial Cross", { 0b1111111011, 0b1111110001, 0b1111111011, 0b1111111000, 0b0000001100, 0b0000000000 }, false },
+		{ "DT2", { 0b1101111111, 0b1100011111, 0b1100001111, 0b1000111111, 0b1101111111, 0b1100000000, 0b1110000000, 0b1100000000, 0b0000000000 }, false },
+		{ "FinT Cannon", { 0b1111011111, 0b1111001111, 0b1111000011, 0b1111000011, 0b1111111011, 0b1100000011, 0b1100000111, 0b0000000000 }, false },
+	};
+
+	for (const auto& t : terrains) {
+		TetrisMap map(10, 40);
+		for (int y = 0; y < static_cast<int>(t.rows.size()); ++y) {
+			map.set_row(y, static_cast<std::uint64_t>(t.rows[y]));
+		}
+		map.update();
+		auto scan = [&](auto& nodes) {
+			std::pair<bool, bool> found{ false, false };
+			for (const auto& node : nodes) {
+				TetrisMap copy = map;
+				TetrisNode placed = node;
+				const auto clear = placed.attach(copy);
+				if (node.lastRotate && node.spin && clear == 2) found.first = true;
+				if (node.lastRotate && node.spin && clear == 3) found.second = true;
+			}
+			return found;
+		};
+		auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto fast = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
+		const auto c = scan(complete);
+		const auto f = scan(fast);
+		const std::string msg_c = std::format("{} 完整枚举缺少 T-Spin", t.name);
+		const std::string msg_f = std::format("{} 快速枚举缺少 T-Spin", t.name);
+		aver::verify(t.expect_tsd_only ? c.first : (c.first || c.second), msg_c);
+		aver::verify(t.expect_tsd_only ? f.first : (f.first || f.second), msg_f);
+	}
+}
+
 void test_dt_bt_cannon_slots() {
 	auto build = [](const std::array<int, 7>& rows, bool mirror) {
 		TetrisMap map(10, 40);
@@ -484,14 +525,14 @@ void test_tspin_lastrotate_regression() {
 		int x, y, rs, clear;
 	};
 	const std::vector<SlotCase> cases{
-		{ "T2-a", { 575, 1020, 1023, 1022, 911, 975, 911 }, 4, 3, 0, 2 },
-		{ "T2-b", { 999, 639, 127, 1023, 967, 975, 963 }, 3, 3, 0, 2 },
-		{ "T2-c", { 639, 959, 1017, 1023, 1023, 993, 999 }, 2, 4, 0, 2 },
-		{ "T3-a", { 999, 1023, 1023, 799, 511, 127 }, 8, 4, 3, 3 },
-		{ "T3-b", { 963, 1023, 1023, 967, 999 }, 3, 2, 0, 3 },
-		{ "T3-c", { 1020, 831, 799, 1023, 1023, 1020, 799, 927 }, 5, 5, 0, 3 },
-		{ "mixed-DT-like-T2", { 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 }, 2, 6, 0, 2 },
-		{ "mixed-DT-like-T3", { 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 }, 2, 6, 3, 3 },
+		{ "T2-a", { 0b1000111111, 0b1111111100, 0b1111111111, 0b1111111110, 0b1110001111, 0b1111001111, 0b1110001111 }, 4, 3, 0, 2 },
+		{ "T2-b", { 0b1111100111, 0b1001111111, 0b0001111111, 0b1111111111, 0b1111000111, 0b1111001111, 0b1111000011 }, 3, 3, 0, 2 },
+		{ "T2-c", { 0b1001111111, 0b1110111111, 0b1111111001, 0b1111111111, 0b1111111111, 0b1111100001, 0b1111100111 }, 2, 4, 0, 2 },
+		{ "T3-a", { 0b1111100111, 0b1111111111, 0b1111111111, 0b1100011111, 0b0111111111, 0b0001111111 }, 8, 4, 3, 3 },
+		{ "T3-b", { 0b1111000011, 0b1111111111, 0b1111111111, 0b1111000111, 0b1111100111 }, 3, 2, 0, 3 },
+		{ "T3-c", { 0b1111111100, 0b1100111111, 0b1100011111, 0b1111111111, 0b1111111111, 0b1111111100, 0b1100011111, 0b1110011111 }, 5, 5, 0, 3 },
+		{ "mixed-DT-like-T2", { 0b1000011111, 0b1111111111, 0b1000011111, 0b1111111111, 0b1111011111, 0b1001111111, 0b1111110111, 0b1111100001, 0b1111110011 }, 2, 6, 0, 2 },
+		{ "mixed-DT-like-T3", { 0b1000011111, 0b1111111111, 0b1000011111, 0b1111111111, 0b1111011111, 0b1001111111, 0b1111110111, 0b1111100001, 0b1111110011 }, 2, 6, 3, 3 },
 	};
 
 	for (const auto& c : cases) {
@@ -538,7 +579,7 @@ void test_tspin_lastrotate_regression() {
 	}
 	// BT-like：混合槽位左右镜像，验证 lastRotate 在另一侧同样有效。
 	{
-		const std::array<int, 9> rows{ 543, 1023, 543, 1023, 991, 639, 1015, 993, 1011 };
+		const std::array<int, 9> rows{ 0b1000011111, 0b1111111111, 0b1000011111, 0b1111111111, 0b1111011111, 0b1001111111, 0b1111110111, 0b1111100001, 0b1111110011 };
 		TetrisMap map(10, 40);
 		for (int y = 0; y < static_cast<int>(rows.size()); ++y) {
 			int rev = 0;
@@ -627,6 +668,7 @@ int main() {
 	test_console_file_stream_ansi();
 	test_tspin_lastrotate_regression();
 	test_dt_bt_cannon_slots();
+	test_terrain_suite();
 
 	utils::console("all unit tests passed\n");
 	return utils::fatal::kExitAssert == 3 ? 0 : 1;
