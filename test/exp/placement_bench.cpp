@@ -97,6 +97,8 @@ CompactResult compact_reachable(const TetrisMap& map, Piece piece) {
 	CompactResult result;
 
 	auto push = [&](int rs, int x, int y, bool lr) {
+		// 开放区支配：完全高于屋顶的状态，其水平/旋转都自由，统一归并到 y=roof。
+		if (y > map.roof) y = map.roof;
 		if (x < -2 || x >= map.width || y < -kYOff || y >= H) return;
 		lr = (piece == Piece::T) && lr;   // 只有 T 的最后一步旋转会影响 T-Spin
 		const std::uint8_t bit = lr ? 2U : 1U;
@@ -134,8 +136,9 @@ CompactResult compact_reachable(const TetrisMap& map, Piece piece) {
 					continue;
 				}
 				for (int k = 0; k < 4; ++k) {
-					const int nx = st.x + (dir == 1 ? kicks[k * 2] : -kicks[k * 2]);
-					const int ny = st.y + (dir == 1 ? kicks[k * 2 + 1] : -kicks[k * 2 + 1]);
+					// 踢墙表已按方向存好（0->L 与 0->R 是不同数组），不需要再取负。
+					const int nx = st.x + kicks[k * 2];
+					const int ny = st.y + kicks[k * 2 + 1];
 					if (compact_fits(map, piece, nx, ny, nr)) {
 						push(nr, nx, ny, true);
 						break;
@@ -598,6 +601,29 @@ int main(int argc, char** argv) {
 		utils::console("[compact] only_naive={} only_compact={} avg={:.2f}us states/call={:.1f}\n",
 			only_naive, only_compact, compact_us / static_cast<double>(calls),
 			static_cast<double>(states) / static_cast<double>(calls)).wait();
+	}
+
+	{
+		std::size_t only_naive = 0, only_complete = 0;
+		double complete_us = 0.0;
+		std::size_t calls = 0;
+		for (const auto& sample : samples) {
+			for (int p = 0; p < 7; ++p) {
+				const Piece piece = static_cast<Piece>(p);
+				const auto t0 = std::chrono::steady_clock::now();
+				auto complete = Search::search_complete(TetrisNode::spawn(piece, &sample.map, 0), sample.map);
+				const auto t1 = std::chrono::steady_clock::now();
+				complete_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+				++calls;
+				std::set<std::uint64_t> complete_set;
+				for (const auto& n : complete) complete_set.insert(footprint_of_node(n));
+				const auto naive = naive_reachable(sample.map, piece);
+				for (auto fp : naive) if (!complete_set.contains(fp)) ++only_naive;
+				for (auto fp : complete_set) if (!naive.contains(fp)) ++only_complete;
+			}
+		}
+		utils::console("[complete] only_naive={} only_complete={} avg={:.2f}us\n",
+			only_naive, only_complete, complete_us / static_cast<double>(calls)).wait();
 	}
 
 	// 第三种实现：直接用 TetrisNode 的 shift/rotate 做朴素 BFS，验证 Search 的完整性。

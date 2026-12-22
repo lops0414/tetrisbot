@@ -111,6 +111,10 @@ void test_delegator_config_properties() {
 
 	bot.n0_max = 12.0;
 	aver::verify(static_cast<double>(bot.n0_max) == 12.0, "n0_max 写入失败");
+
+	aver::verify(static_cast<bool>(bot.complete_placements) == false, "complete_placements 默认应为 false");
+	bot.complete_placements = true;
+	aver::verify(static_cast<bool>(bot.complete_placements) == true, "complete_placements 写入失败");
 }
 
 void test_column_clear_matches_row_algorithm() {
@@ -165,6 +169,28 @@ void test_trivail_vector_reserve() {
 	aver::verify(values.size() == 8, "reserve 后容量/元素数错误");
 	for (int i = 0; i < 8; ++i) {
 		aver::verify(values[static_cast<std::size_t>(i)] == i, "reserve 后元素丢失");
+	}
+}
+
+std::uint64_t test_search_fp(const TetrisNode& node);
+
+void test_complete_search_matches_fast_on_simple_boards() {
+	TetrisMap map(10, 40);
+	for (int y = 0; y < 4; ++y) map.set_row(y, 0x3FF);
+	map.update();
+	for (int p = 0; p < 7; ++p) {
+		const Piece piece = static_cast<Piece>(p);
+		std::set<std::uint64_t> fast_set, complete_set;
+		for (const auto& node : Search::search(TetrisNode::spawn(piece, &map, 0), map)) {
+			fast_set.insert(test_search_fp(node));
+		}
+		const auto complete = Search::search_complete(TetrisNode::spawn(piece, &map, 0), map);
+		for (const auto& node : complete) {
+			complete_set.insert(test_search_fp(node));
+		}
+		const std::string msg = std::format("完整枚举与快速枚举在平地上不一致: {}", to_string(piece));
+		aver::verify(fast_set == complete_set, msg);
+		aver::verify(!complete.empty(), "完整枚举不应为空");
 	}
 }
 
@@ -453,6 +479,7 @@ int main() {
 	test_recorder_roundtrip();
 	test_delegator_config_properties();
 	test_trivail_vector_reserve();
+	test_complete_search_matches_fast_on_simple_boards();
 	test_column_board_storage();
 	test_column_clear_matches_row_algorithm();
 	test_srs_shapes_match();

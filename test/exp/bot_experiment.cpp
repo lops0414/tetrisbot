@@ -35,6 +35,7 @@ struct Options {
 	unsigned seed = 12345u;
 	std::string out;
 	bool trace = false;
+	bool complete = false;
 };
 
 Options parse(int argc, char** argv) {
@@ -56,6 +57,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
 		else if (k == "--out") o.out = next();
 		else if (k == "--trace") o.trace = true;
+		else if (k == "--complete") o.complete = true;
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -173,6 +175,7 @@ int run_single(const Options& o) {
 	HeadlessBot b;
 	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
 	b.bot.search_budget = static_cast<std::size_t>(o.a_budget);
+	b.bot.complete_placements = o.complete;
 	b.restart(o.seed);
 
 	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
@@ -234,6 +237,8 @@ int run_duel(const Options& o) {
 		b.bot.thread_num = static_cast<unsigned>(o.b_threads);
 		a.bot.search_budget = static_cast<std::size_t>(o.a_budget);
 		b.bot.search_budget = static_cast<std::size_t>(o.b_budget);
+		a.bot.complete_placements = o.complete;
+		b.bot.complete_placements = o.complete;
 		a.bot.search_seed = 1;
 		b.bot.search_seed = 2;
 		a.restart(seed);
