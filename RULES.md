@@ -154,6 +154,16 @@ Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
 
 ---
 
+## RULE-10 地形 row 测试必须 top-down、换行对齐、人类可读
+
+* 地形 fixture 的 `rows` 按**从上到下**书写：`rows[0]` 是最顶行，`rows[1]` 往下；
+  应用到棋盘时用 `map.set_row(top - i, rows[i])`，其中 `top = rows.size() - 1`。
+* **每行一个 `0b` 字面量，单独换行**，行尾用注释标出 `yN 顶` / `yN 底`；
+  禁止把整个地形压成一行数组，禁止不对齐的逗号堆。
+* `0b` 位序固定：**最右位 = x=0 = 棋盘最左列**，最左位 = x=9 = 最右列。
+* 新增地形测试必须附一行“从下往上看”的棋盘示意或等价注释，方便人工核对；
+  没有对齐换行和位序注释的 fixture 视为不合格。
+
 ## 构建
 
 ```powershell
