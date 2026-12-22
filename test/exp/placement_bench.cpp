@@ -233,6 +233,58 @@ void compare_one(const TetrisMap& map, Piece piece, std::size_t reps, Totals& to
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+//  碰撞检测微基准：TetrisNode::check vs 列位板直接位测试
+// ---------------------------------------------------------------------------
+void bench_check() {
+	TetrisMap map(10, 40);
+	std::mt19937 rng(7);
+	for (int y = 0; y < 12; ++y) {
+		for (int x = 0; x < 10; ++x) {
+			if (rng() % 100 < 35) map.set(x, y);
+		}
+	}
+	map.update();
+
+	std::vector<TetrisNode> nodes;
+	nodes.reserve(1024);
+	for (int rs = 0; rs < 4; ++rs) {
+		for (int y = 0; y < 32; ++y) {
+			for (int x = 0; x < 8; ++x) {
+				nodes.emplace_back(Piece::T, x, y, rs);
+			}
+		}
+	}
+
+	std::uint64_t sink = 0;
+	constexpr int N = 2000000;
+	const auto t0 = std::chrono::steady_clock::now();
+	for (int i = 0; i < N; ++i) {
+		sink += nodes[static_cast<std::size_t>(i) % nodes.size()].check(map) ? 1 : 0;
+	}
+	const auto t1 = std::chrono::steady_clock::now();
+
+	auto check_direct = [](const TetrisMap& m, const TetrisNode& n) {
+		for (const auto& p : n.data().points) {
+			const int x = n.x + p.x, y = n.y + p.y;
+			if (x < 0 || x >= m.width || y < 0 || y >= m.height) return false;
+			if ((m.data[x] >> y) & 1ULL) return false;
+		}
+		return true;
+	};
+	const auto t2 = std::chrono::steady_clock::now();
+	for (int i = 0; i < N; ++i) {
+		sink += check_direct(map, nodes[static_cast<std::size_t>(i) % nodes.size()]) ? 1 : 0;
+	}
+	const auto t3 = std::chrono::steady_clock::now();
+
+	auto ns = [](auto a, auto b, int n) {
+		return std::chrono::duration<double, std::nano>(b - a).count() / n;
+	};
+	utils::console("[check] TetrisNode::check {:.2f} ns/call | direct column bits {:.2f} ns/call | sink={}\n",
+		ns(t0, t1, N), ns(t2, t3, N), sink).wait();
+}
+
 struct RefState {
 	int rot = 0, x = 0, y = 0;
 };
@@ -374,6 +426,7 @@ void compare_rotation_mapping() {
 
 int main(int argc, char** argv) {
 	utils::fatal::Install();
+	bench_check();
 	compare_kick_tables();
 	compare_rotation_mapping();
 	utils::log().prefix = "[place] ";

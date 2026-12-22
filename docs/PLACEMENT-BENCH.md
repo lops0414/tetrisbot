@@ -148,6 +148,29 @@ seed 2026 下攻击 78（原版 86），没有收益，未采用。
 **结论**：换 `filterLookUp` 为哈希表/ flat_map 不是有效优化；要接近完整集合，
 只能减少“中途高度”的状态数（混合剪枝），或直接接受 SRS BFS 的 4× 成本。
 
+## 6. 可吸纳的优化点（按收益排序）
+
+1. **压缩队列状态（收益最大）**：完整枚举的状态数是快速版的 13×，而队列里存的是完整
+   `TetrisNode`（type/x/y/rs/step/moves/3 个 bool）。可改成 `{int16 x, int16 y, uint8 rs, uint8 lr}`
+   的紧凑状态，只在产出落点时构造成 `TetrisNode`。这能同时降低拷贝、内存占用和 cache 压力。
+2. **去掉 `std::optional<TetrisNode>` 的返回与拷贝**：`shift/rotate` 每个状态最多 6 次，
+   改成“填充调用方给的 `TetrisNode&` 并返回 bool”，可以省掉 optional 构造和一次节点拷贝。
+3. **预分配 `queue` / `result`**：按 `map.width * map.height * 4` 上限或经验值 reserve，
+   避免 `trivail_vector` 在完整搜索中反复扩容。
+4. **碰撞检测列掩码化**：竖板下可以把一个旋转的 4 个点按列合并成 1~4 个
+   `(dx, mask)`，`check` 变成 `data[x+dx] & (mask << y)`。微基准里
+   `TetrisNode::check` 约 7–14 ns/call、直接列位测试 6.4–14 ns/call，**收益不稳定**，
+   只能算小优化，不能指望它解决 13× 状态数。
+5. **`filterLookUp` 保持不动**：6.8 ns/op，已经比 `unordered_set`（12 ns）和手写
+   flat_map（6.3 ns 但 Search 反而慢）更适合这个 1600 槽位的稠密空间。
+6. **`lastRotate` 不要从状态里删**：它决定 T-Spin 判定；当前 `filterLookUp` 的 key 不含
+   它，靠 `updatePosition` 对队列中的 T 节点做 `lastRotate` 升级来补。若把 lr 加进 key，
+   T 状态数会翻倍，且需要同步调整 `dynamic_bitset` 容量；本轮实验因容量/索引问题崩过，
+   已回滚。更稳妥的方向是保留“升级”机制，或只在 T 的结果聚合阶段用 lr 区分。
+
+这些优化能改善常数项，但**不会改变“完整枚举多 13× 状态”的事实**；真正的 10× 差距
+仍需状态级支配剪枝或接受 SRS BFS。
+
 ## 6. 结论
 
 1. **踢墙表 / 旋转映射没有问题**，不用改 `TetrisNode` 的旋转表。
