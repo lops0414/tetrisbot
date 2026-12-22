@@ -1907,6 +1907,12 @@ public:
 		while (workers_.size() < nw) {
 			workers_.emplace_back(cfg_, cfg_.seed ^ (0x9E3779B97F4A7C15ULL * (workers_.size() + 1)));
 		}
+		// 配置属性可能在两次搜索之间被改写：同步到已有 worker 并重置随机序列，
+		// 保证 search_seed / pw_coef / n0_max 真正生效且结果可复现。
+		for (std::size_t i = 0; i < nw; ++i) {
+			workers_[i].cfg = cfg_;
+			workers_[i].rng.reseed(cfg_.seed ^ (0x9E3779B97F4A7C15ULL * (i + 1)));
+		}
 		if (nw > 1) {
 			parallel_for(nw, [&](std::size_t i) {
 				const std::size_t part = budget / nw + (i < budget % nw ? 1 : 0);
