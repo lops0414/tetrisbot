@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>TetrisBot · Live Training</title>
+<style>
+:root{
+ --bg:#090d16; --panel:#111827; --panel2:#0f172a; --line:rgba(255,255,255,.08);
+ --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --green:#3fb950; --red:#f85149; --amber:#d29922;
+ --mono:"JetBrains Mono","SFMono-Regular",Consolas,"Liberation Mono",ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html,body{background:var(--bg);color:var(--text);margin:0;min-height:100%}
+body{font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;overflow-x:hidden}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:.2px}
+.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:12px 18px;background:rgba(9,13,22,.86);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand h1{font-size:17px;margin:0;font-weight:700;letter-spacing:.2px;white-space:nowrap}
+.brand h1 span{color:var(--muted);font-weight:500}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(63,185,80,.7);animation:pulse 1.6s infinite}
+.dot.off{background:var(--red);animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,185,80,.65)}70%{box-shadow:0 0 0 9px rgba(63,185,80,0)}100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}}
+.topmeta{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.04);border:1px solid var(--line);color:var(--muted);font-size:12px}
+.pill b{color:var(--text);font-family:var(--mono);font-weight:600}
+.badge{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.6px;border:1px solid transparent}
+.badge.pass{background:rgba(63,185,80,.15);color:#7ee787;border-color:rgba(63,185,80,.35)}
+.badge.fail{background:rgba(248,81,73,.14);color:#ff7b72;border-color:rgba(248,81,73,.35)}
+.badge.phase{background:rgba(210,153,34,.12);color:#e3b341;border-color:rgba(210,153,34,.28);text-transform:uppercase}
+.badge.phase.train{color:#7ee787;border-color:rgba(63,185,80,.35);background:rgba(63,185,80,.12)}
+.badge.phase.eval{color:#79c0ff;border-color:rgba(88,166,255,.35);background:rgba(88,166,255,.12)}
+.badge.phase.done{color:#8b949e}
+.dashboard{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.15fr) minmax(0,1fr);gap:16px;max-width:1280px;margin:0 auto;padding:16px 18px 40px}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.025),rgba(255,255,255,0)),var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px;min-width:0;box-shadow:0 12px 40px rgba(0,0,0,.22)}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.card-head h2{font-size:13px;margin:0;color:#c9d1d9;letter-spacing:.3px;text-transform:uppercase}
+.conn{font-size:10px;font-weight:800;letter-spacing:1px;color:var(--green);border:1px solid rgba(63,185,80,.3);background:rgba(63,185,80,.1);padding:3px 7px;border-radius:999px}
+.board-row{display:flex;gap:14px;align-items:flex-start;justify-content:center}
+.board-wrap{flex:1 1 auto;display:flex;justify-content:center;min-width:0}
+.board{display:grid;grid-template-columns:repeat(10,1fr);grid-template-rows:repeat(20,1fr);gap:2px;width:min(100%,340px);aspect-ratio:1/2;background:#070b13;border:1px solid rgba(88,166,255,.18);border-radius:10px;padding:5px;outline:none;overflow:hidden;box-shadow:0 0 30px rgba(88,166,255,.08),inset 0 0 18px rgba(0,0,0,.7)}
+.cell{background:rgba(255,255,255,.025);border-radius:2px}
+.cell.on{background:linear-gradient(145deg,#2ea043,#1f6f33);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 -2px 3px rgba(0,0,0,.35),0 0 6px rgba(63,185,80,.25)}
+.pieces{width:96px;flex:0 0 96px;display:flex;flex-direction:column;gap:10px}
+.piece-line{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
+.piece{display:inline-flex;align-items:center;justify-content:center;min-width:25px;height:25px;padding:0 7px;border-radius:7px;border:1px solid var(--pc,#30363d);color:var(--pc,#e6edf3);background:rgba(255,255,255,.04);font:800 12px/1 var(--mono);text-shadow:0 0 10px rgba(255,255,255,.15)}
+.next-row{display:flex;gap:5px;flex-wrap:wrap}
+.p0{--pc:#22d3ee}.p1{--pc:#facc15}.p2{--pc:#c084fc}.p3{--pc:#4ade80}.p4{--pc:#fb7185}.p5{--pc:#60a5fa}.p6{--pc:#fb923c}
+.metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.metric{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 11px;min-width:0}
+.metric .k{font-size:11px;color:var(--muted);margin-bottom:2px}
+.metric .v{font:700 20px/1.2 var(--mono);font-variant-numeric:tabular-nums;color:#f0f6fc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric.hot .v{color:#79c0ff}
+.gates{display:flex;flex-direction:column;gap:10px}
+.gate{display:grid;grid-template-columns:minmax(76px,1fr) auto;gap:4px 10px;align-items:center}
+.gate .lab{font-size:12px;color:#c9d1d9}
+.gate .val{font:700 12px/1 var(--mono);font-variant-numeric:tabular-nums;color:#e6edf3;white-space:nowrap}
+.gate .tgt{font:11px/1 var(--mono);color:var(--muted);white-space:nowrap}
+.gate .bar{grid-column:1/-1;height:6px;background:rgba(255,255,255,.06);border-radius:999px;overflow:hidden}
+.gate .fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#d29922,#f2cc60);transition:width .35s ease}
+.gate.ok .fill{background:linear-gradient(90deg,#238636,#3fb950)}
+.gate.bad .fill{background:linear-gradient(90deg,#8e1519,#f85149)}
+.gate .mark{font-size:12px;font-weight:800}
+.gate.ok .mark{color:var(--green)}.gate.bad .mark{color:var(--red)}
+@media (max-width:1199px){
+ .dashboard{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ .gates-card{grid-column:1/-1}
+}
+@media (max-width:1023px){
+ .dashboard{grid-template-columns:1fr;padding:12px 12px 32px;gap:12px}
+ .board-row{align-items:stretch}
+ .board{width:min(100%,320px)}
+ .metric-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .pieces{width:88px;flex-basis:88px}
+}
+@media (max-width:640px){
+ .topbar{padding:10px 12px}
+ .brand h1{font-size:15px}
+ .pill{font-size:11px;padding:3px 7px}
+ .board-row{flex-direction:column;align-items:center}
+ .pieces{width:100%;flex-basis:auto;flex-direction:row;flex-wrap:wrap;justify-content:center;gap:8px 14px}
+ .piece-line{gap:6px}
+ .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .metric .v{font-size:18px}
+}
+</style></head>
+<body>
+<header class="topbar">
+  <div class="brand"><span id="dot" class="dot"></span><h1>TetrisBot <span>Live Training</span></h1></div>
+  <div class="topmeta">
+    <span class="pill">Round <b id="round">-</b></span>
+    <span class="pill">Game <b id="game">-</b></span>
+    <span class="pill">Move <b id="move">-</b></span>
+    <span class="pill">H <b id="mh">-</b></span>
+    <span id="pass" class="badge"></span>
+    <span id="phase" class="badge phase">-</span>
+  </div>
+</header>
+<main class="dashboard">
+  <section class="card board-card">
+    <div class="card-head"><h2>Battlefield</h2><span id="conn" class="conn">STREAM</span></div>
+    <div class="board-row">
+      <div class="board-wrap"><div id="board" class="board"></div></div>
+      <aside class="pieces">
+        <div class="piece-line"><span>HOLD</span><span id="hold" class="piece">-</span></div>
+        <div class="piece-line"><span>CURRENT</span><span id="cur" class="piece">-</span></div>
+        <div class="piece-line" style="align-items:flex-start"><span>NEXT</span><span id="next" class="next-row"></span></div>
+      </aside>
+    </div>
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>Live Metrics</h2><span class="pill">this game</span></div>
+    <div id="metrics" class="metric-grid"></div>
+  </section>
+  <section class="card gates-card">
+    <div class="card-head"><h2>Training Gates</h2><span class="pill">targets</span></div>
+    <div id="gates" class="gates"></div>
+  </section>
+</main>
+<script>
+const cells=[];
+const board=document.getElementById('board');
+for(let y=0;y<20;y++)for(let x=0;x<10;x++){const d=document.createElement('div');d.className='cell';board.appendChild(d);cells.push(d);}
+const NAMES=['I','O','T','S','Z','J','L'];
+function piece(id){return (id>=0&&id<7)?`<span class="piece p${id}">${NAMES[id]}</span>`:'<span class="piece">-</span>';}
+function fmt(v,n){return (v===undefined||v===null||Number.isNaN(Number(v)))?'-':Number(v).toFixed(n);}
+const LIVE=[['atk','Atk',0,true],['sent','Sent',0,true],['app','APP',3,true],['b2b','B2B%',2,true],['t2','T2',0,false],['t3','T3',0,false],['combo','Combo',0,false],['holes','Holes',0,false]];
+const GATES=[['app','APP','>=',3,'app'],['b2b_pct','B2B%','>=',1,'b2b_pct'],['t2_100','T2/100','>=',1,'t2_100'],['t3_100','T3/100','>=',1,'t3_100'],['combo','Combo','>=',1,'combo'],['pc','PC','>=',1,'pc'],['burst','Burst','>=',1,'burst'],['cancel','Cancel','>=',2,'cancel'],['holes','Holes','<=',1,'holes_max'],['survival','Survival','>=',2,'survival']];
+function render(s){
+  const l=s.live||{};
+  document.getElementById('round').textContent=s.round??'-';
+  document.getElementById('game').textContent=l.game??'-';
+  document.getElementById('move').textContent=l.move??'-';
+  document.getElementById('mh').textContent=l.mh??'-';
+  const p=document.getElementById('pass'), ok=s.pass;
+  p.className='badge '+(ok===true?'pass':ok===false?'fail':'');
+  p.textContent=ok===true?'PASS':ok===false?'FAIL':'';
+  const ph=(s.status&&s.status.phase)||'-';
+  const pe=document.getElementById('phase'); pe.textContent=ph; pe.className='badge phase '+ph;
+  for(let y=0;y<20;y++){const row=Number(l.rows?.[y]??0);for(let x=0;x<10;x++)cells[(19-y)*10+x].className='cell'+(((row>>x)&1)?' on':'');}
+  document.getElementById('hold').innerHTML=piece(l.hold);
+  document.getElementById('cur').innerHTML=piece(l.cur);
+  document.getElementById('next').innerHTML=(l.nq||[]).map(v=>piece(v)).join('');
+  document.getElementById('metrics').innerHTML=LIVE.map(([k,n,d,hot])=>`<div class="metric${hot?' hot':''}"><div class="k">${n}</div><div class="v">${fmt(l[k],d)}</div></div>`).join('');
+  const m=s.metrics||{}, t=s.targets||{};
+  document.getElementById('gates').innerHTML=GATES.map(([k,n,op,d,tk])=>{
+    const v=m[k], tv=t[tk], has=(v!==undefined&&tv!==undefined);
+    const pass=has&&(op==='>='?v>=tv:v<=tv);
+    let pct=0;
+    if(has){pct=op==='>='?(tv>0?Math.min(1,Math.max(0,v/tv)):(v>=0?1:0)):(v<=0?1:(tv>0?Math.min(1,tv/v):0));}
+    const cls=has?(pass?'ok':'bad'): '';
+    return `<div class="gate ${cls}"><span class="lab">${n}</span><span class="val">${fmt(v,d)}</span><span class="tgt">${op} ${tv??'-'}</span><span class="mark">${has?(pass?'✓':'✗'):''}</span><div class="bar"><div class="fill" style="width:${(pct*100).toFixed(1)}%"></div></div></div>`;
+  }).join('');
+}
+const dot=document.getElementById('dot'), conn=document.getElementById('conn');
+function setLive(on){dot.classList.toggle('off',!on);conn.textContent=on?'STREAM':'OFFLINE';}
+try{
+  const es=new EventSource('/events');
+  es.onopen=()=>setLive(true);
+  es.onerror=()=>setLive(false);
+  es.onmessage=e=>{setLive(true);try{render(JSON.parse(e.data));}catch(_){}};
+}catch(e){}
+setTimeout(()=>{if(!window.__got){fetch('/api/state').then(r=>r.json()).then(render);}},800);
+</script>
+</body></html>
