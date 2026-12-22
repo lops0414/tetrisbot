@@ -76,7 +76,8 @@ def main():
                 train += ["--resume", best_pt]
             run(train, log)
             run([BOT, "--eval-games", args.eval_games, "--eval-budget", args.eval_budget,
-                 "--nnue", cand, "--seed", 6000 + r], log)
+                 "--nnue", cand, "--live-out", run_dir / "live.jsonl",
+                 "--seed", 6000 + r], log)
             text = log_path.read_text(encoding="utf-8")
             metrics = parse_summary(text)
             ok, rows = check(metrics, targets)

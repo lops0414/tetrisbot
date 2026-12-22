@@ -1526,6 +1526,16 @@ public:
 	[[nodiscard]] Piece current_piece() const noexcept { return cur_; }
 	[[nodiscard]] Piece hold_piece() const noexcept { return hold_; }
 	[[nodiscard]] Piece next_piece() const noexcept { return queue_.empty() ? Piece::None : queue_.front(); }
+	[[nodiscard]] std::array<std::uint16_t, 20> rows20() const noexcept {
+		std::array<std::uint16_t, 20> out{};
+		for (int y = 0; y < 20; ++y) out[y] = static_cast<std::uint16_t>(map_.row(y) & 0x3FFu);
+		return out;
+	}
+	[[nodiscard]] std::array<std::uint8_t, 5> next_ids() const noexcept {
+		std::array<std::uint8_t, 5> out{};
+		for (int i = 0; i < 5; ++i) out[i] = nnue_piece(i < static_cast<int>(queue_.size()) ? queue_[i] : Piece::None);
+		return out;
+	}
 
 	void fill_legal_actions(std::vector<Action>& out) const {
 		g_legal_calls.fetch_add(1, std::memory_order_relaxed);

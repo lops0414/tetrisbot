@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //  bot_experiment —— 搜索收敛性 / 胜负的最小实验台（诊断用，不是单元测试）
 //
 //  仿 src/bot.cpp 的 Method::Demo 分支：就是跑真 bot 的 run/suggest/playPath，
@@ -48,6 +48,7 @@ struct Options {
 	bool no_hold = false;
 	int eval_games = 0;
 	int eval_budget = 400;
+	std::string live_out;
 };
 
 Options parse(int argc, char** argv) {
@@ -80,6 +81,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--no-hold") o.no_hold = true;
 		else if (k == "--eval-games") o.eval_games = std::stoi(next());
 		else if (k == "--eval-budget") o.eval_budget = std::stoi(next());
+		else if (k == "--live-out") o.live_out = next();
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -469,6 +471,8 @@ std::vector<Piece> make_bag(std::mt19937& rng) {
 int run_eval(const Options& o, const NNUEEngine* nn) {
 	double sum_app = 0, sum_b2b = 0, sum_t2 = 0, sum_t3 = 0, sum_combo = 0, sum_pc = 0, sum_holes = 0, sum_mh = 0, sum_burst = 0, sum_cancel = 0;
 	int survived = 0;
+	std::ofstream live;
+	if (!o.live_out.empty()) live.open(o.live_out, std::ios::out | std::ios::trunc);
 	for (int g = 0; g < o.eval_games; ++g) {
 		std::mt19937 rng(static_cast<unsigned>(o.seed + g));
 		auto bag = make_bag(rng);
@@ -485,6 +489,26 @@ int run_eval(const Options& o, const NNUEEngine* nn) {
 				std::chrono::steady_clock::now() + std::chrono::hours(1));
 			if (!result.found) break;
 			env.step(result.best);
+			if (live) {
+				const auto rows = env.rows20();
+				const auto nq = env.next_ids();
+				live << "{\"game\":" << g << ",\"move\":" << env.pieces() << ",\"rows\":[";
+				for (int y = 0; y < 20; ++y) live << (y ? "," : "") << rows[y];
+				live << "],\"cur\":" << pw::piece_id(env.current_piece())
+					<< ",\"hold\":" << pw::piece_id(env.hold_piece())
+					<< ",\"nq\":[" << int(nq[0]) << "," << int(nq[1]) << "," << int(nq[2])
+					<< "," << int(nq[3]) << "," << int(nq[4]) << "]"
+					<< ",\"atk\":" << env.total_attack()
+					<< ",\"sent\":" << env.total_sent()
+					<< ",\"app\":" << env.app()
+					<< ",\"b2b\":" << env.b2b_pct()
+					<< ",\"t2\":" << env.t2()
+					<< ",\"t3\":" << env.t3()
+					<< ",\"combo\":" << env.max_combo()
+					<< ",\"holes\":" << env.holes()
+					<< ",\"mh\":" << env.max_height() << "}" << std::endl;
+				live.flush();
+			}
 		}
 		const double app = env.app();
 		const double b2b = env.b2b_pct();
