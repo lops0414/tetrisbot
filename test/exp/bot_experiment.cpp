@@ -35,6 +35,10 @@ struct Options {
 	unsigned seed = 12345u;
 	std::string out;
 	bool trace = false;
+	std::string nnue_path;
+	std::string gen_data;
+	int games = 1;
+	std::string stage;
 };
 
 Options parse(int argc, char** argv) {
@@ -56,6 +60,12 @@ Options parse(int argc, char** argv) {
 		else if (k == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
 		else if (k == "--out") o.out = next();
 		else if (k == "--trace") o.trace = true;
+		else if (k == "--nnue") o.nnue_path = next();
+		else if (k == "--gen-data") o.gen_data = next();
+		else if (k == "--games") o.games = std::stoi(next());
+		else if (k == "--stage6a") o.stage = "6a";
+		else if (k == "--stage6b") o.stage = "6b";
+		else if (k == "--stage6c") o.stage = "6c";
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -164,7 +174,7 @@ std::string land_text(const std::optional<TetrisNode>& n) {
 	return std::format("{}{},{},{}", to_string(n->type), n->x, n->y, n->rs);
 }
 
-int run_single(const Options& o) {
+int run_single(const Options& o, const NNUEEngine* nn = nullptr) {
 	std::ofstream out;
 	if (!o.out.empty()) {
 		out.open(o.out, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -173,6 +183,7 @@ int run_single(const Options& o) {
 	HeadlessBot b;
 	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
 	b.bot.search_budget = static_cast<std::size_t>(o.a_budget);
+	b.bot.nnue = nn;
 	b.restart(o.seed);
 
 	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
@@ -217,7 +228,7 @@ int run_single(const Options& o) {
 	return 0;
 }
 
-int run_duel(const Options& o) {
+int run_duel(const Options& o, const NNUEEngine* nn = nullptr) {
 	std::ofstream out;
 	if (!o.out.empty()) {
 		out.open(o.out, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -236,6 +247,8 @@ int run_duel(const Options& o) {
 		b.bot.search_budget = static_cast<std::size_t>(o.b_budget);
 		a.bot.search_seed = 1;
 		b.bot.search_seed = 2;
+		a.bot.nnue = nn;
+		b.bot.nnue = nn;
 		a.restart(seed);
 		b.restart(seed);
 		// 真实对战：互相发垃圾行（与 src/bot.cpp 的 Battle 模式一致）。
@@ -318,6 +331,139 @@ int run_duel(const Options& o) {
 
 }  // namespace
 
+int run_gen_data(const Options& o, const NNUEEngine* nn) {
+	NNUEEngine writer;
+	if (!writer.open_writer(o.gen_data)) {
+		utils::console("gen-data open failed: {} ", o.gen_data);
+		return 1;
+	}
+	TreeContext tree;
+	std::uint32_t gid = 0;
+	std::mt19937 rng(o.seed);
+	for (int g = 0; g < o.games; ++g) {
+		std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+		std::shuffle(bag.begin(), bag.end(), rng);
+		std::vector<Piece> known(bag.begin(), bag.end());
+		const Piece cur = known.front();
+		known.erase(known.begin());
+		TetrisMap map(10, 40);
+		pw::TetrisEnv env(map, cur, Piece::None, true, known, 0, 0, 0, 0, o.seed + g);
+		TreeContext::Config cfg{};
+		cfg.budget = static_cast<std::size_t>(o.a_budget);
+		cfg.seed = o.seed + g;
+		for (int step = 0; step < o.pieces && !env.is_terminal(); ++step) {
+			auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+				std::chrono::steady_clock::now() + std::chrono::hours(1));
+			if (!result.found || result.roots.empty()) break;
+			std::size_t visits = 0;
+			for (const auto& st : result.roots) visits += st.visits;
+			if (visits == 0) break;
+			++gid;
+			const double base = env.acc_base();
+			const std::size_t n = (std::min)(std::size_t(16), result.roots.size());
+			for (std::size_t k = 0; k < n; ++k) {
+				auto copy = env;
+				copy.step(result.roots[k].action);
+				copy.export_sample(writer, static_cast<float>((result.roots[k].ci.mean - base) / 10.0),
+					static_cast<float>(result.roots[k].visits) / static_cast<float>(visits), gid);
+			}
+			env.step(result.best);
+		}
+	}
+	const auto total = writer.close_writer();
+	utils::console("gen-data samples={} groups={} path={} ", total, gid, o.gen_data);
+	return 0;
+}
+
+std::vector<Piece> make_bag(std::mt19937& rng) {
+	std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	std::shuffle(bag.begin(), bag.end(), rng);
+	return std::vector<Piece>(bag.begin(), bag.end());
+}
+
+int run_stage6a(const Options& o, const NNUEEngine* nn) {
+	std::mt19937 rng(o.seed);
+	auto known = make_bag(rng);
+	const Piece cur = known.front(); known.erase(known.begin());
+	TetrisMap map(10, 40);
+	pw::TetrisEnv env(map, cur, Piece::None, true, known, 0, 0, 0, 0, o.seed, nn);
+	TreeContext tree;
+	TreeContext::Config cfg{};
+	cfg.budget = 1600; cfg.seed = o.seed;
+	const int limit = (o.pieces == 300) ? 150 : o.pieces;
+	while (!env.is_terminal() && env.pieces() < static_cast<std::size_t>(limit)) {
+		auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::hours(1));
+		if (!result.found) break;
+		const int sent = env.step_and_get_sent(result.best);
+		if (sent >= 4 || (result.best.land.lastRotate && result.best.land.spin)) {
+			utils::console("6A pcs={} sent={} atk={} app={:.4f} t2={} t3={} b2b={} pc={} ",
+				env.pieces(), sent, env.total_attack(), env.app(), env.t2(), env.t3(), env.b2b_hits(), env.pc_count());
+		}
+	}
+	utils::console("=== Stage 6A pcs={} atk={} sent={} can={} app={:.4f} b2b%={:.1f} t1/2/3={}/{}/{} 4L={} pc={} ",
+		env.pieces(), env.total_attack(), env.total_sent(), env.total_canceled(), env.app(),
+		env.b2b_pct(), env.t1(), env.t2(), env.t3(), env.tetrises(), env.pc_count());
+	utils::console("tt_hit={:.2f}% ", pw::eval_tt_hit_rate());
+	return 0;
+}
+
+int run_stage6b(const Options& o, const NNUEEngine* nn) {
+	std::mt19937 rng(o.seed);
+	auto k1 = make_bag(rng), k2 = k1;
+	const Piece c1 = k1.front(); k1.erase(k1.begin());
+	const Piece c2 = k2.front(); k2.erase(k2.begin());
+	TetrisMap m1(10, 40), m2(10, 40);
+	pw::TetrisEnv a(m1, c1, Piece::None, true, k1, 0, 0, 0, 0, o.seed, nn);
+	pw::TetrisEnv b(m2, c2, Piece::None, true, k2, 0, 0, 0, 0, o.seed + 1, nn);
+	TreeContext ta, tb;
+	TreeContext::Config ca{}; ca.budget = 1600; ca.seed = o.seed;
+	TreeContext::Config cb{}; cb.budget = static_cast<std::size_t>(o.b_budget); cb.seed = o.seed + 1;
+	for (int t = 0; t < 250 && !a.is_terminal() && !b.is_terminal(); ++t) {
+		auto ra = ta.search(a, ca, [](std::size_t, auto&& fn) { fn(0); }, 1, std::chrono::steady_clock::now() + std::chrono::hours(1));
+		auto rb = tb.search(b, cb, [](std::size_t, auto&& fn) { fn(0); }, 1, std::chrono::steady_clock::now() + std::chrono::hours(1));
+		if (!ra.found || !rb.found) break;
+		const int sa = a.step_and_get_sent(ra.best);
+		const int sb = b.step_and_get_sent(rb.best);
+		if (sa > 0) b.receive_garbage(sa);
+		if (sb > 0) a.receive_garbage(sb);
+	}
+	utils::console("=== Stage 6B A(pcs={} atk={} sent={} app={:.4f}) B(pcs={} atk={} sent={} app={:.4f}) ",
+		a.pieces(), a.total_attack(), a.total_sent(), a.app(),
+		b.pieces(), b.total_attack(), b.total_sent(), b.app());
+	utils::console("tt_hit={:.2f}% ", pw::eval_tt_hit_rate());
+	return 0;
+}
+
+int run_stage6c(const Options& o, const NNUEEngine* nn) {
+	std::mt19937 rng(o.seed);
+	TetrisMap map(10, 40);
+	for (int y = 0; y < 8; ++y) {
+		std::uint64_t row = 0;
+		for (int x = 0; x < 10; ++x) if ((rng() % 100) < 70) row |= (1ULL << x);
+		map.set_row(y, row);
+	}
+	map.update();
+	auto known = make_bag(rng);
+	const Piece cur = known.front(); known.erase(known.begin());
+	pw::TetrisEnv env(map, cur, Piece::None, true, known, 0, 0, 0, 0, o.seed, nn);
+	TreeContext tree;
+	TreeContext::Config cfg{};
+	cfg.budget = 1600; cfg.seed = o.seed;
+	for (int t = 0; t < 250 && !env.is_terminal(); ++t) {
+		auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::hours(1));
+		if (!result.found) break;
+		const int sent = env.step_and_get_sent(result.best);
+		if (sent > 0) env.receive_garbage(sent);
+	}
+	utils::console("=== Stage 6C pcs={} atk={} sent={} app={:.4f} b2b%={:.1f} t1/2/3={}/{}/{} 4L={} pc={} dead={} ",
+		env.pieces(), env.total_attack(), env.total_sent(), env.app(), env.b2b_pct(),
+		env.t1(), env.t2(), env.t3(), env.tetrises(), env.pc_count(), env.is_terminal());
+	utils::console("tt_hit={:.2f}% ", pw::eval_tt_hit_rate());
+	return 0;
+}
+
 int main(int argc, char** argv) {
 	utils::fatal::Install();
 	utils::log().prefix = "[exp] ";
@@ -327,8 +473,25 @@ int main(int argc, char** argv) {
 	utils::console("mode={} ms={} a_ms={} b_ms={} threads={}/{} pieces={} matches={} seed={}\n",
 		o.mode, o.ms, o.a_ms, o.b_ms, o.a_threads, o.b_threads, o.pieces, o.matches, o.seed);
 
-	if (o.mode == "duel") {
-		return run_duel(o);
+	NNUEEngine nnue;
+	const NNUEEngine* nn = nullptr;
+	if (!o.nnue_path.empty()) {
+		if (nnue.load(o.nnue_path)) {
+			nn = &nnue;
+			utils::console("nnue loaded: {} ", o.nnue_path);
+		}
+		else {
+			utils::console("nnue load failed: {} ", o.nnue_path);
+		}
 	}
-	return run_single(o);
+	if (o.stage == "6a") return run_stage6a(o, nn);
+	if (o.stage == "6b") return run_stage6b(o, nn);
+	if (o.stage == "6c") return run_stage6c(o, nn);
+	if (!o.gen_data.empty()) {
+		return run_gen_data(o, nn);
+	}
+	if (o.mode == "duel") {
+		return run_duel(o, nn);
+	}
+	return run_single(o, nn);
 }

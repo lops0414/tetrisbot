@@ -13,4 +13,5 @@ export import std;
 
 export import :Base;
 export import :Core;
+export import :NNUE;
 export import :Game;

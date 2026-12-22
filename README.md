@@ -222,10 +222,30 @@ SRS BFS 约 **20–33 µs/次**（慢约 4×）。踢墙表（64/64）和实际�
 | `search_seed` | `20250501` | 搜索随机种子 |
 | `pw_coef` | `2.4` | Progressive Widening 系数 |
 | `n0_max` | `8.0` | 子节点先验强度上限 |
+| `nnue` | `nullptr` | 可选 NNUE 模型指针 |
 
 `run(state, limitTime)` 同时受 `limitTime` 截止时间约束；预算跑不完时返回当前最优根动作。
 旧的 `beam_width` / `mc_width` / `use_static` / `board_weights` 等接口已随旧树删除，
 需要旧行为请从 `main` 分支取。
+
+## NNUE 可选后端与训练
+
+`Tetris:NNUE` 分区实现与 `tools/train-nnue.py` 一致的 64B TDAT 样本和 `.nnue` 模型格式。
+
+```powershell
+# 生成训练数据
+.\bin\Release\bot_experiment.exe --gen-data gen0.bin --games 100 --budget 800
+
+# 训练（需要 torch/numpy）
+python tools/train-nnue.py --data gen0.bin --out v1.nnue --mode rl --epochs 60 --compile
+
+# 带 NNUE 跑单机/对战
+.\bin\Release\bot_experiment.exe --mode single --nnue v1.nnue --pieces 120
+.\bin\Release\bot_experiment.exe --mode duel --nnue v1.nnue
+```
+
+Stage 6A/6B/6C 已接入 `--stage6a` / `--stage6b` / `--stage6c`；Eval-TT 命中率会在
+Stage 6 输出末尾打印。设计文档见 [docs/TRAIN-NETWORK-DESIGN.md](docs/TRAIN-NETWORK-DESIGN.md)。
 
 更多硬性约束（文件名、模块化、`import std`、打印/断言、测试位置、编码）见
 [RULES.md](RULES.md)。

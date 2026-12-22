@@ -125,6 +125,7 @@ set(tetris_module_units
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetris.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisBase.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisCore.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisNNUE.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisGame.h"
 )
 set(tetris_impl_units

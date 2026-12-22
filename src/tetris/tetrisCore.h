@@ -8,6 +8,7 @@ export module Tetris:Core;
 
 export import std;
 import :Base;
+import :NNUE;
 import tool.containers;
 import utils.concurrency;
 import utils.property;
@@ -1187,10 +1188,13 @@ struct EvalTT {
 		int val = 0;
 	};
 	std::array<Entry, kSize> tab{};
+	std::uint64_t lookups = 0, hits = 0;
 
 	bool probe(std::uint64_t k, int& out) noexcept {
+		++lookups;
 		const auto& e = tab[k & kMask];
 		if (e.key == k) {
+			++hits;
 			out = e.val;
 			return true;
 		}
@@ -1203,8 +1207,20 @@ struct EvalTT {
 };
 
 inline thread_local EvalTT tls_tt{};
+inline std::atomic<std::uint64_t> g_tt_lookup{ 0 }, g_tt_hit{ 0 };
+inline void flush_tt_stats() noexcept {
+	g_tt_lookup.fetch_add(tls_tt.lookups, std::memory_order_relaxed);
+	g_tt_hit.fetch_add(tls_tt.hits, std::memory_order_relaxed);
+	tls_tt.lookups = tls_tt.hits = 0;
+}
+[[nodiscard]] inline double tt_hit_rate() noexcept {
+	const auto l = g_tt_lookup.load(std::memory_order_relaxed);
+	return l ? 100.0 * double(g_tt_hit.load(std::memory_order_relaxed)) / double(l) : 0.0;
+}
 
 }  // namespace detail
+
+export [[nodiscard]] inline double eval_tt_hit_rate() noexcept { return detail::tt_hit_rate(); }
 
 // ---------------------------------------------------------------------------
 //  动作评估（参考 eval_action_clys）：三态 tier 下的消行 / T-Spin / B2B /
@@ -1479,7 +1495,7 @@ public:
 
 	TetrisEnv(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
 		std::vector<Piece> known_next, int up_att, int b2b, int combo,
-		int dy_spawn, std::uint64_t seed)
+		int dy_spawn, std::uint64_t seed, const NNUEEngine* nnue = nullptr)
 		: map_(map),
 		board_(Board::from(map)),
 		cur_(cur),
@@ -1495,6 +1511,7 @@ public:
 			ensure_queue();
 		}
 		check_top_out();
+		nnue_refresh();
 	}
 
 	[[nodiscard]] bool is_terminal() const noexcept { return top_out_; }
@@ -1543,7 +1560,7 @@ public:
 		Action best = cs.front();
 		double best_v = -1e30;
 		for (const auto& a : cs) {
-			const double v = quick_eval(a);
+			const double v = (full_nnue_ && full_nnue_->is_ready()) ? nnue_action_score(a) : quick_eval(a);
 			if (v > best_v) {
 				best_v = v;
 				best = a;
@@ -1634,8 +1651,12 @@ public:
 			rose = true;
 		}
 
+		nnue_meta_ = static_cast<std::uint8_t>(((std::min)(4, clear) & 7)
+			| ((static_cast<unsigned>(spin) & 3U) << 3)
+			| (act.use_hold ? 32U : 0U) | (pc ? 64U : 0U));
 		board_ = Board::from(map_);
 		const int mh = max_height();
+		nnue_refresh();
 		// 与参考环境一致：可见区 20 行被顶满即判死（上方 20 行只是缓冲区）。
 		if (mh >= kVisibleH + 1) {
 			top_out_ = true;
@@ -1644,6 +1665,7 @@ public:
 			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh);
 		b2b_ = st.b2b;
 		combo_ = st.combo;
+		mcmb_ = (std::max)(mcmb_, static_cast<std::size_t>(st.combo));
 		++pieces_;
 		check_top_out();
 		if (top_out_ && rose) {
@@ -1660,6 +1682,13 @@ public:
 		if (top_out_) {
 			return -100.0;
 		}
+		if (full_nnue_ && full_nnue_->is_ready()) {
+			const auto nq = nnue_next();
+			return double(full_nnue_->eval(nnue_acc_, nnue_piece(cur_), nnue_piece(hold_),
+				nq.data(), b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
+				static_cast<std::uint8_t>((std::min)(9, up_att_)),
+				static_cast<std::uint8_t>((std::min)(19, max_height())), nnue_meta_).value) * 10.0;
+		}
 		return (acc_eval_ + evaluate_board(board_, max_height(), b2b_ > 0, combo_, up_att_,
 			hold_, cur_, next5(), bag_mask_)) / 100.0;
 	}
@@ -1674,6 +1703,84 @@ public:
 		return *std::max_element(board_.heights.begin(), board_.heights.end());
 	}
 	[[nodiscard]] bool died_from_garbage() const noexcept { return dead_from_rise_; }
+
+	[[nodiscard]] static std::uint8_t nnue_piece(Piece p) noexcept {
+		const int id = piece_id(p);
+		return id < 0 ? 7 : static_cast<std::uint8_t>(id);
+	}
+
+	[[nodiscard]] std::array<std::uint8_t, 5> nnue_next() const noexcept {
+		std::array<std::uint8_t, 5> out{};
+		for (int i = 0; i < 5; ++i) {
+			out[i] = nnue_piece(i < static_cast<int>(queue_.size()) ? queue_[i] : Piece::None);
+		}
+		return out;
+	}
+
+	void nnue_refresh() {
+		if (!full_nnue_ || !full_nnue_->is_ready()) return;
+		for (int y = 0; y < 20; ++y) nnue_rows_[y] = static_cast<std::uint16_t>(map_.row(y) & 0x3FFu);
+		full_nnue_->refresh_board(nnue_acc_, nnue_rows_.data(), max_height());
+	}
+
+	[[nodiscard]] double nnue_action_score(const Action& a) const {
+		TetrisMap copy = map_;
+		TetrisNode land = a.land;
+		const int clear = static_cast<int>(land.attach(copy));
+		const bool pc = (copy.count == 0);
+		const int spin = spin_of(land);
+		const std::uint8_t meta = static_cast<std::uint8_t>(((std::min)(4, clear) & 7)
+			| ((static_cast<unsigned>(spin) & 3U) << 3) | (a.use_hold ? 32U : 0U) | (pc ? 64U : 0U));
+		NNUEAcc acc = nnue_acc_;
+		for (int y = 0; y < 20; ++y) {
+			const std::uint16_t nm = static_cast<std::uint16_t>(copy.row(y) & 0x3FFu);
+			if (nm != nnue_rows_[y]) full_nnue_->apply_row_delta(acc, y, nnue_rows_[y], nm);
+		}
+		const int mh = (std::max)(max_height(), 0);
+		const auto nq = nnue_next();
+		Piece nc = cur_, nh = hold_;
+		if (a.use_hold) {
+			if (hold_ == Piece::None) { nh = cur_; nc = queue_.empty() ? Piece::None : queue_.front(); }
+			else { nh = cur_; nc = hold_; }
+		}
+		const auto out = full_nnue_->eval(acc, nnue_piece(nc), nnue_piece(nh), nq.data(),
+			b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
+			static_cast<std::uint8_t>((std::min)(9, up_att_)),
+			static_cast<std::uint8_t>((std::min)(19, mh)), meta);
+		return double(out.policy_logit) + double(out.value) * 2.0;
+	}
+
+	void receive_garbage(int lines) noexcept { up_att_ += (std::max)(0, lines); }
+	[[nodiscard]] std::size_t t1() const noexcept { return t1_; }
+	[[nodiscard]] std::size_t t2() const noexcept { return t2_; }
+	[[nodiscard]] std::size_t t3() const noexcept { return t3_; }
+	[[nodiscard]] std::size_t t_mini() const noexcept { return t_mini_; }
+	[[nodiscard]] std::size_t tetrises() const noexcept { return tetrises_; }
+	[[nodiscard]] std::size_t pc_count() const noexcept { return pc_count_; }
+	[[nodiscard]] std::size_t b2b_hits() const noexcept { return b2b_hits_; }
+	[[nodiscard]] std::size_t max_combo() const noexcept { return mcmb_; }
+	[[nodiscard]] std::size_t net() const noexcept { return total_sent_ + total_canceled_; }
+	[[nodiscard]] double app() const noexcept { return pieces_ ? double(total_attack_) / double(pieces_) : 0.0; }
+	[[nodiscard]] double b2b_pct() const noexcept { return total_attack_ ? 100.0 * double(b2b_hits_) / double(total_attack_) : 0.0; }
+	[[nodiscard]] static char pch(Piece p) noexcept { return p == Piece::None ? '-' : to_string(p)[0]; }
+	[[nodiscard]] std::string rstr(int row) const {
+		std::string out = "|";
+		for (int x = 0; x < 10; ++x) out += ((map_.row(row) >> x) & 1ULL) ? "[]" : " .";
+		return out + '|';
+	}
+
+	[[nodiscard]] double acc_base() const noexcept { return acc_eval_ / 100.0; }
+
+	void export_sample(NNUEEngine& writer, float value_tgt, float policy_tgt, std::uint32_t group_id) const {
+		std::uint16_t rows[20]{};
+		for (int y = 0; y < 20; ++y) rows[y] = static_cast<std::uint16_t>(map_.row(y) & 0x3FFu);
+		const auto nq = nnue_next();
+		writer.write_sample(rows, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
+			b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
+			static_cast<std::uint8_t>((std::min)(9, up_att_)),
+			static_cast<std::uint8_t>((std::min)(19, max_height())), nnue_meta_,
+			value_tgt, policy_tgt, group_id);
+	}
 
 private:
 	struct Status {
@@ -1842,6 +1949,10 @@ private:
 	Board board_;
 	Piece cur_ = Piece::None, hold_ = Piece::None;
 	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false;
+	const NNUEEngine* full_nnue_ = nullptr;
+	NNUEAcc nnue_acc_{};
+	std::array<std::uint16_t, 20> nnue_rows_{};
+	std::uint8_t nnue_meta_ = 0;
 	int dy_spawn_ = 0;
 	std::vector<Piece> known_;
 	std::size_t known_i_ = 0;
@@ -1854,7 +1965,7 @@ private:
 	double acc_eval_ = 0.0;
 	std::size_t pieces_ = 0, lines_ = 0;
 	std::size_t total_attack_ = 0, total_sent_ = 0, total_canceled_ = 0;
-	std::size_t t1_ = 0, t2_ = 0, t3_ = 0, t_mini_ = 0, tetrises_ = 0, pc_count_ = 0, b2b_hits_ = 0;
+	std::size_t t1_ = 0, t2_ = 0, t3_ = 0, t_mini_ = 0, tetrises_ = 0, pc_count_ = 0, b2b_hits_ = 0, mcmb_ = 0;
 };
 
 }  // namespace pw
@@ -1893,7 +2004,7 @@ public:
 	}
 };
 
-class TreeContext {
+export class TreeContext {
 public:
 	struct Config {
 		std::size_t budget = 1600;
@@ -2179,6 +2290,7 @@ private:
 				const TreeNode& ch = arena[cid];
 				stats.push_back(ActionStats{ ch.action, ch.n, ch.belief.ci95(), std::nullopt, ch.belief });
 			}
+			pw::detail::flush_tt_stats();
 		}
 	};
 
@@ -2234,6 +2346,7 @@ public:
 		unsigned int search_seed = 20250501u;
 		double pw_coef = 2.4;
 		double n0_max = 8.0;
+		const NNUEEngine* nnue = nullptr;
 	};
 
 private:
@@ -2255,6 +2368,7 @@ public:
 	common::Property<unsigned int&> search_seed;
 	common::Property<double&> pw_coef;
 	common::Property<double&> n0_max;
+	common::Property<const NNUEEngine*&> nnue;
 
 private:
 	void bind_properties() {
@@ -2284,6 +2398,10 @@ private:
 		n0_max = common::Property<double&>{
 			[this] { return cfg.n0_max; },
 			[this](const double& v) { cfg.n0_max = v < 1.0 ? 1.0 : v; }
+		};
+		nnue = common::Property<const NNUEEngine*&>{
+			[this]() -> const NNUEEngine*& { return cfg.nnue; },
+			[this](const NNUEEngine* const& v) { cfg.nnue = v; }
 		};
 	}
 
@@ -2377,7 +2495,7 @@ public:
 
 		pw::TetrisEnv env(field, start.type, state.hold, state.canHold, std::move(known),
 			state.upAtt, state.b2b ? 1 : 0, static_cast<int>(state.combo),
-			state.dySpawn, cfg.search_seed);
+			state.dySpawn, cfg.search_seed, cfg.nnue);
 
 		TreeContext::Config sc{};
 		sc.budget = cfg.search_budget;

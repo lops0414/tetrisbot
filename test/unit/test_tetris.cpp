@@ -686,7 +686,49 @@ void test_tspin_lastrotate_regression() {
 
 }
 
-// ---- utils.console --------------------------------------------------------
+void test_nnue_format_roundtrip() {
+	const auto data_path = std::filesystem::current_path() / "nnue_format_test.bin";
+	{
+		NNUEEngine writer;
+		aver::verify(writer.open_writer(data_path.string()), "NNUE writer 打开失败");
+		std::uint16_t rows[20]{};
+		rows[0] = 0x3FF;
+		std::uint8_t nq[5]{ 0, 1, 2, 3, 4 };
+		writer.write_sample(rows, 2, 7, nq, 1, 2, 3, 1, 0, 0.5f, 0.25f, 42u);
+		writer.write_sample(rows, 3, 7, nq, 0, 0, 0, 1, 0, -0.5f, 0.75f, 42u);
+		aver::verify(writer.close_writer() == 2u, "NNUE sample 数错误");
+	}
+	{
+		std::ifstream in(data_path, std::ios::binary);
+		std::uint32_t head[2]{};
+		std::uint64_t count = 0;
+		in.read(reinterpret_cast<char*>(head), 8);
+		in.read(reinterpret_cast<char*>(&count), 8);
+		aver::verify(head[0] == 0x54414454u && head[1] == 1u && count == 2u, "TDAT 头错误");
+		aver::verify(std::filesystem::file_size(data_path) == 16u + 2u * 64u, "TDAT 文件大小错误");
+	}
+	std::filesystem::remove(data_path);
+
+	const auto model_path = std::filesystem::current_path() / "nnue_zero_test.nnue";
+	{
+		std::ofstream out(model_path, std::ios::binary);
+		const std::uint32_t head[5]{ 0x45554E4Eu, 1u, 256u, 32u, 32u };
+		out.write(reinterpret_cast<const char*>(head), sizeof(head));
+		const std::size_t rest = 4ull * 1024 * 256 * 2 + 128ull * 256 * 2 + 256u * 2
+			+ 32ull * 256 + 32ull * 4 + 32ull * 32 + 32ull * 4 + 32u + 4u + 32u + 4u;
+		std::vector<char> zeros(rest, 0);
+		out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+	}
+	NNUEEngine engine;
+	aver::verify(engine.load(model_path.string()), "零模型加载失败");
+	NNUEAcc acc{};
+	std::uint8_t nq[5]{ 0, 0, 0, 0, 0 };
+	const auto out = engine.eval(acc, 0, 7, nq, 0, 0, 0, 0, 0);
+	aver::verify(out.value == 0.0f && out.policy_logit == 0.0f, "零模型推理应为 0");
+	std::filesystem::remove(model_path);
+}
+
+// ---- utils.console --------------------------------------------------------// ---- utils.console --------------------------------------------------------
 void test_console_file_stream_ansi() {
 	// 编译期可选项 utils::strip_ansi_for_file_stream 决定文件流是否保留 ANSI 转义码。
 	// 默认 true（过滤）；用 -DTETRIS_STRIP_ANSI_IN_FILE_LOGS=OFF 可关闭过滤。
@@ -743,6 +785,7 @@ int main() {
 	test_pw_env_rules();
 	test_pw_delegator_move();
 	test_console_file_stream_ansi();
+	test_nnue_format_roundtrip();
 	test_tspin_lastrotate_regression();
 	test_dt_bt_cannon_slots();
 	test_terrain_suite();
