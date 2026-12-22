@@ -139,12 +139,15 @@ public:
 	}
 
 	void reserve(std::size_t _capacity) {
-		if (ptr != nullptr)
-			free(ptr);
-		else {
-			reallocate(type_size * capacity, type_size * _capacity);
-			capacity = _capacity;
+		if (_capacity <= capacity) {
+			return;
 		}
+		auto* grown = static_cast<T*>(std::realloc(ptr, type_size * _capacity));
+		if (grown == nullptr) {
+			throw std::bad_alloc{};
+		}
+		ptr = grown;
+		capacity = _capacity;
 	}
 
 	void resize(std::size_t _count) {

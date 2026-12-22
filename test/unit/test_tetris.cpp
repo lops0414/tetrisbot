@@ -10,6 +10,7 @@
 import std;
 
 import Tetris;
+import tool.containers;
 import utils.console;
 import utils.aver;
 import utils.fatal_trap;
@@ -152,6 +153,18 @@ void test_column_clear_matches_row_algorithm() {
 				aver::verify(map(x, y) == want, "竖板消行结果与行算法不一致");
 			}
 		}
+	}
+}
+
+void test_trivail_vector_reserve() {
+	trivail_vector<int> values;
+	values.reserve(4);
+	for (int i = 0; i < 4; ++i) values.push_back(i);
+	values.reserve(8);   // 旧实现会 free 后不重新分配，ptr 悬垂
+	for (int i = 4; i < 8; ++i) values.push_back(i);
+	aver::verify(values.size() == 8, "reserve 后容量/元素数错误");
+	for (int i = 0; i < 8; ++i) {
+		aver::verify(values[static_cast<std::size_t>(i)] == i, "reserve 后元素丢失");
 	}
 }
 
@@ -439,6 +452,7 @@ int main() {
 	test_game_restart_and_operate();
 	test_recorder_roundtrip();
 	test_delegator_config_properties();
+	test_trivail_vector_reserve();
 	test_column_board_storage();
 	test_column_clear_matches_row_algorithm();
 	test_srs_shapes_match();
