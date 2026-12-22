@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  bot_experiment —— 搜索收敛性 / 胜负的最小实验台（诊断用，不是单元测试）
 //
 //  仿 src/bot.cpp 的 Method::Demo 分支：就是跑真 bot 的 run/suggest/playPath，
@@ -49,6 +49,7 @@ struct Options {
 	int eval_games = 0;
 	int eval_budget = 400;
 	std::string live_out;
+	bool eval_garbage = true;
 };
 
 Options parse(int argc, char** argv) {
@@ -82,6 +83,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--eval-games") o.eval_games = std::stoi(next());
 		else if (k == "--eval-budget") o.eval_budget = std::stoi(next());
 		else if (k == "--live-out") o.live_out = next();
+		else if (k == "--eval-sprint") o.eval_garbage = false;
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -488,7 +490,8 @@ int run_eval(const Options& o, const NNUEEngine* nn) {
 			auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
 				std::chrono::steady_clock::now() + std::chrono::hours(1));
 			if (!result.found) break;
-			env.step(result.best);
+			const int sent = env.step_and_get_sent(result.best);
+			if (o.eval_garbage && sent > 0 && !env.is_terminal()) env.receive_garbage(sent);
 			if (live) {
 				const auto rows = env.rows20();
 				const auto nq = env.next_ids();
