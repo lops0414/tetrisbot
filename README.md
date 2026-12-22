@@ -160,9 +160,11 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 ```
 
 实测（Release，45 盘面 × 7 方块 × 50 次）：`Search` 平均约 **5–9 µs/次**，
-SRS BFS 约 **20–33 µs/次**（慢约 4×）；落点集合在空盘/平地上完全一致，
-真实堆叠盘面上 SRS BFS 多出 528 个不可执行落点（旋转锚点/踢墙几何不同）。
-细节见 [docs/PLACEMENT-BENCH.md](docs/PLACEMENT-BENCH.md)。
+SRS BFS 约 **20–33 µs/次**（慢约 4×）。踢墙表（64/64）和实际旋转映射（48/48）
+两边完全一致；真实堆叠盘面上 SRS BFS 多出 528 个**可行**落点——`Search` 的
+“直接落底 + fastMode”优化漏掉了中途高度旋转才能到达的落点。完整单步版 Search
+集合与 SRS 一致，但约 70 µs/次。细节见
+[docs/PLACEMENT-BENCH.md](docs/PLACEMENT-BENCH.md)。
 
 `--budget` 是每回合模拟次数上限，实际次数还会被 `--ms` 时间预算截断；每步的
 `info` 里会打印 `hbts sims=... root=... depth=... t=...ms`。旧树的

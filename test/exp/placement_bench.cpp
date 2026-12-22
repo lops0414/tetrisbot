@@ -27,6 +27,43 @@ std::uint64_t pack_footprint(std::array<int, 4> cells) {
 	return field(cells[0]) | (field(cells[1]) << 10) | (field(cells[2]) << 20) | (field(cells[3]) << 30);
 }
 
+std::uint64_t footprint_of_node(const TetrisNode& node);
+
+std::set<std::uint64_t> naive_reachable(const TetrisMap& map, Piece piece) {
+	struct St {
+		int x, y, rs;
+		bool last_rot;
+	};
+	std::set<std::tuple<int, int, int, bool>> visited;
+	std::deque<St> queue;
+	std::set<std::uint64_t> landings;
+	TetrisNode start = TetrisNode::spawn(piece, &map, 0);
+	queue.push_back(St{ start.x, start.y, start.rs, false });
+	visited.insert({ start.x, start.y, start.rs, false });
+	while (!queue.empty()) {
+		const St st = queue.front();
+		queue.pop_front();
+		TetrisNode node(piece, st.x, st.y, st.rs);
+		node.lastRotate = st.last_rot;
+		auto push = [&](const TetrisNode& n, bool lr) {
+			if (visited.insert({ n.x, n.y, n.rs, lr }).second) {
+				queue.push_back(St{ n.x, n.y, n.rs, lr });
+			}
+		};
+		if (auto down = TetrisNode::shift(node, map, 0, -1)) {
+			push(*down, false);
+		}
+		else {
+			landings.insert(footprint_of_node(node));
+		}
+		if (auto left = TetrisNode::shift(node, map, -1, 0)) push(*left, false);
+		if (auto right = TetrisNode::shift(node, map, 1, 0)) push(*right, false);
+		if (auto cw = TetrisNode::rotate<false>(node, map)) push(*cw, true);
+		if (auto ccw = TetrisNode::rotate<true>(node, map)) push(*ccw, true);
+	}
+	return landings;
+}
+
 std::uint64_t footprint_of_node(const TetrisNode& node) {
 	const auto& points = node.data(node.rs).points;
 	std::array<int, 4> cells{};
@@ -196,8 +233,149 @@ void compare_one(const TetrisMap& map, Piece piece, std::size_t reps, Totals& to
 
 }  // namespace
 
+struct RefState {
+	int rot = 0, x = 0, y = 0;
+};
+
+std::array<std::pair<int, int>, 4> normalized(std::array<Pos, 4> cells) {
+	std::array<std::pair<int, int>, 4> p{};
+	int mx = cells[0].x, my = cells[0].y;
+	for (int i = 1; i < 4; ++i) {
+		mx = (std::min)(mx, cells[i].x);
+		my = (std::min)(my, cells[i].y);
+	}
+	for (int i = 0; i < 4; ++i) p[i] = { cells[i].x - mx, cells[i].y - my };
+	std::sort(p.begin(), p.end());
+	return p;
+}
+
+bool to_ref(const TetrisNode& node, RefState& out) {
+	std::array<Pos, 4> ours{};
+	const auto& pts = node.data(node.rs).points;
+	for (int i = 0; i < 4; ++i) ours[i] = Pos{ node.x + pts[i].x, node.y + pts[i].y };
+	const auto ours_n = normalized(ours);
+	auto try_rot = [&](int r) -> bool {
+		const auto ref_cells = srs::cells(node.type, srs::Action{ r, 0, 0, 0 });
+		if (normalized(ref_cells) != ours_n) return false;
+		int our_min_x = ours[0].x, our_min_y = ours[0].y;
+		int ref_min_x = ref_cells[0].x, ref_min_y = ref_cells[0].y;
+		for (int i = 1; i < 4; ++i) {
+			our_min_x = (std::min)(our_min_x, ours[i].x);
+			our_min_y = (std::min)(our_min_y, ours[i].y);
+			ref_min_x = (std::min)(ref_min_x, ref_cells[i].x);
+			ref_min_y = (std::min)(ref_min_y, ref_cells[i].y);
+		}
+		out = RefState{ r, our_min_x - ref_min_x, our_min_y - ref_min_y };
+		return true;
+	};
+	// 优先同索引（两者都是 CW 递增），避免 I/S 这类对称旋转被映射到错误的 rot。
+	if (try_rot(node.rs)) return true;
+	for (int r = 0; r < 4; ++r) {
+		if (r != node.rs && try_rot(r)) return true;
+	}
+	return false;
+}
+
+std::optional<srs::Action> ref_rotate(const TetrisMap& map, Piece piece, int rot, int x, int y, int dir) {
+	const int p = srs::ref_id(piece);
+	const int nr = (rot + dir) & 3;
+	if (srs::fits(map, p, nr, x, y)) return srs::Action{ nr, x, y, 0 };
+	const auto& kicks = (p == 0) ? srs::kShapes.i_cw : srs::kShapes.jlstz_cw;
+	const int krow = (dir == 1) ? rot : nr;
+	const int sgn = (dir == 1) ? 1 : -1;
+	for (int k = 0; k < 5; ++k) {
+		const int nx = x + sgn * kicks[krow][k].dx;
+		const int ny = y + sgn * kicks[krow][k].dy;
+		if (srs::fits(map, p, nr, nx, ny)) return srs::Action{ nr, nx, ny, 0 };
+	}
+	return std::nullopt;
+}
+
+std::array<std::pair<int, int>, 4> sorted_cells(std::array<Pos, 4> cells) {
+	std::array<std::pair<int, int>, 4> p{};
+	for (int i = 0; i < 4; ++i) p[i] = { cells[i].x, cells[i].y };
+	std::sort(p.begin(), p.end());
+	return p;
+}
+
+void compare_kick_tables() {
+	int checked = 0, mismatched = 0;
+	for (int kind = 0; kind < 2; ++kind) {
+		const auto& ref = (kind == 1) ? srs::kShapes.i_cw : srs::kShapes.jlstz_cw;
+		for (int r = 0; r < 4; ++r) {
+			// CW：ours index=(r<<1)+1，参考 row=r，正向。
+			{
+				const auto& ours = TetrisNode::kickDatas[kind][(r << 1) + 1];
+				for (int k = 1; k < 5; ++k) {
+					++checked;
+					if (ours[(k - 1) * 2] != ref[r][k].dx || ours[(k - 1) * 2 + 1] != ref[r][k].dy) {
+						++mismatched;
+					}
+				}
+			}
+			// CCW：ours index=(r<<1)，参考 row=nr、取负。
+			{
+				const int nr = (r + 3) & 3;
+				const auto& ours = TetrisNode::kickDatas[kind][(r << 1)];
+				for (int k = 1; k < 5; ++k) {
+					++checked;
+					if (ours[(k - 1) * 2] != -ref[nr][k].dx || ours[(k - 1) * 2 + 1] != -ref[nr][k].dy) {
+						++mismatched;
+					}
+				}
+			}
+		}
+	}
+	utils::console("[kicks] checked={} mismatched={}\n", checked, mismatched).wait();
+}
+
+void compare_rotation_mapping() {
+	TetrisMap map(10, 40);
+	int checked = 0, mismatched = 0;
+	for (int pi = 0; pi < 7; ++pi) {
+		const Piece piece = static_cast<Piece>(pi);
+		if (piece == Piece::O) continue;
+		for (int rs = 0; rs < 4; ++rs) {
+			TetrisNode node(piece, 3, 8, rs);
+			for (int dir : { 1, -1 }) {
+				std::optional<TetrisNode> ours;
+				if (dir == 1) ours = TetrisNode::rotate<false>(node, map);
+				else ours = TetrisNode::rotate<true>(node, map);
+				RefState ref{};
+				if (!to_ref(node, ref)) continue;
+				const auto ref_rot = ref_rotate(map, piece, ref.rot, ref.x, ref.y, dir);
+				++checked;
+				if (ours.has_value() != ref_rot.has_value()) {
+					++mismatched;
+					continue;
+				}
+				if (!ours) continue;
+				std::array<Pos, 4> our_cells{};
+				const auto& pts = ours->data(ours->rs).points;
+				for (int i = 0; i < 4; ++i) our_cells[i] = Pos{ ours->x + pts[i].x, ours->y + pts[i].y };
+				const auto ref_cells = srs::cells(piece, *ref_rot);
+				if (sorted_cells(our_cells) != sorted_cells(ref_cells)) {
+					++mismatched;
+					if (mismatched <= 16) {
+						auto fmt = [](const std::array<std::pair<int, int>, 4>& c) {
+							std::string t;
+							for (auto [x, y] : c) t += std::format("({},{})", x, y);
+							return t;
+						};
+						utils::console("[rot-mismatch] {} rs{} dir{} ours={} ref={}\n",
+							to_string(piece), rs, dir, fmt(sorted_cells(our_cells)), fmt(sorted_cells(ref_cells))).wait();
+					}
+				}
+			}
+		}
+	}
+	utils::console("[rot-map] checked={} mismatched={}\n", checked, mismatched).wait();
+}
+
 int main(int argc, char** argv) {
 	utils::fatal::Install();
+	compare_kick_tables();
+	compare_rotation_mapping();
 	utils::log().prefix = "[place] ";
 	utils::log().cout_color = "";
 
@@ -257,6 +435,28 @@ int main(int argc, char** argv) {
 			auto bfs = srs::enumerate(empty, piece);
 			utils::console("[empty] {} search={} srs={}\n", to_string(piece), ours.size(), bfs.size()).wait();
 		}
+	}
+
+	// 第三种实现：直接用 TetrisNode 的 shift/rotate 做朴素 BFS，验证 Search 的完整性。
+	{
+		std::size_t only_search = 0, only_naive = 0;
+		std::array<std::size_t, 7> miss_by_piece{};
+		for (const auto& sample : samples) {
+			for (int p = 0; p < 7; ++p) {
+				const Piece piece = static_cast<Piece>(p);
+				std::set<std::uint64_t> search_set, naive_set;
+				for (const auto& node : Search::search(TetrisNode::spawn(piece, &sample.map, 0), sample.map)) {
+					search_set.insert(footprint_of_node(node));
+				}
+				naive_set = naive_reachable(sample.map, piece);
+				for (auto fp : search_set) if (!naive_set.contains(fp)) ++only_search;
+				for (auto fp : naive_set) if (!search_set.contains(fp)) { ++only_naive; ++miss_by_piece[p]; }
+			}
+		}
+		utils::console("[search-vs-naive] only_search={} only_naive={}\n", only_search, only_naive).wait();
+		utils::console("[search-vs-naive] O={} I={} T={} L={} J={} S={} Z={}\n",
+			miss_by_piece[0], miss_by_piece[1], miss_by_piece[2], miss_by_piece[3],
+			miss_by_piece[4], miss_by_piece[5], miss_by_piece[6]).wait();
 	}
 
 	Totals total;

@@ -20,23 +20,20 @@
 - **接入前置**：让 `pw::evaluate_board` 直接吃 `TetrisMap`（去掉 `pw::Board` 副本），
   并把 `TetrisMapEx::colorDatas` 改成与列位板一致的增量维护。
 
-## 2. 参考的 SRS / 踢墙表 + BFS 落点枚举（已移植并对比，未采用）
+## 2. 参考的 SRS / 踢墙表 + BFS 落点枚举（已移植并对比）
 
 - **参考做法**：`kSRS` 四方向形状 + `jlstz_cw` / `i_cw` 五组踢墙 offset，
   `gather_piece_placements` 用 BFS 从出生位枚举旋转 / 左右 / 下落的全部可达落点，
   T-Spin 由 `detect_tspin`（kick index + 四角占用）判定。
 - **现状**：已移植为 `srs::enumerate()`（`tetrisBase.h`）并新增
-  `test/exp/placement_bench.cpp` 做逐盘面对比。基准结果：
-  Search 平均约 **5–9 µs**，SRS BFS 约 **20–33 µs**（慢约 4×）；
-  315 次 map×piece 里 Search 7671 个落点、SRS 8193 个，
-  `only_Search=6`、`only_SRS=528`、T-Spin 标记差 5。详见
-  [PLACEMENT-BENCH.md](PLACEMENT-BENCH.md)。
-- **未采用原因**：参考 SRS 锚点与本项目 `TetrisNode` 各旋转的局部原点不一致
-  （形状相同、平移不同），同一踢墙位移产生的实际格子位移不同；SRS BFS 多出的 528
-  个落点在本游戏里**走不到**（`make_path` 播放会偏）。改用出生位唯一 seed 后
-  `only_SRS` 仍是 528，排除 seed 近似因素。
-- **接入前置**：若要统一，先把 `TetrisNode` 四套旋转表改成统一 SRS 锚点并重验踢墙表，
-  再决定是否用 BFS 替换；否则保持 `Search` 为准。
+  `test/exp/placement_bench.cpp` 做逐盘面对比。踢墙表 64/64、实际旋转映射 48/48
+  与参考完全一致；但真实堆叠盘面上 SRS BFS 比 `Search` 多 528 个**可行**落点
+  （Search 7671 vs SRS 8193），原因是 `Search::search` 的“直接落底 + fastMode”
+  跳过了中途高度旋转。把 Search 改成逐格下落后集合一致，但约 70 µs/次。
+- **未采用原因**：SRS BFS 完整但约 4× 慢（20–33 µs/次）；`Search` 快但漏落点。
+  是否替换取决于“速度 vs 完整性”的取舍，不是旋转系统不兼容。
+- **接入前置**：先决定取舍；若采用 SRS BFS，需要评估 MCTS 预算/每步耗时；
+  若保留 Search，则给它加“需要时展开中间高度”的混合剪枝，而不是直接全量逐格。
 
 ## 3. 落点去重与动作剪枝
 
@@ -127,14 +124,16 @@
 - **接入前置**：若还要跑无 hold 对照，在 `TetrisEnv` 增加 `open_hold` 开关，
   由调度器 Config 传入，并补一条动作集合测试。
 
-## 13. 统一 `TetrisNode` 旋转锚点与参考 SRS 踢墙
+## 13. `Search` 的中途高度旋转完整性
 
-- **参考做法**：四种旋转共享官方 SRS 锚点，踢墙表是绝对锚点位移。
-- **现状**：`TetrisNode::rotateDatas` 每个旋转使用不同的局部原点（例如 I rot1 的
-  锚点相对参考平移 (0,-3)、rot2 为 (-3,0)），本项目踢墙表是按这套锚点调的；
-  参考 SRS BFS 直接套自己的锚点，所以两边可达集合不同（见 PLACEMENT-BENCH）。
-- **暂缓原因**：改旋转表会影响 `ops` 回放、录制、make_path 与所有历史录制数据，
-  属于落点/操作层的大改。
-- **接入前置**：保留旧表做兼容层或版本化录制格式；用 `placement_bench` 的
-  footprint 集合与 kick 序列做回归，确认新表下 `Search`/BFS 的落点集合一致。
+- **参考做法**：SRS BFS 逐格下落，允许在任意高度旋转/踢墙，落点集合完整。
+- **现状**：踢墙表与实际旋转映射两边一致（64/64、48/48），差异来自 `Search`：
+  下落分支用 `getDrop(map)` 直接落底，且 `fastMode` 只在出生高度铺 seed，
+  中途高度才能完成的旋转/踢墙状态被跳过。真实盘面上漏 528 个可行落点。
+- **暂缓原因**：逐格下落的完整版约 70 µs/次（现有 Search 约 5–9 µs），
+  直接替换会让 MCTS 每步慢一个数量级；需要先设计混合剪枝或评估
+  “完整性收益 vs 算力损失”。
+- **接入前置**：用 `placement_bench` 的 `[search-vs-naive]` 与
+  `[search-vs-naive]` 分块统计做回归；先实现“只在有遮挡/需要 kick 的列展开
+  中间高度”，确认集合补全且速度仍在可接受范围，再切换默认实现。
 
