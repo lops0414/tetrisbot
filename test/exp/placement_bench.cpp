@@ -64,6 +64,91 @@ std::set<std::uint64_t> naive_reachable(const TetrisMap& map, Piece piece) {
 	return landings;
 }
 
+bool compact_fits(const TetrisMap& map, Piece piece, int x, int y, int rs) {
+	const auto& pts = TetrisNode::rotateDatas[static_cast<int>(piece)][rs].points;
+	for (const auto& p : pts) {
+		const int px = x + p.x, py = y + p.y;
+		if (px < 0 || px >= map.width || py < 0 || py >= map.height) return false;
+		if (((map.data[px] >> py) & 1ULL) != 0) return false;
+	}
+	return true;
+}
+
+struct CompactResult {
+	std::vector<std::uint64_t> footprints;
+	std::size_t states = 0;
+};
+
+// 完整枚举原型：紧凑状态、原地移动、无 TetrisNode 拷贝/optional。
+CompactResult compact_reachable(const TetrisMap& map, Piece piece) {
+	struct St {
+		std::int16_t x, y;
+		std::uint8_t rs, lr;
+	};
+	constexpr int kYOff = 3;
+	const int H = map.height;
+	const int vis_h = H + kYOff;
+	std::vector<std::uint8_t> vis(static_cast<std::size_t>(4 * 12 * vis_h), 0);
+	auto slot = [&](int rs, int x, int y) -> std::uint8_t& {
+		return vis[(static_cast<std::size_t>(rs) * 12 + (x + 2)) * vis_h + (y + kYOff)];
+	};
+	std::array<St, 8192> queue;
+	std::size_t head = 0, tail = 0;
+	CompactResult result;
+
+	auto push = [&](int rs, int x, int y, bool lr) {
+		if (x < -2 || x >= map.width || y < -kYOff || y >= H) return;
+		lr = (piece == Piece::T) && lr;   // 只有 T 的最后一步旋转会影响 T-Spin
+		const std::uint8_t bit = lr ? 2U : 1U;
+		auto& v = slot(rs, x, y);
+		if ((v & bit) != 0U || !compact_fits(map, piece, x, y, rs)) return;
+		v |= bit;
+		if (tail < queue.size()) queue[tail++] = St{ static_cast<std::int16_t>(x), static_cast<std::int16_t>(y),
+			static_cast<std::uint8_t>(rs), static_cast<std::uint8_t>(lr ? 1 : 0) };
+	};
+
+	const auto start = TetrisNode::spawn(piece, &map, 0);
+	push(0, start.x, start.y, false);
+	const int pidx = static_cast<int>(piece);
+	const bool is_i = piece == Piece::I;
+	while (head < tail) {
+		const St st = queue[head++];
+		++result.states;
+		if (compact_fits(map, piece, st.x, st.y - 1, st.rs)) {
+			push(st.rs, st.x, st.y - 1, false);
+		}
+		else {			std::array<int, 4> cells{};
+			const auto& pts = TetrisNode::rotateDatas[pidx][st.rs].points;
+			for (int i = 0; i < 4; ++i) cells[i] = (st.y + pts[i].y) * 10 + (st.x + pts[i].x);
+			result.footprints.push_back(pack_footprint(cells));
+		}
+		if (compact_fits(map, piece, st.x - 1, st.y, st.rs)) push(st.rs, st.x - 1, st.y, false);
+		if (compact_fits(map, piece, st.x + 1, st.y, st.rs)) push(st.rs, st.x + 1, st.y, false);
+		if (piece != Piece::O) {
+			for (int dir : { 1, -1 }) {
+				const int nr = (st.rs + dir) & 3;
+				const int krow = (dir == 1) ? st.rs : nr;
+				const auto& kicks = TetrisNode::kickDatas[is_i ? 1 : 0][(st.rs << 1) + (dir == 1 ? 1 : 0)];
+				if (compact_fits(map, piece, st.x, st.y, nr)) {
+					push(nr, st.x, st.y, true);
+					continue;
+				}
+				for (int k = 0; k < 4; ++k) {
+					const int nx = st.x + (dir == 1 ? kicks[k * 2] : -kicks[k * 2]);
+					const int ny = st.y + (dir == 1 ? kicks[k * 2 + 1] : -kicks[k * 2 + 1]);
+					if (compact_fits(map, piece, nx, ny, nr)) {
+						push(nr, nx, ny, true);
+						break;
+					}
+				}
+			}
+		}
+	}
+	std::sort(result.footprints.begin(), result.footprints.end());
+	result.footprints.erase(std::unique(result.footprints.begin(), result.footprints.end()), result.footprints.end());
+	return result;
+}
+
 std::uint64_t footprint_of_node(const TetrisNode& node) {
 	const auto& points = node.data(node.rs).points;
 	std::array<int, 4> cells{};
@@ -488,6 +573,31 @@ int main(int argc, char** argv) {
 			auto bfs = srs::enumerate(empty, piece);
 			utils::console("[empty] {} search={} srs={}\n", to_string(piece), ours.size(), bfs.size()).wait();
 		}
+	}
+
+	{
+		std::size_t only_naive = 0, only_compact = 0;
+		std::size_t states = 0;
+		double compact_us = 0.0;
+		std::size_t calls = 0;
+		for (const auto& sample : samples) {
+			for (int p = 0; p < 7; ++p) {
+				const Piece piece = static_cast<Piece>(p);
+				const auto t0 = std::chrono::steady_clock::now();
+				auto compact = compact_reachable(sample.map, piece);
+				const auto t1 = std::chrono::steady_clock::now();
+				compact_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+				states += compact.states;
+				++calls;
+				const auto naive = naive_reachable(sample.map, piece);
+				std::set<std::uint64_t> compact_set(compact.footprints.begin(), compact.footprints.end());
+				for (auto fp : naive) if (!compact_set.contains(fp)) ++only_naive;
+				for (auto fp : compact_set) if (!naive.contains(fp)) ++only_compact;
+			}
+		}
+		utils::console("[compact] only_naive={} only_compact={} avg={:.2f}us states/call={:.1f}\n",
+			only_naive, only_compact, compact_us / static_cast<double>(calls),
+			static_cast<double>(states) / static_cast<double>(calls)).wait();
 	}
 
 	// 第三种实现：直接用 TetrisNode 的 shift/rotate 做朴素 BFS，验证 Search 的完整性。

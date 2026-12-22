@@ -148,6 +148,29 @@ seed 2026 下攻击 78（原版 86），没有收益，未采用。
 **结论**：换 `filterLookUp` 为哈希表/ flat_map 不是有效优化；要接近完整集合，
 只能减少“中途高度”的状态数（混合剪枝），或直接接受 SRS BFS 的 4× 成本。
 
+### 5.1 紧凑状态原型（`[compact]`）
+
+为验证“状态表示”能省多少，benchmark 里另写了一个完整枚举原型：
+
+- 队列状态只有 `{int16 x, int16 y, uint8 rs, uint8 lr}`（8 字节），
+  不构造 `TetrisNode`、不用 `std::optional`、visited 用 `uint8` 位图；
+- 非 T 方块把 `lr` 归一化为 false（只有 T 的最后一转影响 T-Spin），
+  状态数从 1641 降到 1014；
+- 结果用 `vector<uint64_t>` 收集后 sort+unique，不在热路径上插 `std::set`。
+
+结果（45 盘面 × 7 方块）：
+
+```
+[compact] only_naive=2 only_compact=2 avg=43.0us states/call=1014
+[search-vs-naive] only_naive=528
+avg per: Search 5.2us, SRS 20.7us
+```
+
+- 完整紧凑枚举 **43 µs**，比完整 `Search` 的约 70 µs 快约 40%，但仍是快速
+  `Search`（5 µs）的 8×、SRS BFS（21 µs）的 2×。
+- 再加“开放区直接跳表面”可降到 **15 µs**，但漏 430 个落点——再次证明
+  省下来的时间就是“完整所必需的中途状态”，不能白拿。
+
 ## 6. 可吸纳的优化点（按收益排序）
 
 1. **压缩队列状态（收益最大）**：完整枚举的状态数是快速版的 13×，而队列里存的是完整
