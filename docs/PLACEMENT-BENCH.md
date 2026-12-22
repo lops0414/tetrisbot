@@ -205,16 +205,18 @@ bot_experiment --mode single --ms 60 --pieces 100 --seed 2000 --complete-depth 2
 
 ## 5.3 T-Spin `lastRotate` 回归
 
-单元测试 `test_tspin_lastrotate_regression` 用 6 个手工 T 槽 + Hard Drop Wiki 的
-DT/BT Cannon 标准槽位做回归：
+单元测试 `test_tspin_lastrotate_regression` 现在只保留**无满行**的 T2 槽，
+外加 Hard Drop Wiki 的 DT/BT Cannon 标准槽位：
 
 | 夹具 | 期望 |
 |---|---|
-| `T2-a/b/c` | T-Spin Double（clear=2，`lastRotate && spin`） |
-| `T3-a/b/c` | T-Spin Triple（clear=3） |
-| `mixed-DT-like` | 同一盘面同时存在 T2 + T3 落点 |
-| `BT-like` | mixed 盘面左右镜像 |
+| `T2-valid-a/b` | T-Spin Double（clear=2，`lastRotate && spin`），放置前无满行 |
 | `DT/BT Cannon` | Wiki 标准 DT 槽位及其镜像，至少存在一个 T2/T3 |
+
+之前用随机搜索生成的 `T2-a/b/c`、`T3-a/b/c`、`mixed`、`BT-like` 夹具里
+含有 `0b1111111111` 满行；这些行在 `attach` 前就已经满，`attach` 会先把它们
+清掉，`clear` 计数因此虚高，是**假阳性**。这些夹具已全部移除，并在每个用例
+放置前断言“不允许有满行”，避免再混进来。
 
 关键发现：快速 `Search` 曾在 mixed 盘面的同一个 `(x,y,rs)` 上给出
 `clear=3, spin=true, lastRotate=false`——位置到了，但最后一步不是旋转，

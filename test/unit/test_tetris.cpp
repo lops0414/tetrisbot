@@ -505,6 +505,10 @@ void test_terrain_suite() {
 			map.set_row(top - y, static_cast<std::uint64_t>(t.rows[y]));
 		}
 		map.update();
+		for (int y = 0; y < map.height; ++y) {
+			const std::string msg = std::format("{} 放置前不应有满行 y={}", t.name, y);
+			aver::verify(map.row(y) != 0x3FFu, msg);
+		}
 		auto scan = [&](auto& nodes) {
 			std::pair<bool, bool> found{ false, false };
 			for (const auto& node : nodes) {
@@ -586,112 +590,31 @@ void test_tspin_lastrotate_regression() {
 	};
 	const std::vector<SlotCase> cases{
 		{
-			"T2-a",
+			"T2-valid-a",
 			{
-				0b1110001111,  // y6 顶
-				0b1111001111,  // y5
-				0b1110001111,  // y4
-				0b1111111110,  // y3
-				0b1111111111,  // y2
-				0b1111111100,  // y1
-				0b1000111111,  // y0 底
+				0b1111111100,  // y5 顶
+				0b1111111000,  // y4
+				0b1111111101,  // y3
+				0b1111110111,  // y2
+				0b1111011111,  // y1
+				0b1111110111,  // y0 底
 			},
-			4, 3, 0, 2
+			0, 3, 2, 2
 		},
 		{
-			"T2-b",
+			"T2-valid-b",
 			{
-				0b1111000011,  // y6 顶
-				0b1111001111,  // y5
-				0b1111000111,  // y4
-				0b1111111111,  // y3
-				0b0001111111,  // y2
-				0b1001111111,  // y1
-				0b1111100111,  // y0 底
+				0b1111101001,  // y6 顶
+				0b1111110001,  // y5
+				0b1111111011,  // y4
+				0b1101111111,  // y3
+				0b1101110111,  // y2
+				0b1011111101,  // y1
+				0b1111111001,  // y0 底
 			},
-			3, 3, 0, 2
+			1, 4, 2, 2
 		},
-		{
-			"T2-c",
-			{
-				0b1111100111,  // y6 顶
-				0b1111100001,  // y5
-				0b1111111111,  // y4
-				0b1111111111,  // y3
-				0b1111111001,  // y2
-				0b1110111111,  // y1
-				0b1001111111,  // y0 底
-			},
-			2, 4, 0, 2
-		},
-		{
-			"T3-a",
-			{
-				0b0001111111,  // y5 顶
-				0b0111111111,  // y4
-				0b1100011111,  // y3
-				0b1111111111,  // y2
-				0b1111111111,  // y1
-				0b1111100111,  // y0 底
-			},
-			8, 4, 3, 3
-		},
-		{
-			"T3-b",
-			{
-				0b1111100111,  // y4 顶
-				0b1111000111,  // y3
-				0b1111111111,  // y2
-				0b1111111111,  // y1
-				0b1111000011,  // y0 底
-			},
-			3, 2, 0, 3
-		},
-		{
-			"T3-c",
-			{
-				0b1110011111,  // y7 顶
-				0b1100011111,  // y6
-				0b1111111100,  // y5
-				0b1111111111,  // y4
-				0b1111111111,  // y3
-				0b1100011111,  // y2
-				0b1100111111,  // y1
-				0b1111111100,  // y0 底
-			},
-			5, 5, 0, 3
-		},
-		{
-			"mixed-DT-like-T2",
-			{
-				0b1111110011,  // y8 顶
-				0b1111100001,  // y7
-				0b1111110111,  // y6
-				0b1001111111,  // y5
-				0b1111011111,  // y4
-				0b1111111111,  // y3
-				0b1000011111,  // y2
-				0b1111111111,  // y1
-				0b1000011111,  // y0 底
-			},
-			2, 6, 0, 2
-		},
-		{
-			"mixed-DT-like-T3",
-			{
-				0b1111110011,  // y8 顶
-				0b1111100001,  // y7
-				0b1111110111,  // y6
-				0b1001111111,  // y5
-				0b1111011111,  // y4
-				0b1111111111,  // y3
-				0b1000011111,  // y2
-				0b1111111111,  // y1
-				0b1000011111,  // y0 底
-			},
-			2, 6, 3, 3
-		},
-	};;
+	};;;
 
 	for (const auto& c : cases) {
 		TetrisMap map(10, 40);
@@ -700,6 +623,10 @@ void test_tspin_lastrotate_regression() {
 			map.set_row(top - y, static_cast<std::uint64_t>(c.rows[y]));
 		}
 		map.update();
+		for (int y = 0; y < map.height; ++y) {
+			const std::string msg = std::format("{} 放置前不应有满行 y={}", c.name, y);
+			aver::verify(map.row(y) != 0x3FFu, msg);
+		}
 
 		struct Inspection {
 			bool present = false;
@@ -735,45 +662,6 @@ void test_tspin_lastrotate_regression() {
 		// 快速 Search 已知会漏部分中途旋转落点：允许缺席，但如果出现就必须标记正确。
 		const std::string msg_fast = std::format("{} 快速枚举给错了 T-Spin 标记", c.name);
 		aver::verify(!fast_result.present || fast_result.correct, msg_fast);
-	}
-	// BT-like：混合槽位左右镜像，验证 lastRotate 在另一侧同样有效。
-	{
-		const std::array<int, 9> rows{
-			0b1111110011,  // y8 顶
-			0b1111100001,  // y7
-			0b1111110111,  // y6
-			0b1001111111,  // y5
-			0b1111011111,  // y4
-			0b1111111111,  // y3
-			0b1000011111,  // y2
-			0b1111111111,  // y1
-			0b1000011111,  // y0 底
-		};
-		TetrisMap map(10, 40);
-		const int top = static_cast<int>(rows.size()) - 1;
-		for (int y = 0; y < static_cast<int>(rows.size()); ++y) {
-			int rev = 0;
-			for (int x = 0; x < 10; ++x) {
-				if ((rows[y] >> x) & 1) rev |= 1 << (9 - x);
-			}
-			map.set_row(top - y, static_cast<std::uint64_t>(rev));
-		}
-		map.update();
-		const auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
-		auto fast_vec = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-		auto has = [&](auto& nodes) {
-			bool c2 = false, c3 = false;
-			for (const auto& node : nodes) {
-				TetrisMap copy = map;
-				TetrisNode placed = node;
-				const auto clear = placed.attach(copy);
-				if (node.lastRotate && node.spin && clear == 2) c2 = true;
-				if (node.lastRotate && node.spin && clear == 3) c3 = true;
-			}
-			return c2 && c3;
-		};
-		aver::verify(has(complete), "BT-like 镜像盘面缺少 T2/T3");
-		aver::verify(has(fast_vec), "BT-like 镜像盘面快速枚举缺少 T2/T3");
 	}
 
 }
