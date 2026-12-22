@@ -45,3 +45,8 @@ tetris_console_ansi_test.txt
 /diag/
 __pycache__/
 *.pyc
+
+runs/
+*.nnue
+*.pt
+gen*.bin

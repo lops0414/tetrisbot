@@ -1676,6 +1676,7 @@ public:
 		b2b_ = st.b2b;
 		combo_ = st.combo;
 		mcmb_ = (std::max)(mcmb_, static_cast<std::size_t>(st.combo));
+		max_attack_ = (std::max)(max_attack_, static_cast<std::size_t>(st.attack));
 		++pieces_;
 		check_top_out();
 		if (top_out_ && rose) {
@@ -1711,6 +1712,17 @@ public:
 	[[nodiscard]] int pending_garbage() const noexcept { return up_att_; }
 	[[nodiscard]] int max_height() const noexcept {
 		return *std::max_element(board_.heights.begin(), board_.heights.end());
+	}
+	[[nodiscard]] int holes() const noexcept {
+		int holes = 0;
+		for (int x = 0; x < 10; ++x) {
+			bool seen = false;
+			for (int y = 39; y >= 0; --y) {
+				if ((map_.data[x] >> y) & 1ULL) seen = true;
+				else if (seen) ++holes;
+			}
+		}
+		return holes;
 	}
 	[[nodiscard]] bool died_from_garbage() const noexcept { return dead_from_rise_; }
 
@@ -1769,6 +1781,8 @@ public:
 	[[nodiscard]] std::size_t pc_count() const noexcept { return pc_count_; }
 	[[nodiscard]] std::size_t b2b_hits() const noexcept { return b2b_hits_; }
 	[[nodiscard]] std::size_t max_combo() const noexcept { return mcmb_; }
+	[[nodiscard]] std::size_t max_attack() const noexcept { return max_attack_; }
+	[[nodiscard]] double cancel_rate() const noexcept { return total_attack_ ? double(total_canceled_) / double(total_attack_) : 0.0; }
 	[[nodiscard]] std::size_t net() const noexcept { return total_sent_ + total_canceled_; }
 	[[nodiscard]] double app() const noexcept { return pieces_ ? double(total_attack_) / double(pieces_) : 0.0; }
 	[[nodiscard]] double b2b_pct() const noexcept { return total_attack_ ? 100.0 * double(b2b_hits_) / double(total_attack_) : 0.0; }
@@ -1777,6 +1791,29 @@ public:
 		std::string out = "|";
 		for (int x = 0; x < 10; ++x) out += ((map_.row(row) >> x) & 1ULL) ? "[]" : " .";
 		return out + '|';
+	}
+
+	struct SampleSnap {
+		std::uint16_t rows[20]{};
+		std::uint8_t cur = 0, hold = 7, nq[5]{}, b2b = 0, cmb = 0, pend = 0, mh = 0, meta = 0;
+		float mcts_v = 0.0f, pol = 0.0f;
+	};
+
+	[[nodiscard]] SampleSnap make_snap(float mcts_v, float pol) const noexcept {
+		SampleSnap s{};
+		for (int y = 0; y < 20; ++y) s.rows[y] = static_cast<std::uint16_t>(map_.row(y) & 0x3FFu);
+		s.cur = nnue_piece(cur_);
+		s.hold = nnue_piece(hold_);
+		const auto nq = nnue_next();
+		std::memcpy(s.nq, nq.data(), 5);
+		s.b2b = b2b_ ? 1 : 0;
+		s.cmb = static_cast<std::uint8_t>((std::min)(15, combo_));
+		s.pend = static_cast<std::uint8_t>((std::min)(31, up_att_));
+		s.mh = static_cast<std::uint8_t>((std::min)(20, max_height()));
+		s.meta = nnue_meta_;
+		s.mcts_v = mcts_v;
+		s.pol = pol;
+		return s;
 	}
 
 	[[nodiscard]] double acc_base() const noexcept { return acc_eval_ / 100.0; }
@@ -1975,7 +2012,7 @@ private:
 	double acc_eval_ = 0.0;
 	std::size_t pieces_ = 0, lines_ = 0;
 	std::size_t total_attack_ = 0, total_sent_ = 0, total_canceled_ = 0;
-	std::size_t t1_ = 0, t2_ = 0, t3_ = 0, t_mini_ = 0, tetrises_ = 0, pc_count_ = 0, b2b_hits_ = 0, mcmb_ = 0;
+	std::size_t t1_ = 0, t2_ = 0, t3_ = 0, t_mini_ = 0, tetrises_ = 0, pc_count_ = 0, b2b_hits_ = 0, mcmb_ = 0, max_attack_ = 0;
 };
 
 }  // namespace pw

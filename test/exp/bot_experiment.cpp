@@ -46,6 +46,8 @@ struct Options {
 	int expand_depth = 0;
 	int expand_samples = 3;
 	bool no_hold = false;
+	int eval_games = 0;
+	int eval_budget = 400;
 };
 
 Options parse(int argc, char** argv) {
@@ -76,6 +78,8 @@ Options parse(int argc, char** argv) {
 		else if (k == "--expand-depth") o.expand_depth = std::stoi(next());
 		else if (k == "--expand-samples") o.expand_samples = std::stoi(next());
 		else if (k == "--no-hold") o.no_hold = true;
+		else if (k == "--eval-games") o.eval_games = std::stoi(next());
+		else if (k == "--eval-budget") o.eval_budget = std::stoi(next());
 		else utils::console("unknown option: {}\n", k);
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
@@ -352,37 +356,103 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 		utils::console("gen-data open failed: {} ", o.gen_data);
 		return 1;
 	}
-	TreeContext tree;
+	struct StepRec {
+		std::vector<pw::TetrisEnv::SampleSnap> cands;
+		std::size_t chosen = 0;
+		float reward = 0.0f;
+	};
 	std::uint32_t gid = 0;
-	std::mt19937 rng(o.seed);
-	for (int g = 0; g < o.games; ++g) {
-		std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
-		std::shuffle(bag.begin(), bag.end(), rng);
-		std::vector<Piece> known(bag.begin(), bag.end());
-		const Piece cur = known.front();
-		known.erase(known.begin());
-		TetrisMap map(10, 40);
-		pw::TetrisEnv env(map, cur, Piece::None, true, known, 0, 0, 0, 0, o.seed + g);
+	auto flush_episode = [&](const std::vector<StepRec>& traj, float terminal) {
+		float G = terminal;
+		for (int t = static_cast<int>(traj.size()) - 1; t >= 0; --t) {
+			G = traj[t].reward + 0.92f * G;
+			const float real_v = std::clamp(G / 6.0f, -5.0f, 5.0f);
+			const auto& cs = traj[t].cands;
+			if (cs.size() < 2) continue;
+			const float chosen = cs[traj[t].chosen].mcts_v;
+			++gid;
+			for (const auto& sn : cs) {
+				const float anchored = real_v + (sn.mcts_v - chosen);
+				const float vt = std::clamp(0.5f * anchored + 0.5f * sn.mcts_v, -5.0f, 5.0f);
+				writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, sn.pol, gid);
+			}
+		}
+	};
+	auto record_step = [&](TreeContext& tree, pw::TetrisEnv& env, std::vector<StepRec>& traj) -> int {
 		TreeContext::Config cfg{};
 		cfg.budget = static_cast<std::size_t>(o.a_budget);
-		cfg.seed = o.seed + g;
-		for (int step = 0; step < o.pieces && !env.is_terminal(); ++step) {
-			auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
-				std::chrono::steady_clock::now() + std::chrono::hours(1));
-			if (!result.found || result.roots.empty()) break;
-			std::size_t visits = 0;
-			for (const auto& st : result.roots) visits += st.visits;
-			if (visits == 0) break;
-			++gid;
+		cfg.seed = o.seed + gid;
+		auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::hours(1));
+		if (!result.found || result.roots.empty()) return 0;
+		std::size_t sv = 0;
+		for (const auto& st : result.roots) sv += st.visits;
+		StepRec rec{};
+		if (result.roots.size() >= 2 && sv) {
 			const double base = env.acc_base();
-			const std::size_t n = (std::min)(std::size_t(16), result.roots.size());
-			for (std::size_t k = 0; k < n; ++k) {
+			const std::size_t K = (std::min)(std::size_t(16), result.roots.size());
+			for (std::size_t k = 0; k < K; ++k) {
 				auto copy = env;
 				copy.step(result.roots[k].action);
-				copy.export_sample(writer, static_cast<float>((result.roots[k].ci.mean - base) / 10.0),
-					static_cast<float>(result.roots[k].visits) / static_cast<float>(visits), gid);
+				if (result.roots[k].action == result.best) rec.chosen = k;
+				const float mv = static_cast<float>(std::clamp((result.roots[k].ci.mean - base) / 10.0, -5.0, 5.0));
+				rec.cands.push_back(copy.make_snap(mv, static_cast<float>(result.roots[k].visits) / static_cast<float>(sv)));
 			}
-			env.step(result.best);
+		}
+		const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits();
+		const int sent = env.step_and_get_sent(result.best);
+		rec.reward = static_cast<float>(env.total_sent() - pre_sent)
+			+ 0.85f * static_cast<float>(env.total_canceled() - pre_can)
+			+ (env.b2b_hits() > pre_b2b ? 0.35f : 0.0f);
+		traj.push_back(std::move(rec));
+		return sent;
+	};
+	auto make_known = [&](std::mt19937& rng) {
+		std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+		std::shuffle(bag.begin(), bag.end(), rng);
+		return std::vector<Piece>(bag.begin(), bag.end());
+	};
+	for (int g = 0; g < o.games; ++g) {
+		std::mt19937 rng(static_cast<unsigned>(o.seed + g));
+		const int mode = g % 3;
+		if (mode == 1) {
+			auto k1 = make_known(rng), k2 = k1;
+			const Piece c1 = k1.front(); k1.erase(k1.begin());
+			const Piece c2 = k2.front(); k2.erase(k2.begin());
+			TetrisMap m1(10, 40), m2(10, 40);
+			pw::TetrisEnv p1(m1, c1, Piece::None, true, k1, 0, 0, 0, 0, o.seed + g, nn);
+			pw::TetrisEnv p2(m2, c2, Piece::None, true, k2, 0, 0, 0, 0, o.seed + g + 1, nn);
+			TreeContext t1, t2;
+			std::vector<StepRec> tr1, tr2;
+			for (int s = 0; s < o.pieces && !p1.is_terminal() && !p2.is_terminal(); ++s) {
+				const int s1 = record_step(t1, p1, tr1), s2 = record_step(t2, p2, tr2);
+				if (s1 > 0) p2.receive_garbage(s1);
+				if (s2 > 0) p1.receive_garbage(s2);
+			}
+			const float b1 = p1.is_terminal() ? -10.0f : (p2.is_terminal() ? 8.0f : (p1.net() >= p2.net() ? 2.0f : -2.0f));
+			const float b2 = p2.is_terminal() ? -10.0f : (p1.is_terminal() ? 8.0f : (p2.net() >= p1.net() ? 2.0f : -2.0f));
+			flush_episode(tr1, b1); flush_episode(tr2, b2);
+		}
+		else {
+			TetrisMap map(10, 40);
+			if (mode == 2) {
+				for (int y = 0; y < 8; ++y) {
+					std::uint64_t row = 0;
+					for (int x = 0; x < 10; ++x) if ((rng() % 100) < 70) row |= 1ULL << x;
+					map.set_row(y, row);
+				}
+				map.update();
+			}
+			auto known = make_known(rng);
+			const Piece cur = known.front(); known.erase(known.begin());
+			pw::TetrisEnv env(map, cur, Piece::None, true, known, 0, 0, 0, 0, o.seed + g, nn);
+			TreeContext tree;
+			std::vector<StepRec> traj;
+			for (int s = 0; s < o.pieces && !env.is_terminal(); ++s) {
+				const int sent = record_step(tree, env, traj);
+				if (mode == 2 && sent > 0 && !env.is_terminal()) env.receive_garbage(sent);
+			}
+			flush_episode(traj, env.is_terminal() ? -10.0f : 1.0f);
 		}
 	}
 	const auto total = writer.close_writer();
@@ -394,6 +464,46 @@ std::vector<Piece> make_bag(std::mt19937& rng) {
 	std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
 	std::shuffle(bag.begin(), bag.end(), rng);
 	return std::vector<Piece>(bag.begin(), bag.end());
+}
+
+int run_eval(const Options& o, const NNUEEngine* nn) {
+	double sum_app = 0, sum_b2b = 0, sum_t2 = 0, sum_t3 = 0, sum_combo = 0, sum_pc = 0, sum_holes = 0, sum_mh = 0, sum_burst = 0, sum_cancel = 0;
+	int survived = 0;
+	for (int g = 0; g < o.eval_games; ++g) {
+		std::mt19937 rng(static_cast<unsigned>(o.seed + g));
+		auto bag = make_bag(rng);
+		const Piece cur = bag.front();
+		bag.erase(bag.begin());
+		TetrisMap map(10, 40);
+		pw::TetrisEnv env(map, cur, Piece::None, true, bag, 0, 0, 0, 0, o.seed + g, nn);
+		TreeContext tree;
+		TreeContext::Config cfg{};
+		cfg.budget = static_cast<std::size_t>(o.eval_budget);
+		cfg.seed = o.seed + g;
+		while (!env.is_terminal() && env.pieces() < 300) {
+			auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+				std::chrono::steady_clock::now() + std::chrono::hours(1));
+			if (!result.found) break;
+			env.step(result.best);
+		}
+		const double app = env.app();
+		const double b2b = env.b2b_pct();
+		const double t2 = env.pieces() ? 100.0 * double(env.t2()) / double(env.pieces()) : 0.0;
+		const double t3 = env.pieces() ? 100.0 * double(env.t3()) / double(env.pieces()) : 0.0;
+		sum_app += app; sum_b2b += b2b; sum_t2 += t2; sum_t3 += t3;
+		sum_combo += double(env.max_combo()); sum_pc += double(env.pc_count());
+		sum_holes += double(env.holes()); sum_mh += double(env.max_height());
+		sum_burst += double(env.max_attack()); sum_cancel += env.cancel_rate();
+		if (!env.is_terminal()) ++survived;
+		utils::console("EVAL game={} pcs={} atk={} sent={} app={:.4f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} t4={} pc={} combo={} burst={} cancel={:.3f} holes={} mh={} dead={} ",
+			g, env.pieces(), env.total_attack(), env.total_sent(), app, b2b, t2, t3,
+			env.tetrises(), env.pc_count(), env.max_combo(), env.max_attack(), env.cancel_rate(), env.holes(), env.max_height(), env.is_terminal() ? 1 : 0);
+	}
+	const double n = (std::max)(1, o.eval_games);
+	utils::console("EVAL_SUMMARY games={} app={:.4f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} combo={:.2f} pc={:.2f} burst={:.2f} cancel={:.3f} holes={:.2f} mh={:.2f} survival={:.3f} ",
+		o.eval_games, sum_app / n, sum_b2b / n, sum_t2 / n, sum_t3 / n,
+		sum_combo / n, sum_pc / n, sum_burst / n, sum_cancel / n, sum_holes / n, sum_mh / n, double(survived) / n);
+	return 0;
 }
 
 int run_stage6a(const Options& o, const NNUEEngine* nn) {
@@ -552,6 +662,7 @@ int main(int argc, char** argv) {
 			utils::console("nnue load failed: {} ", o.nnue_path);
 		}
 	}
+	if (o.eval_games > 0) return run_eval(o, nn);
 	if (o.expand_depth > 0) return run_expand(o);
 	if (o.stage == "6a") { ref_stage6a(); return 0; }
 	if (o.stage == "6b") { ref_stage6b(); return 0; }
