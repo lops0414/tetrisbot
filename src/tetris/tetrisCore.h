@@ -1565,6 +1565,21 @@ public:
 				add_for(hold_, true);
 			}
 		}
+		// 参考 TetrisVersusEnv：动作多时只保留 top-11 启发式候选 + 最多 4 个 spin。
+		if (out.size() > 14) {
+			std::vector<Action> spins, normal;
+			for (const auto& a : out) {
+				((a.land.lastRotate && a.land.spin) ? spins : normal).push_back(a);
+			}
+			if (normal.size() > 11) {
+				std::partial_sort(normal.begin(), normal.begin() + 11, normal.end(),
+					[&](const Action& a, const Action& b) { return quick_eval(a) > quick_eval(b); });
+				normal.resize(11);
+			}
+			out.clear();
+			out.insert(out.end(), spins.begin(), spins.end());
+			out.insert(out.end(), normal.begin(), normal.end());
+		}
 		g_legal_actions.fetch_add(out.size(), std::memory_order_relaxed);
 	}
 
