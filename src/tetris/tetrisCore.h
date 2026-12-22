@@ -2026,6 +2026,7 @@ public:
 		pw::TetrisEnv::Action best{};
 		std::vector<ActionStats> roots;
 		std::size_t sims = 0;
+		std::size_t expanded = 0;
 		std::size_t max_depth = 0;
 		std::size_t root_expanded = 0;
 	};
@@ -2059,6 +2060,7 @@ public:
 		std::size_t sum_visits = 0;
 		for (std::size_t w = 0; w < nw; ++w) {
 			result.max_depth = (std::max)(result.max_depth, workers_[w].max_depth);
+			result.expanded += workers_[w].used;
 			result.root_expanded = (std::max)(result.root_expanded, workers_[w].root_expanded);
 			for (const auto& st : workers_[w].stats) {
 				sum_visits += st.visits;
@@ -2357,7 +2359,7 @@ private:
 	bool best_is_hold_ = false;
 	std::vector<std::pair<TetrisNode, bool>> root_actions_;
 	std::string search_info_;
-	std::size_t search_sims_ = 0;
+	std::size_t search_sims_ = 0, search_expanded_ = 0;
 	std::size_t search_root_ = 0;
 	int search_depth_ = 0;
 
@@ -2524,14 +2526,16 @@ public:
 			}
 		}
 		search_sims_ = result.sims;
+		search_expanded_ = result.expanded;
 		search_root_ = result.root_expanded;
 		search_depth_ = static_cast<int>(result.max_depth);
-		search_info_ = std::format("hbts sims={} root={} depth={} t={}ms",
-			result.sims, result.root_expanded, result.max_depth, elapsed);
+		search_info_ = std::format("hbts sims={} expanded={} root={} depth={} t={}ms",
+			result.sims, result.expanded, result.root_expanded, result.max_depth, elapsed);
 	}
 
 	[[nodiscard]] std::size_t last_root_actions() const noexcept { return root_actions_.size(); }
 	[[nodiscard]] std::size_t last_sims() const noexcept { return search_sims_; }
+	[[nodiscard]] std::size_t last_expanded() const noexcept { return search_expanded_; }
 
 	std::optional<std::vector<Oper>> suggest(const GameState& state, OutInfo& out_info) {
 		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
@@ -2550,7 +2554,7 @@ public:
 		}
 		if (!best_node) {
 			landpoint = std::nullopt;
-			nodeCounts = search_sims_;
+			nodeCounts = search_expanded_;
 			info = search_info_;
 			return std::nullopt;
 		}
@@ -2574,7 +2578,7 @@ public:
 			}
 		}
 
-		nodeCounts = search_sims_;
+		nodeCounts = search_expanded_;
 		info = search_info_;
 		return path;
 	}
