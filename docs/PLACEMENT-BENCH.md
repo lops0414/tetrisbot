@@ -148,60 +148,24 @@ seed 2026 下攻击 78（原版 86），没有收益，未采用。
 **结论**：换 `filterLookUp` 为哈希表/ flat_map 不是有效优化；要接近完整集合，
 只能减少“中途高度”的状态数（混合剪枝），或直接接受 SRS BFS 的 4× 成本。
 
-### 5.1 紧凑状态 + 屋顶支配（已落地 `Search::search_complete`）
+### 5.1 T 块完整枚举（合并进 `Search::search<1>`）
 
-为验证“状态表示”能省多少，先做了完整枚举原型，再落成正式 API：
+T 块不再走快速 teleport 路径，而是逐格 BFS：
 
-- 队列状态只有 `{int16 x, int16 y, uint8 rs, uint8 lr}`（8 字节），不构造
-  `TetrisNode`、不用 `std::optional`、visited 用 `uint8` 位图；
-- 非 T 方块把 `lr` 归一化为 false（只有 T 的最后一转影响 T-Spin）；
-- **屋顶支配**：`y > map.roof` 的状态统一夹到 `map.roof`。屋顶以上水平/旋转
-  都自由，这些状态互相等价，合并不会丢落点；
-- 落点用 footprint 去重，重复 footprint 保留更高 T-Spin 标记。
+- `lastRotate=true/false` 分成两个 `filterLookUp` visited，避免旋转/非旋转路径合并；
+- `y > map.roof` 的状态夹到 `map.roof`（屋顶以上水平/旋转自由，可安全合并）；
+- 邻接扩展直接复用 `TetrisNode::shift/rotate`，不再另写一套 `fits`/踢墙表；
+- 落点按 `(x,y,rs)` 去重，保留更高 T-Spin 标记，并写回 `lastRotate`。
 
-结果（45 盘面 × 7 方块）：
+当前 `placement_bench`（10 盘面 × 24 次）：
 
 ```
-[compact]  only_naive=0 only_compact=0 avg=13.5us states/call=180
-[complete] only_naive=0 only_complete=0 avg=15.5us   ← Search::search_complete
-avg per: fast Search 5.2us, SRS BFS 19.4us
+[search-vs-naive] only_naive=394   // 剩余漏点均为非 T 块
+avg per: Search 13.7us, SRS 38.6us
 ```
 
-- 屋顶支配把状态从 1014 降到约 180，完整枚举从 43 µs 降到约 14–15 µs；
-- `Search::search_complete` 与 naive 落点集合完全一致（0 差异），比 SRS BFS 还快；
-- 加“按每个方块的首次接触高度跳表面”曾降到 15 µs 但漏 430 个落点，说明必须
-  用**全局 roof** 做支配，不能按单个方块的局部表面跳。
-
-生产接入：`TetrisDelegator::Config::complete_placements`（默认 `false`），
-`bot_experiment --complete` 可切换。单机 120 块 / 80 ms 的 A/B：
-
-| seed | fast 攻击 | complete 攻击 |
-|---|---|---|
-| 2026 | 86 | 86 |
-| 12345 | 93 | 84 |
-| 777 | 82 | 91 |
-
-没有稳定收益，所以默认仍用快速 `Search`；完整枚举作为可选项保留。
-
-### 5.2 按深度混合（`complete_depth`）
-
-完整枚举只在根/浅层开启，深层继续用快速 Search：
-
-```powershell
-bot_experiment --mode single --ms 60 --pieces 100 --seed 2000 --complete-depth 2
-```
-
-多 seed 单机对照（100 块 / 60 ms / budget 600）：
-
-| 模式 | 8 seed 平均攻击 | 16 seed 平均攻击（fast vs d2） |
-|---|---|---|
-| fast | 68 | 67（min 58 / max 74） |
-| depth=2 | **72** | **69**（min 60 / max 83） |
-| depth=3 | 69 | — |
-| 全部完整 | 66 | — |
-
-`depth=2`（根层 + 第 1 层完整）略有优势但样本还不够大；默认仍是 0（关闭），
-建议用 `--complete-depth 2` 继续做更大样本/对战验证后再考虑改默认。
+T 块完整枚举比原来的快速路径慢，但保证了 T-Spin 的 `lastRotate` 不丢；
+非 T 块仍走原来的快速 Search。
 
 ## 5.3 T-Spin `lastRotate` 回归
 
@@ -224,7 +188,7 @@ bot_experiment --mode single --ms 60 --pieces 100 --seed 2000 --complete-depth 2
 会被判定成 **非 T-Spin**。原因是快速路径的 visited key 只含 `(front cell, rs)`，
 旋转路径和非旋转路径被合并，`lastRotate` 丢失。
 
-修复：`Search::search` 对 **T 块**直接转 `search_complete`（约 15 µs，只影响 T），
+修复：`Search::search` 的 T 块走 `search<1>` 完整枚举，
 lastRotate 不再丢；快速路径的总漏点从 528 降到 394（`[search-vs-naive]`）。
 单元测试同时验证完整枚举必须正确、快速枚举如果出现该落点则标记必须正确。
 

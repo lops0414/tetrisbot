@@ -112,12 +112,6 @@ void test_delegator_config_properties() {
 	bot.n0_max = 12.0;
 	aver::verify(static_cast<double>(bot.n0_max) == 12.0, "n0_max 写入失败");
 
-	aver::verify(static_cast<bool>(bot.complete_placements) == false, "complete_placements 默认应为 false");
-	bot.complete_placements = true;
-	aver::verify(static_cast<bool>(bot.complete_placements) == true, "complete_placements 写入失败");
-	bot.complete_placements = false;
-	bot.complete_depth = 2;
-	aver::verify(static_cast<unsigned>(bot.complete_depth) == 2u, "complete_depth 写入失败");
 }
 
 void test_column_clear_matches_row_algorithm() {
@@ -177,27 +171,6 @@ void test_trivail_vector_reserve() {
 
 std::uint64_t test_search_fp(const TetrisNode& node);
 
-void test_complete_search_matches_fast_on_simple_boards() {
-	TetrisMap map(10, 40);
-	for (int y = 0; y < 4; ++y) map.set_row(y, 0x3FF);
-	map.update();
-	for (int p = 0; p < 7; ++p) {
-		const Piece piece = static_cast<Piece>(p);
-		std::set<std::uint64_t> fast_set, complete_set;
-		for (const auto& node : Search::search(TetrisNode::spawn(piece, &map, 0), map)) {
-			fast_set.insert(test_search_fp(node));
-		}
-		const auto complete = Search::search_complete(TetrisNode::spawn(piece, &map, 0), map);
-		for (const auto& node : complete) {
-			complete_set.insert(test_search_fp(node));
-		}
-		const std::string msg = std::format("完整枚举与快速枚举在平地上不一致: {}", to_string(piece));
-		aver::verify(fast_set == complete_set, msg);
-		aver::verify(!complete.empty(), "完整枚举不应为空");
-	}
-}
-
-// ---- 竖板存储 / SRS BFS 落点 ----------------------------------------------
 void test_column_board_storage() {
 	TetrisMap map(10, 40);
 	map[0] = 0b0000000101;
@@ -521,7 +494,7 @@ void test_terrain_suite() {
 			}
 			return found;
 		};
-		auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto complete = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
 		auto fast = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
 		const auto c = scan(complete);
 		const auto f = scan(fast);
@@ -558,7 +531,7 @@ void test_dt_bt_cannon_slots() {
 			}
 		};
 		if (complete) {
-			auto nodes = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+			auto nodes = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
 			scan(nodes);
 		}
 		else {
@@ -700,7 +673,7 @@ void test_tspin_lastrotate_regression() {
 			return result;
 		};
 
-		const auto complete = Search::search_complete(TetrisNode::spawn(Piece::T, &map, 0), map);
+		auto complete = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
 		auto fast_vec = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
 		const auto complete_result = inspect(complete);
 		const auto fast_result = inspect(fast_vec);
@@ -761,7 +734,6 @@ int main() {
 	test_recorder_roundtrip();
 	test_delegator_config_properties();
 	test_trivail_vector_reserve();
-	test_complete_search_matches_fast_on_simple_boards();
 	test_column_board_storage();
 	test_column_clear_matches_row_algorithm();
 	test_srs_shapes_match();

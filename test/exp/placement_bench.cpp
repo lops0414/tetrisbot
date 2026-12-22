@@ -603,28 +603,7 @@ int main(int argc, char** argv) {
 			static_cast<double>(states) / static_cast<double>(calls)).wait();
 	}
 
-	{
-		std::size_t only_naive = 0, only_complete = 0;
-		double complete_us = 0.0;
-		std::size_t calls = 0;
-		for (const auto& sample : samples) {
-			for (int p = 0; p < 7; ++p) {
-				const Piece piece = static_cast<Piece>(p);
-				const auto t0 = std::chrono::steady_clock::now();
-				auto complete = Search::search_complete(TetrisNode::spawn(piece, &sample.map, 0), sample.map);
-				const auto t1 = std::chrono::steady_clock::now();
-				complete_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
-				++calls;
-				std::set<std::uint64_t> complete_set;
-				for (const auto& n : complete) complete_set.insert(footprint_of_node(n));
-				const auto naive = naive_reachable(sample.map, piece);
-				for (auto fp : naive) if (!complete_set.contains(fp)) ++only_naive;
-				for (auto fp : complete_set) if (!naive.contains(fp)) ++only_complete;
-			}
-		}
-		utils::console("[complete] only_naive={} only_complete={} avg={:.2f}us\n",
-			only_naive, only_complete, complete_us / static_cast<double>(calls)).wait();
-	}
+
 
 	// 第三种实现：直接用 TetrisNode 的 shift/rotate 做朴素 BFS，验证 Search 的完整性。
 	{

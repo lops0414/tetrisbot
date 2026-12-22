@@ -222,8 +222,6 @@ SRS BFS 约 **20–33 µs/次**（慢约 4×）。踢墙表（64/64）和实际�
 | `search_seed` | `20250501` | 搜索随机种子 |
 | `pw_coef` | `2.4` | Progressive Widening 系数 |
 | `n0_max` | `8.0` | 子节点先验强度上限 |
-| `complete_placements` | `false` | 所有层使用完整落点枚举（约 15 µs） |
-| `complete_depth` | `0` | 仅前 N 层用完整枚举（0 关闭；根层=1） |
 
 `run(state, limitTime)` 同时受 `limitTime` 截止时间约束；预算跑不完时返回当前最优根动作。
 旧的 `beam_width` / `mc_width` / `use_static` / `board_weights` 等接口已随旧树删除，

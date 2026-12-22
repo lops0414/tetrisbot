@@ -53,17 +53,51 @@ export struct Search {
 	template<std::size_t index = 0, class Container = trivail_vector<TetrisNode>>
 	static Container search(const TetrisNode& first, const TetrisMap& map) {
 		if constexpr (index == 0) {
-			if (first.type == Piece::T) {
-				// T 的 lastRotate 决定 T-Spin，快速路径的去重会丢这个状态；
-				// 直接走完整枚举（约 15us，只影响 T 块）。
-				Container result{};
-				for (auto& node : Search::search_complete(first, map)) {
-					result.push_back(node);
-				}
-				return result;
-			}
+			if (first.type == Piece::T)
+				return Search::search<1, Container>(first, map);
 			else if (first.type == Piece::I || first.type == Piece::Z || first.type == Piece::S)
 				return Search::search<2, Container>(first, map);
+		}
+
+		if constexpr (index == 1) {
+			// T 块：逐格 BFS，lr 分开 visited；屋顶以上状态夹到 roof。
+			Container queue{}, result{};
+			queue.reserve(256);
+			result.reserve(64);
+			filterLookUp<TetrisNodeMoveEx> normal(map), rotated(map);
+			auto push = [&](TetrisNode node, bool lr) {
+				node.lastRotate = lr;
+				if (node.y > map.roof) node.y = map.roof;
+				auto& visited = lr ? rotated : normal;
+				if (visited.contain(node)) return;
+				visited.set(node, 0, 0, false);
+				queue.push_back(node);
+			};
+			auto add_land = [&](TetrisNode node) {
+				node.corner3<true>(map);
+				node.getTSpinType();
+				for (auto& old : result) {
+					if (old.x == node.x && old.y == node.y && old.rs == node.rs) {
+						if (static_cast<int>(node.typeTSpin) > static_cast<int>(old.typeTSpin))
+							old = node;
+						return;
+					}
+				}
+				result.push_back(node);
+			};
+			push(first, false);
+			for (std::size_t i = 0; i < queue.size(); ++i) {
+				auto cur = queue[i];
+				if (auto next = TetrisNode::shift(cur, map, 0, -1))
+					push(*next, false);
+				else
+					add_land(cur);
+				if (auto next = TetrisNode::shift(cur, map, -1, 0)) push(*next, false);
+				if (auto next = TetrisNode::shift(cur, map, 1, 0)) push(*next, false);
+				if (auto next = TetrisNode::rotate<true>(cur, map)) push(*next, true);
+				if (auto next = TetrisNode::rotate<false>(cur, map)) push(*next, true);
+			}
+			return result;
 		}
 
 		auto softDrop_disable = true, fixed = false, fastMode = true;
@@ -292,113 +326,6 @@ export struct Search {
 
 		return {};
 
-	}
-	// =========================================================================
-	//  完整落点枚举（紧凑状态 + 屋顶支配）
-	// =========================================================================
-	static std::vector<TetrisNode> search_complete(const TetrisNode& first, const TetrisMap& map) {
-		struct St {
-			std::int16_t x, y;
-			std::uint8_t rs, lr;
-		};
-		struct Landed {
-			std::uint64_t fp;
-			TetrisNode node;
-			int spin;
-		};
-		constexpr int kYOff = 3;
-		const int H = map.height;
-		const int vis_h = H + kYOff;
-		std::vector<std::uint8_t> vis(static_cast<std::size_t>(4 * 12 * vis_h), 0);
-		auto slot = [&](int rs, int x, int y) -> std::uint8_t& {
-			return vis[(static_cast<std::size_t>(rs) * 12 + (x + 2)) * vis_h + (y + kYOff)];
-		};
-		std::vector<St> queue;
-		queue.reserve(1024);
-		std::vector<Landed> landed;
-		landed.reserve(256);
-
-		auto fits = [&](int rs, int x, int y) {
-			const auto& pts = TetrisNode::rotateDatas[static_cast<int>(first.type)][rs].points;
-			for (const auto& p : pts) {
-				const int px = x + p.x, py = y + p.y;
-				if (px < 0 || px >= map.width || py < 0 || py >= map.height) return false;
-				if (((map.data[px] >> py) & 1ULL) != 0) return false;
-			}
-			return true;
-		};
-		auto push = [&](int rs, int x, int y, bool lr) {
-			if (y > map.roof) y = map.roof;
-			if (x < -2 || x >= map.width || y < -kYOff || y >= H) return;
-			lr = (first.type == Piece::T) && lr;
-			const std::uint8_t bit = lr ? 2U : 1U;
-			auto& v = slot(rs, x, y);
-			if ((v & bit) != 0U || !fits(rs, x, y)) return;
-			v |= bit;
-			queue.push_back(St{ static_cast<std::int16_t>(x), static_cast<std::int16_t>(y),
-				static_cast<std::uint8_t>(rs), static_cast<std::uint8_t>(lr ? 1 : 0) });
-		};
-
-		push(0, first.x, first.y, false);
-		const bool is_i = first.type == Piece::I;
-		for (std::size_t head = 0; head < queue.size(); ++head) {
-			const St st = queue[head];
-			if (fits(st.rs, st.x, st.y - 1)) {
-				push(st.rs, st.x, st.y - 1, false);
-			}
-			else {
-				const auto& pts = TetrisNode::rotateDatas[static_cast<int>(first.type)][st.rs].points;
-				std::array<int, 4> cells{};
-				for (int i = 0; i < 4; ++i) cells[i] = (st.y + pts[i].y) * 10 + (st.x + pts[i].x);
-				std::sort(cells.begin(), cells.end());
-				const std::uint64_t fp = static_cast<std::uint64_t>(cells[0])
-					| (static_cast<std::uint64_t>(cells[1]) << 10)
-					| (static_cast<std::uint64_t>(cells[2]) << 20)
-					| (static_cast<std::uint64_t>(cells[3]) << 30);
-				TetrisNode node(first.type, st.x, st.y, st.rs);
-				node.lastRotate = st.lr != 0;
-				node.corner3<true>(map);
-				node.getTSpinType();
-				const int spin = node.typeTSpin == TSpinType::TSpin ? 2
-					: (node.typeTSpin == TSpinType::TSpinMini ? 1 : 0);
-				bool merged = false;
-				for (auto& l : landed) {
-					if (l.fp == fp) {
-						if (spin > l.spin) {
-							l.spin = spin;
-							l.node = node;
-						}
-						merged = true;
-						break;
-					}
-				}
-				if (!merged) landed.push_back(Landed{ fp, node, spin });
-			}
-			if (fits(st.rs, st.x - 1, st.y)) push(st.rs, st.x - 1, st.y, false);
-			if (fits(st.rs, st.x + 1, st.y)) push(st.rs, st.x + 1, st.y, false);
-			if (first.type != Piece::O) {
-				for (int dir : { 1, -1 }) {
-					const int nr = (st.rs + dir) & 3;
-					if (fits(nr, st.x, st.y)) {
-						push(nr, st.x, st.y, true);
-						continue;
-					}
-					const auto& kicks = TetrisNode::kickDatas[is_i ? 1 : 0][(st.rs << 1) + (dir == 1 ? 1 : 0)];
-					for (int k = 0; k < 4; ++k) {
-						const int nx = st.x + kicks[k * 2];
-						const int ny = st.y + kicks[k * 2 + 1];
-						if (fits(nr, nx, ny)) {
-							push(nr, nx, ny, true);
-							break;
-						}
-					}
-				}
-			}
-		}
-		std::vector<TetrisNode> result;
-		result.reserve(landed.size());
-		for (auto& l : landed) result.push_back(l.node);
-		return result;
 	}
 };
 
@@ -1586,7 +1513,7 @@ public:
 
 	TetrisEnv(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
 		std::vector<Piece> known_next, int up_att, int b2b, int combo,
-		int dy_spawn, std::uint64_t seed, unsigned int complete_depth = 0)
+		int dy_spawn, std::uint64_t seed)
 		: map_(map),
 		board_(Board::from(map)),
 		cur_(cur),
@@ -1597,15 +1524,11 @@ public:
 		rng_(seed),
 		up_att_((std::max)(0, up_att)),
 		b2b_(b2b),
-		combo_(combo),
-		complete_depth_(complete_depth) {
+		combo_(combo) {
 		for (int i = 0; i < 5; ++i) {
 			ensure_queue();
 		}
 		check_top_out();
-		if (complete_depth_ > 0) {
-			build_root_actions();
-		}
 	}
 
 	[[nodiscard]] bool is_terminal() const noexcept { return top_out_; }
@@ -1617,10 +1540,6 @@ public:
 		if (top_out_) {
 			return;
 		}
-		if (pieces_ == 0 && root_actions_) {
-			out.insert(out.end(), root_actions_->begin(), root_actions_->end());
-			return;
-		}
 		auto add_for = [&](Piece p, bool use_hold) {
 			if (p == Piece::None) {
 				return;
@@ -1629,15 +1548,8 @@ public:
 			if (!first.check(map_)) {
 				return;
 			}
-			if (complete_depth_ > 0 && pieces_ < complete_depth_) {
-				for (auto& land : Search::search_complete(first, map_)) {
-					out.push_back(Action{ land, use_hold });
-				}
-			}
-			else {
-				for (auto& land : Search::search(first, map_)) {
-					out.push_back(Action{ land, use_hold });
-				}
+			for (auto& land : Search::search(first, map_)) {
+				out.push_back(Action{ land, use_hold });
 			}
 		};
 		add_for(cur_, false);
@@ -1849,25 +1761,6 @@ private:
 		return s;
 	}
 
-	void build_root_actions() {
-		auto actions = std::make_shared<std::vector<Action>>();
-		auto add_for = [&](Piece p, bool use_hold) {
-			if (p == Piece::None) return;
-			for (const auto& land : Search::search_complete(TetrisNode::spawn(p, &map_, dy_spawn_), map_)) {
-				actions->push_back(Action{ land, use_hold });
-			}
-		};
-		add_for(cur_, false);
-		if (can_hold_) {
-			if (hold_ == Piece::None) {
-				if (!queue_.empty() && queue_.front() != cur_) add_for(queue_.front(), true);
-			}
-			else if (hold_ != cur_) {
-				add_for(hold_, true);
-			}
-		}
-		root_actions_ = std::move(actions);
-	}
 
 	void ensure_queue() {
 		while (queue_.size() < 5) {
@@ -1985,9 +1878,7 @@ private:
 	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false;
 	int dy_spawn_ = 0;
 	std::vector<Piece> known_;
-	std::shared_ptr<const std::vector<Action>> root_actions_;
 	std::size_t known_i_ = 0;
-	unsigned int complete_depth_ = 0;
 	std::deque<Piece> queue_;
 	std::uint8_t bag_mask_ = 0x7Fu;
 	FastRNG rng_;
@@ -2377,8 +2268,6 @@ public:
 		unsigned int search_seed = 20250501u;
 		double pw_coef = 2.4;
 		double n0_max = 8.0;
-		bool complete_placements = false;
-		unsigned int complete_depth = 0;
 	};
 
 private:
@@ -2400,8 +2289,6 @@ public:
 	common::Property<unsigned int&> search_seed;
 	common::Property<double&> pw_coef;
 	common::Property<double&> n0_max;
-	common::Property<bool&> complete_placements;
-	common::Property<unsigned int&> complete_depth;
 
 private:
 	void bind_properties() {
@@ -2431,14 +2318,6 @@ private:
 		n0_max = common::Property<double&>{
 			[this] { return cfg.n0_max; },
 			[this](const double& v) { cfg.n0_max = v < 1.0 ? 1.0 : v; }
-		};
-		complete_placements = common::Property<bool&>{
-			[this] { return cfg.complete_placements; },
-			[this](const bool& v) { cfg.complete_placements = v; }
-		};
-		complete_depth = common::Property<unsigned int&>{
-			[this] { return cfg.complete_depth; },
-			[this](const unsigned int& v) { cfg.complete_depth = v; }
 		};
 	}
 
@@ -2532,7 +2411,7 @@ public:
 
 		pw::TetrisEnv env(field, start.type, state.hold, state.canHold, std::move(known),
 			state.upAtt, state.b2b ? 1 : 0, static_cast<int>(state.combo),
-			state.dySpawn, cfg.search_seed, cfg.complete_placements ? 999u : cfg.complete_depth);
+			state.dySpawn, cfg.search_seed);
 
 		TreeContext::Config sc{};
 		sc.budget = cfg.search_budget;
