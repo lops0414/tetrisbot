@@ -244,6 +244,18 @@ python tools/train-nnue.py --data gen0.bin --out v1.nnue --mode rl --epochs 60 -
 .\bin\Release\bot_experiment.exe --mode duel --nnue v1.nnue
 ```
 
+### 参考基准 oracle
+
+`ref_bench` 直接编译 `ref/pw-hbts-mcts.hpp`，作为参考实现的基准 oracle：
+
+```powershell
+.\bin\Release\ref_bench.exe --vs
+python tools/compare-stage6.py
+```
+
+`compare-stage6.py` 会分别跑参考 `--vs` 和项目 `--stage6a/b/c`，把
+Stage 6A/6B/6C 的关键指标并排打印；两边 Env/随机序列不同，数值只用于定位差异。
+
 Stage 6A/6B/6C 已接入 `--stage6a` / `--stage6b` / `--stage6c`；Eval-TT 命中率会在
 Stage 6 输出末尾打印。设计文档见 [docs/TRAIN-NETWORK-DESIGN.md](docs/TRAIN-NETWORK-DESIGN.md)。
 

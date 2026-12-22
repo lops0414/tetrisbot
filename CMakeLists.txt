@@ -181,6 +181,13 @@ if(TETRIS_BUILD_EXPERIMENTS)
         target_link_options(placement_bench PRIVATE /DEBUG)
     endif()
     source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} placement_bench_sources)
+
+    # 参考实现 oracle：直接编译 ref/pw-hbts-mcts.hpp，用于 Stage 6 逐项对比
+    set(ref_bench_sources "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/ref_bench.cpp")
+    add_executable(ref_bench ${ref_bench_sources})
+    target_compile_features(ref_bench PRIVATE cxx_std_23)
+    enable_project_warnings(ref_bench)
+    source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} ref_bench_sources)
 endif()
 
 # ============================================================================
