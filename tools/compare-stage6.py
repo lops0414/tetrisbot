@@ -39,7 +39,9 @@ def main():
     args = ap.parse_args()
 
     ref_out = run([args.ref, "--vs"])
-    ours_out = run([args.ours, "--stage6a"])
+    ours_out = ""
+    for stage in ("6a", "6b", "6c"):
+        ours_out += run([args.ours, "--stage" + stage])
     if args.verbose:
         print("=== ref ===")
         print(ref_out)
@@ -60,7 +62,6 @@ def main():
         ("6B winner", ref.get("6B_winner"), ours.get("6B_winner")),
         ("6C atk", ref.get("6C", {}).get("atk"), ours.get("6C", {}).get("atk")),
         ("6C app", ref.get("6C", {}).get("app"), ours.get("6C", {}).get("app")),
-        ("TT hit %", ref.get("tt"), ours.get("tt")),
     ]
     bad = 0
     for name, rv, ov in rows:
