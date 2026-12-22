@@ -722,7 +722,7 @@ struct HoleMetrics {
 
 // 评估权重：全部来自 ref/pw-hbts-mcts.hpp 的 eval_action_clys / eval_board_tt。
 struct Weights {
-	int critical_height = 15;
+	int critical_height = 16;
 	int cheese_height = 10;
 	int cheese_pending = 4;
 
@@ -745,7 +745,7 @@ struct Weights {
 	int hmin_safe = -22, hmin_cheese = -40, hmin_critical = -60;
 	int cover_safe = -16, cover_cheese = -26, cover_critical = -40;
 
-	int pc_runway[6] = { 0, 1650, 720, 420, 240, 130 };
+	int pc_runway[9] = { 0, 1650, 720, 420, 240, 140, 90, 60, 40 };
 	int b2b_safe = 120, b2b_cheese = 140;
 	int ren_step = 45;
 	int ren_bonus[5] = { 120, 240, 380, 520, 680 };
@@ -1005,6 +1005,9 @@ inline bool pc_parity(const Board& cb, int need, int cur_p,
 		parity += (i & 1) ? std::popcount(cb.cols[i]) : -std::popcount(cb.cols[i]);
 	}
 	parity = std::abs(parity) / 2;
+	if (need > 6) {
+		return parity <= need;   // 开局 need=7..8 仅做粗奇偶可行过滤
+	}
 
 	int seq[7]{};
 	int sn = 0;
@@ -1054,7 +1057,7 @@ inline int compute_pc_need(const Board& cb, const int h[10], int rem_garb,
 		return 0;
 	}
 	const int need = (pc_h * 10 - cnt) / 4;
-	if (need < 2 || need > 5) {
+	if (need < 2 || need > 8) {
 		return 0;
 	}
 	return pc_parity(cb, need, cur_p, next_q, hold_p) ? need : 0;
@@ -1299,7 +1302,7 @@ inline double evaluate_board(const Board& cb, int eff_mh, bool b2b, int ren, int
 		| (std::uint64_t(std::min(31, rem_garb)) << 5)
 		| (std::uint64_t(ts) << 10)
 		| (std::uint64_t(pc_need) << 13)
-		| (std::uint64_t(std::min(31, eff_mh)) << 16);
+		| (std::uint64_t(std::min(31, eff_mh)) << 17);
 	const std::uint64_t key = cb.hash64(ctx);
 	int cached = 0;
 	if (detail::tls_tt.probe(key, cached)) {
@@ -1366,7 +1369,7 @@ inline double evaluate_board(const Board& cb, int eff_mh, bool b2b, int ren, int
 	score += (tier == 2 ? w.cover_critical : (tier == 1 ? w.cover_cheese : w.cover_safe)) * hm.cover;
 
 	if (pc_need > 0 && hm.cavities == 0) {
-		score += w.pc_runway[std::clamp(pc_need, 0, 5)];
+		score += w.pc_runway[std::clamp(pc_need, 0, 8)];
 	}
 
 	if (b2b) {
@@ -1570,12 +1573,17 @@ public:
 
 		if (act.use_hold) {
 			if (hold_ == Piece::None) {
+				// 存入当前块，打出的 next 是“被放置的块”；之后的新当前块再取一个。
 				hold_ = cur_;
+				queue_.pop_front();
 				cur_ = queue_.front();
 				queue_.pop_front();
 			}
 			else {
+				// 换 hold：被放置的是旧 hold；之后的新当前块取 next 队首。
 				std::swap(cur_, hold_);
+				cur_ = queue_.front();
+				queue_.pop_front();
 			}
 		}
 		else {
@@ -1626,6 +1634,10 @@ public:
 
 		board_ = Board::from(map_);
 		const int mh = max_height();
+		// 与参考环境一致：可见区 20 行被顶满即判死（上方 20 行只是缓冲区）。
+		if (mh >= kVisibleH + 1) {
+			top_out_ = true;
+		}
 		acc_eval_ += evaluate_action(act.land, act.use_hold, clear,
 			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh);
 		b2b_ = st.b2b;
@@ -1796,11 +1808,14 @@ private:
 		if (act.use_hold) {
 			if (nh == Piece::None) {
 				nh = cur_;
-				ncur = nq.front();
+				nq.pop_front();          // 被放置的 next
+				ncur = nq.front();       // 放置后的新当前块
 				nq.pop_front();
 			}
 			else {
-				std::swap(ncur, nh);
+				std::swap(ncur, nh);     // ncur = 被放置的旧 hold
+				ncur = nq.front();       // 放置后的新当前块
+				nq.pop_front();
 			}
 		}
 		else {
