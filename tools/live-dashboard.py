@@ -34,6 +34,24 @@ def last_line(path: Path):
 
 HTML = (Path(__file__).with_name("dashboard.html")).read_text(encoding="utf-8")
 
+def build_state():
+    r = latest_round(Handler.run_dir) or {}
+    live = last_line(Handler.live_path)
+    status = None
+    try:
+        status = json.loads((Handler.run_dir / "status.json").read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    targets = {}
+    try:
+        targets = json.loads(Handler.targets_path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {"round": r.get("round"), "pass": r.get("pass"),
+            "metrics": r.get("metrics", {}), "targets": targets,
+            "live": live, "status": status}
+
+
 class Handler(BaseHTTPRequestHandler):
     run_dir = Path("runs")
     live_path = Path("runs/live.jsonl")
