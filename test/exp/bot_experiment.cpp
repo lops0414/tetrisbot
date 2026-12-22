@@ -494,7 +494,7 @@ void expand_rec(pw::TetrisEnv env, int depth, bool hold, std::size_t& nodes) {
 
 int run_expand(const Options& o) {
 	for (int d = 1; d <= o.expand_depth; ++d) {
-		std::size_t total_nodes = 0;
+		std::size_t total_nodes = 0, hold_actions = 0, dup_lands = 0;
 		double total_ms = 0.0;
 		for (int s = 0; s < o.expand_samples; ++s) {
 			std::mt19937 rng(static_cast<unsigned>(o.seed + s));
@@ -504,14 +504,29 @@ int run_expand(const Options& o) {
 			TetrisMap map(10, 40);
 			pw::TetrisEnv env(map, cur, Piece::None, !o.no_hold, bag, 0, 0, 0, 0, o.seed + s);
 			std::size_t nodes = 0;
+			if (d == 1) {
+				std::vector<pw::TetrisEnv::Action> root_actions;
+				env.fill_legal_actions(root_actions);
+				std::set<std::uint64_t> keys;
+				for (const auto& a : root_actions) {
+					if (a.use_hold) ++hold_actions;
+					const std::uint64_t key = (static_cast<std::uint64_t>(pw::piece_id(a.land.type)) << 40)
+						| (static_cast<std::uint64_t>(a.use_hold ? 1 : 0) << 48)
+						| (static_cast<std::uint64_t>(a.land.lastRotate ? 1 : 0) << 49)
+						| (static_cast<std::uint64_t>(a.land.x + 16) << 32)
+						| (static_cast<std::uint64_t>(a.land.y + 16) << 16)
+						| static_cast<std::uint64_t>(a.land.rs);
+					if (!keys.insert(key).second) ++dup_lands;
+				}
+			}
 			const auto t0 = std::chrono::steady_clock::now();
 			expand_rec(env, d, !o.no_hold, nodes);
 			const auto t1 = std::chrono::steady_clock::now();
 			total_nodes += nodes;
 			total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 		}
-		utils::console("expand depth={} hold={} samples={} nodes={} ms/sample={:.2f} ",
-			d, o.no_hold ? 0 : 1, o.expand_samples, total_nodes,
+		utils::console("expand depth={} hold={} samples={} nodes={} hold_actions={} dup_lands={} ms/sample={:.2f} ",
+			d, o.no_hold ? 0 : 1, o.expand_samples, total_nodes, hold_actions, dup_lands,
 			total_ms / o.expand_samples);
 	}
 	return 0;
