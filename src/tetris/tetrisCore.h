@@ -1480,6 +1480,11 @@ inline double evaluate_marathon(const TetrisMap& map) noexcept {
 // ============================================================================
 namespace pw {
 
+inline std::atomic<std::uint64_t> g_legal_calls{0}, g_legal_actions{0};
+
+export inline void reset_legal_stats() noexcept { g_legal_calls.store(0); g_legal_actions.store(0); }
+export inline std::pair<std::uint64_t,std::uint64_t> legal_stats() noexcept { return { g_legal_calls.load(), g_legal_actions.load() }; }
+
 export class TetrisEnv {
 public:
 	struct Action {
@@ -1520,6 +1525,7 @@ public:
 	void set_seed(std::uint64_t s) noexcept { rng_.reseed(s); }
 
 	void fill_legal_actions(std::vector<Action>& out) const {
+		g_legal_calls.fetch_add(1, std::memory_order_relaxed);
 		if (top_out_) {
 			return;
 		}
@@ -1546,6 +1552,7 @@ public:
 				add_for(hold_, true);
 			}
 		}
+		g_legal_actions.fetch_add(out.size(), std::memory_order_relaxed);
 	}
 
 	[[nodiscard]] std::vector<Action> legal_actions() const {

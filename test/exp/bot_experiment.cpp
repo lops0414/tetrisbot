@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  bot_experiment —— 搜索收敛性 / 胜负的最小实验台（诊断用，不是单元测试）
 //
 //  仿 src/bot.cpp 的 Method::Demo 分支：就是跑真 bot 的 run/suggest/playPath，
@@ -185,6 +185,7 @@ int run_single(const Options& o, const NNUEEngine* nn = nullptr) {
 	}
 
 	HeadlessBot b;
+	pw::reset_legal_stats();
 	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
 	b.bot.search_budget = static_cast<std::size_t>(o.a_budget);
 	b.bot.nnue = nn;
@@ -223,6 +224,10 @@ int run_single(const Options& o, const NNUEEngine* nn = nullptr) {
 		b.moves.empty() ? 0 : (std::accumulate(b.moves.begin(), b.moves.end(), 0,
 			[](int acc, const auto& m) { return acc + m.nodes; }) / static_cast<int>(b.moves.size())),
 		b.bot.last_sims(), b.bot.last_expanded(), b.fallbacks, b.op_failures);
+	{
+		const auto [calls, acts] = pw::legal_stats();
+		utils::console("legal_calls={} legal_actions={} ", calls, acts);
+	}
 
 	if (out) {
 		utils::console(out,
