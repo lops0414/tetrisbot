@@ -59,53 +59,21 @@ export struct Search {
 				return Search::search<2, Container>(first, map);
 		}
 
-		if constexpr (index == 1) {
-			// T 块：逐格 BFS，lr 分开 visited；屋顶以上状态夹到 roof。
-			Container queue{}, result{};
-			queue.reserve(256);
-			result.reserve(64);
-			filterLookUp<TetrisNodeMoveEx> normal(map), rotated(map);
-			auto push = [&](TetrisNode node, bool lr) {
-				node.lastRotate = lr;
-				if (node.y > map.roof) node.y = map.roof;
-				auto& visited = lr ? rotated : normal;
-				if (visited.contain(node)) return;
-				visited.set(node, 0, 0, false);
-				queue.push_back(node);
-			};
-			auto add_land = [&](TetrisNode node) {
-				node.corner3<true>(map);
-				node.getTSpinType();
-				for (auto& old : result) {
-					if (old.x == node.x && old.y == node.y && old.rs == node.rs) {
-						if (static_cast<int>(node.typeTSpin) > static_cast<int>(old.typeTSpin))
-							old = node;
-						return;
-					}
-				}
-				result.push_back(node);
-			};
-			push(first, false);
-			for (std::size_t i = 0; i < queue.size(); ++i) {
-				auto cur = queue[i];
-				if (auto next = TetrisNode::shift(cur, map, 0, -1))
-					push(*next, false);
-				else
-					add_land(cur);
-				if (auto next = TetrisNode::shift(cur, map, -1, 0)) push(*next, false);
-				if (auto next = TetrisNode::shift(cur, map, 1, 0)) push(*next, false);
-				if (auto next = TetrisNode::rotate<true>(cur, map)) push(*next, true);
-				if (auto next = TetrisNode::rotate<false>(cur, map)) push(*next, true);
-			}
-			return result;
-		}
-
 		auto softDrop_disable = true, fixed = false, fastMode = true;
 		Container queue{}, result{};
-		filterLookUp<TetrisNodeMoveEx> checked(map);
+		filterLookUp<TetrisNodeMoveEx> checked(map), checked_rot(map);
 		std::size_t amount = 0, cals = 0;
 
-		if (first.y - map.roof >= 4) {
+		if constexpr (index == 1) {
+			auto start = first;
+			if (start.y > map.roof) start.y = map.roof;
+			if (!start.check(map)) return result;
+			fastMode = false;
+			queue.emplace_back(start);
+			checked.set(start, 0, 0, false);
+			amount = 1;
+		}
+		else if (first.y - map.roof >= 4) {
 			fastMode = true;
 			for (auto& node : first.getHoriZontalNodes(map, queue)) {
 				auto& moves = node.moves;
@@ -130,18 +98,15 @@ export struct Search {
 		std::size_t i = 0;
 
 		auto updatePosition = [&](TetrisNode& target, int moves, bool lastRotate) {
-			if constexpr (index == 1) {
-				if (lastRotate == true) {
-					if (auto it = checked.get(target)) {
-						queue[it->index].lastRotate = true;
-					}
-				}
-			}
 			if (fastMode && i > cals && target.open(map))
 				return;
-			if (!checked.contain(target)) {
+			auto* visited = &checked;
+			if constexpr (index == 1) {
+				visited = lastRotate ? &checked_rot : &checked;
+			}
+			if (!visited->contain(target)) {
 				target.lastRotate = lastRotate;
-				checked.set(target, amount, moves, false);
+				visited->set(target, amount, moves, false);
 				queue.emplace_back(target.type, target.x, target.y, target.rs);
 				queue.back().moves = moves, queue.back().lastRotate = target.lastRotate, queue.back().step = target.step;
 				++amount;
@@ -184,7 +149,8 @@ export struct Search {
 #endif
 			}
 			else {
-				if (auto next = TetrisNode::shift(cur, map, 0, -cur.getDrop(map))) { // Softdrop to bottom
+				const int drop = index == 1 ? 1 : cur.getDrop(map);
+				if (auto next = TetrisNode::shift(cur, map, 0, -drop)) { // Softdrop to bottom
 					next->step += cur.step + cur.y - next->y;
 					updatePosition(*next, moves + 1, false);
 				}

@@ -150,9 +150,10 @@ seed 2026 下攻击 78（原版 86），没有收益，未采用。
 
 ### 5.1 T 块完整枚举（合并进 `Search::search<1>`）
 
-T 块不再走快速 teleport 路径，而是逐格 BFS：
+T 块与快速路径共用同一个 BFS 主循环，只差几个 `if constexpr` 分支：
 
 - `lastRotate=true/false` 分成两个 `filterLookUp` visited，避免旋转/非旋转路径合并；
+- 下落步长对 T 固定为 1（逐格），其它方块仍用 `getDrop` 软降；
 - `y > map.roof` 的状态夹到 `map.roof`（屋顶以上水平/旋转自由，可安全合并）；
 - 邻接扩展直接复用 `TetrisNode::shift/rotate`，不再另写一套 `fits`/踢墙表；
 - 落点按 `(x,y,rs)` 去重，保留更高 T-Spin 标记，并写回 `lastRotate`。
@@ -161,11 +162,11 @@ T 块不再走快速 teleport 路径，而是逐格 BFS：
 
 ```
 [search-vs-naive] only_naive=394   // 剩余漏点均为非 T 块
-avg per: Search 13.7us, SRS 38.6us
+avg per: Search 7.3us, SRS 19.6us
 ```
 
-T 块完整枚举比原来的快速路径慢，但保证了 T-Spin 的 `lastRotate` 不丢；
-非 T 块仍走原来的快速 Search。
+现在 T 块与快速路径共用 `shift/rotate/updatePosition`，没有第二套 `fits`/踢墙代码；
+T-Spin 的 `lastRotate` 不丢，非 T 块仍走原来的快速逻辑。
 
 ## 5.3 T-Spin `lastRotate` 回归
 
