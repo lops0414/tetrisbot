@@ -1,7 +1,8 @@
 # TetrisBot
 
-C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：搜索树 + 启发式评估，
-支持双 AI 对战与自动演示。仅保留一个可执行目标 `bot_demo`，配套 `test/unit` 单元测试。
+C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：PW-HBTS-MCTS 搜索树
+（渐进加宽 / 分层贝叶斯 / 汤普森采样）+ 启发式评估，支持双 AI 对战与自动演示。
+主程序 `bot_demo`，配套 `test/unit` 单元测试与 `test/exp` 实验台。
 
 - 工程规则：[RULES.md](RULES.md)（**改代码前必读**）
 - Agent 入口：[AGENTS.md](AGENTS.md)
@@ -14,9 +15,11 @@ C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：�
 
 ```
 tetrisBotWip/
-├─ CMakeLists.txt              构建入口（只有 bot_demo / unit_tests 两个可执行目标）
+├─ CMakeLists.txt              构建入口（bot_demo / unit_tests / bot_experiment）
 ├─ cmake/Rules.cmake           规则实现：add_module_units / source_group_by_dir / /utf-8
 ├─ RULES.md  AGENTS.md         工程约束 / Agent 入口
+├─ docs/TODO-PW-HBTS.md        PW-HBTS 移植后未接入的场地/落点清单
+├─ ref/pw-hbts-mcts.hpp        PW-HBTS-MCTS 参考实现（不参与构建）
 ├─ 3rdparty/
 │  ├─ traits.h                 模块 traits：只放编译期 / 模板元编程
 │  ├─ tool/                    运行期组件，各自一个模块
@@ -42,9 +45,10 @@ tetrisBotWip/
 │  └─ tetris/
 │     ├─ tetris.h              主模块 Tetris（重导出三个分区）
 │     ├─ tetrisBase.h/.cpp     Tetris:Base   棋盘 / 方块 / 操作 / 旋转表
-│     ├─ tetrisCore.h          Tetris:Core   搜索 / 评估 / 树 / 调度器
+│     ├─ tetrisCore.h          Tetris:Core   PW-HBTS 树 / 评估 / Env / 调度器
 │     └─ tetrisGame.h/.cpp     Tetris:Game   随机 / Hold / 录制 / 模式 / 状态机
-└─ test/unit/test_tetris.cpp   单元测试（aver::verify + utils.fatal_trap）
+├─ test/unit/test_tetris.cpp   单元测试（aver::verify + utils.fatal_trap）
+└─ test/exp/bot_experiment.cpp 同种子 / 不同算力的对照实验台
 ```
 
 模块依赖是单向的：
@@ -138,18 +142,20 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 # 对战：1 线程 vs 2 线程（对面会真实发垃圾行）
 .\bin\Release\bot_experiment.exe --mode duel --ms 100 --a-threads 1 --b-threads 2 --matches 20 --pieces 200 --seed 3000
 
-# 对战：100ms vs 200ms / 不同束宽
+# 对战：100ms vs 200ms / 不同模拟预算
 .\bin\Release\bot_experiment.exe --mode duel --a-ms 100 --b-ms 200 --matches 10 --pieces 150 --seed 3000
-.\bin\Release\bot_experiment.exe --mode duel --a-width 16 --b-width 128 --matches 24 --pieces 120 --seed 500
+.\bin\Release\bot_experiment.exe --mode duel --a-budget 1600 --b-budget 800 --matches 24 --pieces 120 --seed 500
 ```
 
-诊断埋点（JSONL）：设 `TETRIS_TRACE_FILE=<path>` 记录每轮 `getBest` 的完整证据，
-再加 `TETRIS_TRACE_RUNS=1` 记录每次扩展的路径 / 深度 / 最优项替换。产物默认写到 `diag/`（已 gitignore）。
+`--budget` 是每回合模拟次数上限，实际次数还会被 `--ms` 时间预算截断；每步的
+`info` 里会打印 `hbts sims=... root=... depth=... t=...ms`。旧树的
+`TETRIS_TRACE_FILE` 诊断已随 `TreeContext` 重写删除，后续埋点计划见
+[docs/TODO-PW-HBTS.md](docs/TODO-PW-HBTS.md)。
 
 ### 在 Visual Studio 里打开
 
 打开 `build/TetrisBot.slnx`（VS 2026 直接双击即可），启动项目已设为 `bot_demo`；解决方案资源管理器会按真实目录
-分组显示源码（`Sources\src\tetris`、`Sources\deps\utils`、`Sources\3rdparty\tool` 等），
+分组显示源码（`Sources\src\tetris`、`Sources\deps\cluster-utils`、`Sources\3rdparty\tool` 等），
 这是 `source_group_by_dir` 的效果。
 
 ---
@@ -157,7 +163,7 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 ## 运行行为
 
 - `bot_demo` 默认跑 `1000` 局 **1 线程 vs 2 线程** 的 AI 对战，终端实时刷新棋盘与状态
-  （`nodes` 是每步搜索节点数，`+N comboX` 是攻击信息），`Ctrl+C` 退出。
+  （`nodes` 是每步的 MCTS 模拟次数，`+N comboX` 是攻击信息），`Ctrl+C` 退出。
 - 想改成单人自动演示：把 [src/bot.cpp](src/bot.cpp) 里的 `run_method` 改成
   `Method::Demo` 后重新编译。
 - 所有打印都走 `utils::console`（后台打印/落盘/回放三线程，异步不阻塞搜索）；
@@ -177,6 +183,23 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 | `error C7620: 不是接口单元` | 给模块分区写了独立实现单元；分区实体应由主模块实现单元（`module Tetris;`）定义 |
 | VS 里中文注释乱码 | 源文件必须是 UTF-8 **带 BOM**；不要用 PowerShell / Python 文本级改写源码，见 RULES.md RULE-9（`.md` 文档则是 UTF-8 无 BOM，方便各类 Markdown 工具） |
 | `fatal_trap.txt` 里中文显示成乱码 | 只是控制台编码问题（文件本身是 UTF-8），用 UTF-8 方式打开即可 |
+
+## PW-HBTS 搜索参数
+
+`TetrisDelegator` 暴露以下属性（`common::Property`，可直接读写）：
+
+| 属性 | 默认 | 说明 |
+|---|---|---|
+| `thread_num` | `1` | 并行 worker 数（写属性会重建线程池） |
+| `search_budget` | `1600` | 每回合模拟次数上限 |
+| `rollout_depth` | `0` | 叶节点 rollout 深度（0 = 直接评估，参考基准用法） |
+| `search_seed` | `20250501` | 搜索随机种子 |
+| `pw_coef` | `2.4` | Progressive Widening 系数 |
+| `n0_max` | `8.0` | 子节点先验强度上限 |
+
+`run(state, limitTime)` 同时受 `limitTime` 截止时间约束；预算跑不完时返回当前最优根动作。
+旧的 `beam_width` / `mc_width` / `use_static` / `board_weights` 等接口已随旧树删除，
+需要旧行为请从 `main` 分支取。
 
 更多硬性约束（文件名、模块化、`import std`、打印/断言、测试位置、编码）见
 [RULES.md](RULES.md)。

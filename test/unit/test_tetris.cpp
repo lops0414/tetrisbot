@@ -90,14 +90,153 @@ void test_recorder_roundtrip() {
 
 // ---- Tetris:Core ----------------------------------------------------------
 void test_delegator_config_properties() {
-	auto bot = TetrisDelegator::launch({ .use_static = true, .delete_byself = true, .thread_num = 1 });
+	auto bot = TetrisDelegator::launch({ .thread_num = 1 });
 	aver::verify(static_cast<unsigned>(bot.thread_num) == 1u, "默认线程数应为 1");
 
 	bot.thread_num = 2;
 	aver::verify(static_cast<unsigned>(bot.thread_num) == 2u, "写入 Property 后线程数应为 2");
 
-	bot.use_static = false;
-	aver::verify(!static_cast<bool>(bot.use_static), "use_static 写入失败");
+	bot.search_budget = 64;
+	aver::verify(static_cast<std::size_t>(bot.search_budget) == 64u, "search_budget 写入失败");
+
+	bot.search_seed = 12345u;
+	aver::verify(static_cast<unsigned>(bot.search_seed) == 12345u, "search_seed 写入失败");
+
+	bot.rollout_depth = 3;
+	aver::verify(static_cast<std::size_t>(bot.rollout_depth) == 3u, "rollout_depth 写入失败");
+
+	bot.pw_coef = 3.5;
+	aver::verify(static_cast<double>(bot.pw_coef) == 3.5, "pw_coef 写入失败");
+
+	bot.n0_max = 12.0;
+	aver::verify(static_cast<double>(bot.n0_max) == 12.0, "n0_max 写入失败");
+}
+
+// ---- PW-HBTS：棋盘转置 / 评估 / 环境 / 调度器 ----------------------------
+void test_pw_board_transpose() {
+	TetrisMap map(10, 40);
+	map[0] = 0b0000000011;
+	map[1] = 0b0000000101;
+	map[3] = 0b1111111111;
+	map[7] = 0b1000000001;
+	map.update();
+
+	const auto board = pw::Board::from(map);
+	for (int y = 0; y < map.height; ++y) {
+		for (int x = 0; x < map.width; ++x) {
+			const auto bit = (board.cols[x] >> y) & 1ULL;
+			aver::verify(bit == static_cast<unsigned long long>(map(x, y)), "横板 → 竖板转置错误");
+		}
+	}
+	for (int x = 0; x < map.width; ++x) {
+		aver::verify(board.heights[x] == map.top[x], "列高度应与 map.top 一致");
+	}
+
+	auto cleared_board = pw::Board::from(map);
+	const int board_cleared = cleared_board.clear();
+	TetrisMap cleared_map = map;
+	const auto map_cleared = cleared_map.clear();
+	aver::verify(board_cleared == static_cast<int>(map_cleared.size()), "掩码消行数应与 TetrisMap::clear 一致");
+	for (int y = 0; y < map.height; ++y) {
+		for (int x = 0; x < map.width; ++x) {
+			const auto bit = (cleared_board.cols[x] >> y) & 1ULL;
+			aver::verify(bit == static_cast<unsigned long long>(cleared_map(x, y)), "消行后棋盘应一致");
+		}
+	}
+}
+
+void test_pw_eval_invariants() {
+	const std::array<Piece, 5> none{ Piece::None, Piece::None, Piece::None, Piece::None, Piece::None };
+	const pw::Board empty{};
+	aver::verify(pw::evaluate_board(empty, 0, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu) == 0.0,
+		"空盘评估应为 0");
+
+	TetrisMap flat(10, 40);
+	for (int y = 0; y < 4; ++y) {
+		flat[y] = 0x3FF;
+	}
+	flat.update();
+	const double flat_score = pw::evaluate_board(pw::Board::from(flat), 4, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu);
+
+	TetrisMap hole(10, 40);
+	for (int y = 0; y < 4; ++y) {
+		hole[y] = 0x3FF;
+	}
+	hole[1] &= ~1;  // 第 0 列的洞被上方封住
+	hole.update();
+	const double hole_score = pw::evaluate_board(pw::Board::from(hole), 4, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu);
+	aver::verify(hole_score < flat_score, "封死的洞必须比平整盘面差");
+
+	TetrisNode tspin = TetrisNode::spawn(Piece::T, nullptr, 0);
+	tspin.lastRotate = true;
+	tspin.spin = true;
+	tspin.mini = false;
+	tspin.typeTSpin = TSpinType::TSpin;
+	const double ts2 = pw::evaluate_action(tspin, false, 2, false, true, false, 1, false, 0, 0, 0, 0);
+	TetrisNode normal = tspin;
+	normal.lastRotate = false;
+	normal.spin = false;
+	normal.typeTSpin = TSpinType::None;
+	const double n2 = pw::evaluate_action(normal, false, 2, false, true, false, 1, false, 0, 0, 0, 0);
+	aver::verify(ts2 > n2, "T-Spin 双消的动作奖励必须高于普通双消");
+
+	TetrisNode tetris = TetrisNode::spawn(Piece::I, nullptr, 0);
+	const double pc = pw::evaluate_action(tetris, false, 4, false, true, false, 1, true, 0, 0, 0, 0);
+	const double no_pc = pw::evaluate_action(tetris, false, 4, false, true, false, 1, false, 0, 0, 0, 0);
+	aver::verify(pc > no_pc, "Perfect Clear 必须获得额外奖励");
+}
+
+void test_pw_env_rules() {
+	TetrisMap map(10, 40);
+	const std::vector<Piece> known{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+	pw::TetrisEnv env(map, Piece::T, Piece::None, true, known, 0, false, 0, 0, 7u);
+
+	const auto actions = env.legal_actions();
+	aver::verify(!actions.empty(), "空盘必须存在合法落点");
+	const bool has_hold = std::any_of(actions.begin(), actions.end(),
+		[](const pw::TetrisEnv::Action& a) { return a.use_hold; });
+	aver::verify(has_hold, "hold 为空时应提供“存入当前块 + 打下一块”的动作");
+
+	const auto first = std::find_if(actions.begin(), actions.end(),
+		[](const pw::TetrisEnv::Action& a) { return !a.use_hold; });
+	aver::verify(first != actions.end(), "必须存在不换 hold 的落点");
+	aver::verify(first->land.type == Piece::T, "不换 hold 时落点方块应是当前块");
+
+	env.step(*first);
+	aver::verify(env.pieces() == 1, "落子后块数应为 1");
+	aver::verify(env.total_attack() == 0, "空盘落子不应产生攻击");
+	aver::verify(env.is_terminal() == false, "空盘落子后不应终局");
+}
+
+void test_pw_delegator_move() {
+	TetrisMap map(10, 40);
+	const auto cur = TetrisNode::spawn(Piece::T, &map, 0);
+	std::vector<Piece> bag{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+
+	TetrisDelegator::GameState state{};
+	state.dySpawn = 0;
+	state.upAtt = 0;
+	state.bag = bag;
+	state.cur = cur;
+	state.field = &map;
+	state.canHold = true;
+	state.hold = Piece::None;
+	state.b2b = false;
+	state.combo = 0;
+	state.path_sd = false;
+
+	auto bot = TetrisDelegator::launch({ .thread_num = 1, .search_budget = 64 });
+	bot.run(state, 200);
+
+	TetrisDelegator::OutInfo out{};
+	auto path = bot.suggest(state, out);
+	aver::verify(path.has_value() && !path->empty(), "PW-HBTS 必须给出可执行路径");
+	aver::verify(out.landpoint.has_value(), "必须给出落点");
+	aver::verify(bot.last_sims() > 0, "搜索必须至少完成一次模拟");
+
+	TetrisMap check = map;
+	(void)out.landpoint->attach(check);
+	aver::verify(check.count >= 4, "落点必须能真正放到棋盘上");
 }
 
 // ---- utils.console --------------------------------------------------------
@@ -147,6 +286,10 @@ int main() {
 	test_game_restart_and_operate();
 	test_recorder_roundtrip();
 	test_delegator_config_properties();
+	test_pw_board_transpose();
+	test_pw_eval_invariants();
+	test_pw_env_rules();
+	test_pw_delegator_move();
 	test_console_file_stream_ansi();
 
 	utils::console("all unit tests passed\n");

@@ -12,12 +12,6 @@ import Tetris;
 import utils.console;
 import utils.aver;
 
-struct EvalArgs {
-	using Evaluator = Evaluator<TreeContext<TreeNode>>;
-	Evaluator::BoardWeights board_weights;
-	Evaluator::PlacementWeights placement_weights;
-};
-
 class MyTetris : public TetrisGame {
 public:
 
@@ -25,11 +19,6 @@ public:
 	using TetrisGame::dySpawn;
 	using TetrisGame::gd;
 	using TetrisGame::restart;
-
-	void init(const EvalArgs& args) {
-		restart();
-		evalArgs = args;
-	}
 
 	void drawField_with(std::ostream& os) {
 		auto upAtt = std::holds_alternative<Modes::versus>(gm) ? std::get<Modes::versus>(gm).trashLinesCount : 0;
@@ -149,8 +138,7 @@ public:
 			.hold = hS.type,
 			.b2b = !!gd.b2b,
 			.combo = gd.combo,
-			.path_sd = false,
-			.opp_roof = opponent != nullptr ? opponent->field_roof() : 0
+			.path_sd = false
 		};
 		bot.run(state, limitTime);
 	}
@@ -222,11 +210,8 @@ public:
 	std::string pathStr, info;
 	int nodeCounts{}, pathCost{};
 	std::optional<TetrisNode> migrate, landpoint;
-	EvalArgs evalArgs;
 	TetrisDelegator::GameState state{};
 	TetrisDelegator bot = TetrisDelegator::launch({
-		.use_static = true,
-		.delete_byself = true,
 		.thread_num = 1u
 		});
 };

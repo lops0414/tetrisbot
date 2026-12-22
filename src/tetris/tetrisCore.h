@@ -2,18 +2,13 @@
 //  Tetris:Core —— 搜索 / 评估 / 树 / 调度器
 //
 //  规则：本文件是模块分区接口单元，文件名保持 .h。
-//  只导入需要的模块：基础分区、元编程、容器、同步、线程池、pdqsort、控制台。
+//  只导入需要的模块：基础分区、容器、线程池、属性、控制台、断言。
 // ============================================================================
 export module Tetris:Core;
 
 export import std;
 import :Base;
-import traits;
-import tool.bitwise;
 import tool.containers;
-import tool.sync;
-import tool.stack;
-import pdqsort;
 import utils.concurrency;
 import utils.property;
 import utils.console;
@@ -292,2098 +287,1883 @@ export struct Search {
 
 	}
 };
+// ============================================================================
+//  PW-HBTS-MCTS —— 渐进加宽分层贝叶斯汤普森采样搜索树与评估
+//
+//  移植自 ref/pw-hbts-mcts.hpp（PW-HBTS-MCTS）：
+//    * 搜索树：Belief（Beta / NIG 共轭后验）、汤普森采样、λ 收缩、
+//      Progressive Widening、Virtual Meta-Arm、anytime ε、MCTS-Solver、
+//      Welford-Chan 观测合并、root 端 LCB 消偏；
+//    * 评估：clys 多步 PC 检测 / T-Slot 挖掘 / 洞与屋檐指标 / Eval-TT，
+//      权重常数全部照搬参考实现；
+//    * 棋盘：参考实现是竖板（每列一个 64 位掩码），本项目是横板
+//      （TetrisMap::data[y] 每行一个 10 位掩码）。pw::Board::from() 是唯一
+//      的转置点：y 轴不翻转，只交换存储维度。
+//
+//  规则边界：攻击 / B2B / combo / T-Spin / PC 仍以本项目 TetrisGame 的规则
+//  为准（sendTrash 的那套表），参考实现只接管“盘面 + 动作”的启发式打分。
+// ============================================================================
 
-export template<class TreeContext>
-struct Evaluator {
-	std::array<int, 12> combo_table = { 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5 };
-	std::array<int, 5> clears = { 0, 0, 1, 2, 4 };
-	TreeContext* context = nullptr;
+namespace pw {
 
-	struct Reward {
-		double value;
-		int attack;
-	};
+// ---------------------------------------------------------------------------
+//  基础随机数：xoshiro256** + splitmix64 种子 + 正态 / Gamma 采样。
+// ---------------------------------------------------------------------------
+struct FastRNG {
+	std::uint64_t s0 = 1, s1 = 2;
 
-	struct ValueEx;
-	struct Value {
-		template<class T>
-		using match_type = std::enable_if_t<std::is_same_v<T, ValueEx>, ValueEx>;
+	explicit FastRNG(std::uint64_t seed = 42) { reseed(seed); }
 
-		double value;
-		int spike;
-
-		static Value lowest() {
-			return {
-				std::numeric_limits<double>::lowest(),
-				std::numeric_limits<int>::lowest()
-			};
-		}
-
-		Value operator+(const Value& rhs) {
-			return Value{
-				value + rhs.value,
-				spike + rhs.spike
-			};
-		}
-
-		Value operator-(const Value& rhs) {
-			return Value{
-				value - rhs.value,
-				spike - rhs.spike
-			};
-		}
-
-		Value operator+(const Reward& rhs) {
-			return Value{
-				value + rhs.value,
-				rhs.attack == -1 ? 0 : spike + rhs.attack
-			};
-		}
-
-		Value& operator+=(const Reward& rhs) {
-			value = value + rhs.value;
-			spike = rhs.attack == -1 ? 0 : spike + rhs.attack;
-			return *this;
-		}
-
-		bool operator!=(const Value& rhs) {
-			return value != rhs.value || spike != rhs.spike;
-		}
-
-		void improve(const Value& new_result) {
-			value = std::max(value, new_result.value);
-			spike = std::max(spike, new_result.spike);
-		}
-
-		template<class T>
-		operator T () {
-			match_type<T> eval{};
-			eval.spike = spike;
-			eval.value = value;
-			return eval;
-		}
-	};
-
-	struct ValueEx : Value {
-		double potential = 0.0;   // 节点自身静态势能基准 Phi(s) 【核心计算操作数】
-		double q_reward = 0.0;    // DQN 累积折现动作奖励 sum gamma^t R_t
-		double v_terminal = 0.0;  // 终态盘面健康度 Critic (gamma^D Phi_D)
-
-		bool operator!=(const ValueEx& rhs) {
-			return this->value != rhs.value || this->spike != rhs.spike /* || this->spike_value != rhs.spike_value*/;
-		}
-
-	};
-
-	struct BoardWeights {
-#define Factor * 6 //3
-		/*
-		double height[3] = {-10.4699 Factor, 0 Factor, 0 Factor};
-		double holes = 0 Factor;
-		double hole_lines = -23.3727 Factor;
-		double cells_coveredness = -6.11707 Factor;
-		double row_transition = -7.52108 Factor;
-		double col_transition = -8.00883 Factor;
-		double well_depth = -12.1257 Factor;
-		double hole_depth = -4.91563 Factor;
-		*/
-
-		double height[3] = { -9.37017 Factor, 0 Factor, 0 Factor };
-		double holes = 0 Factor;
-		double hole_lines = -22.5436 Factor;
-		double cells_coveredness = -15.8851 Factor;
-		double row_transition = -11.7652 Factor;
-		double col_transition = -12.645 Factor;
-		double well_depth = -19.8315 Factor;
-		double hole_depth = -14.8497 Factor;
-
-#undef Factor
-		double tslot[4] = { 50, 240, 480, 960 };
-
-		static auto default_args() {
-			BoardWeights p{
-				.height = {-50, -50, -50},
-				.holes = -50,
-				.hole_lines = -50,
-				.cells_coveredness = -50,
-				.row_transition = -50,
-				.col_transition = -50,
-				.well_depth = -50,
-				.hole_depth = -50,
-				.tslot = {50, 50, 50, 50}
-			};
-			return p;
-		}
-
-		template<class T>
-		static BoardWeights& from_vecparms(BoardWeights& weight, T& p) {
-			weight.height[0] = p[0];
-			weight.height[1] = p[1];
-			weight.height[2] = p[2];
-			weight.holes = p[3];
-			weight.hole_lines = p[4];
-			weight.cells_coveredness = p[5];
-			weight.row_transition = p[6];
-			weight.col_transition = p[7];
-			weight.well_depth = p[8];
-			weight.hole_depth = p[9];
-			return weight;
-		}
-
-
-		static std::tuple<std::string_view, std::string_view> vecparms_desccription(int index) {
-			static std::array description{
-				std::tuple{"double height[3] = {", ", "},
-				std::tuple{ "", ", " },
-				std::tuple{ "", "};\n" },
-				std::tuple{ "double holes = " , ";\n" },
-				std::tuple{ "double hole_lines = " , ";\n" },
-				std::tuple{ "double cells_coveredness = ", ";\n" },
-				std::tuple{ "double row_transition = ", ";\n" },
-				std::tuple{ "double col_transition = ", ";\n" },
-				std::tuple{ "double well_depth = ",";\n" },
-				std::tuple{ "double hole_depth = ",";\n" }
-			};
-			if (index < 0 || index >= description.size())
-				return { "","" };
-			return description[index];
-		}
-
-		BoardWeights backup() {
-			return BoardWeights{
-			.height = {-12, 0, 0},
-			.holes = -16,
-			.hole_lines = -48,
-			.cells_coveredness = -16,
-			.row_transition = -16,
-			.col_transition = -16,
-			.well_depth = -16,
-			.hole_depth = -16,
-			};
-
-			/*
-			clear: 11071811  parms:
-			[
-			  double height[3] = {-10.4699, 0, 0};
-			  double holes = 0;
-			  double hole_lines = -23.3727;
-			  double cells_coveredness = -6.11707;
-			  double row_transition = -7.52108;
-			  double col_transition = -8.00883;
-			  double well_depth = -12.1257;
-			  double hole_depth = -4.91563;
-			]
-			*/
-
-			/*
-			clear: 23412091	 parms:
-			[
-			  double height[3] = {-9.37017, 0, 0};
-			  double holes = 0;
-			  double hole_lines = -22.5436;
-			  double cells_coveredness = -15.8851;
-			  double row_transition = -11.7652;
-			  double col_transition = -12.645;
-			  double well_depth = -19.8315;
-			  double hole_depth = -14.8497;
-			]
-			*/
-		}
-
-
-	}board_weights;
-
-	struct PlacementWeights {
-		double b2b_clear = 500;
-		double clear1 = 0; //-400;
-		double clear2 = 0; //-375;
-		double clear3 = 0; //-350;
-		double clear4 = 240; //360;
-		double tspin1 = 180; //120;
-		double tspin2 = 640;
-		double tspin3 = 910;
-		double mini_tspin = -120;
-		double perfect_clear = 1200;
-		double combo_garbage = 140; //230;
-		double spike = 0; //100;
-		//
-		double back_to_back = 500;
-		double wasted_t = -350;
-		double jeopardy = -300;// -300;
-		double soft_drop = -20;
-
-		static auto default_args() {
-			PlacementWeights p{
-				.b2b_clear = 50,
-				.clear1 = 50,
-				.clear2 = 50,
-				.clear3 = 50,
-				.clear4 = 50,
-				.tspin1 = 50,
-				.tspin2 = 50,
-				.tspin3 = 50,
-				.mini_tspin = 50,
-				.perfect_clear = 250,
-				.combo_garbage = 50,
-				.spike = 50,
-				.back_to_back = 50,
-				.wasted_t = -50,
-				.jeopardy = -50,
-				.soft_drop = -5
-			};
-
-			return p;
-		}
-
-	} placement_weights;
-
-	struct Result {
-		int clear = 0;
-		int combo = 0;
-		bool b2b = false;
-		int attack = 0;
-		int alive = 1;
-		int max_attack = 0;
-		TSpinType tspin = TSpinType::None;
-	};
-
-	struct Evaluation {
-		Value eval;
-		Reward reward;
-	};
-
-	Evaluator(TreeContext* _ctx) :context(_ctx) {}
-
-	double get_spike_factor() {
-		return placement_weights.spike;
+	static constexpr std::uint64_t splitmix64(std::uint64_t x) noexcept {
+		x += 0x9E3779B97F4A7C15ULL;
+		x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+		return x ^ (x >> 31);
 	}
 
-	std::optional<TetrisNode> tslot_tsd(const TetrisMap& map) {
-		for (auto x = 0; x < map.width - 2; x++) {
-			const auto h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
-			if (h1 <= h2 - 1 && map(x, h2) && !map(x, h2 + 1) && map(x, h2 + 2)) {
-				return std::make_optional<TetrisNode>(Piece::T, x, h2, 2);
-			}
+	void reseed(std::uint64_t seed) noexcept {
+		s0 = splitmix64(seed);
+		s1 = splitmix64(seed + 0x9E3779B97F4A7C15ULL);
+		if ((s0 | s1) == 0) {
+			s0 = 1;
 		}
-		for (auto x = 0; x < map.width - 2; x++) {
-			const auto h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
-			if (h1 <= h0 - 1 && map(x + 2, h0) && !map(x + 2, h0 + 1) && map(x + 2, h0 + 2)) {
-				return std::make_optional<TetrisNode>(Piece::T, x, h0, 2);
-			}
-		}
-		return std::nullopt;
 	}
 
-	std::optional<TetrisNode> tslot_tst(const TetrisMap& map) {
-		for (auto x = 0; x < map.width - 2; x++) {
-			const auto h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
-			if (h0 <= h1 && h1 < h2) {
-				if (map(x - 1, h1 + 1) == map(x - 1, h1 + 2) &&
-					!map(x + 1, h1 - 1) &&
-					!map(x + 2, h1) && !map(x + 2, h1 - 1) && !map(x + 2, h1 - 2) && !map(x + 2, h1 + 1) && map(x + 2, h1 + 2)
-					) {
-					return std::make_optional<TetrisNode>(Piece::T, x + 1, h1 - 2, 3);
-				}
-			}
-			else if (h2 <= h1 && h1 < h0) {
-				if (map(x + 3, h1 + 1) == map(x + 3, h1 + 2) &&
-					!map(x + 1, h1 - 1) &&
-					!map(x, h1) && !map(x, h1 - 1) && !map(x, h1 - 2) && !map(x, h1 + 1) && map(x, h1 + 2)
-					) {
-					return std::make_optional<TetrisNode>(Piece::T, x - 1, h1 - 2, 1);
-				}
-			}
-		}
-		return std::nullopt;
+	std::uint64_t operator()() noexcept {
+		const std::uint64_t r = s0 + s1, x = s1 ^ s0;
+		s0 = std::rotl(s0, 24) ^ x ^ (x << 16);
+		s1 = std::rotl(x, 37);
+		return r;
 	}
 
-	std::optional<TetrisNode> cave_tslot(const TetrisMap& map, const TetrisNode& piece) {
-		auto node = piece.drop(map);
-		auto x = node.x, y = node.y;
-		if (node.rs == 1) {
-			if (!map(x, y + 1) && map(x, y) && map(x, y + 2) && map(x + 2, y)) {
-				return std::make_optional<TetrisNode>(Piece::T, x, y, 2);
-			}
-			else if (
-				!map(x + 2, y) && !map(x + 3, y) && !map(x + 2, y - 1) &&
-				map(x, y + 1) && map(x + 3, y + 1) && map(x + 1, y - 1) && map(x + 3, y - 1)
-				) {
-				return std::make_optional<TetrisNode>(Piece::T, x + 1, y - 1, 2);
-			}
-		}
-		else if (node.rs == 3) {
-			if (!map(x + 2, y + 1) && map(x, y) && map(x + 2, y + 2) && map(x + 2, y)) {
-				return std::make_optional<TetrisNode>(Piece::T, x, y, 2);
-			}
-			else if (
-				!map(x, y) && !map(x - 1, y) && !map(x, y - 1) &&
-				map(x - 1, y + 1) && map(x - 1, y - 1) && map(x + 1, y - 1) && map(x + 2, y + 1)
-				) {
-				return std::make_optional<TetrisNode>(Piece::T, x - 1, y - 1, 2);
-			}
-		}
-		return std::nullopt;
-	};
-
-	int getComboAtt(int combo) {
-		const auto& comboCfg = combo_table;
-		return comboCfg[std::min(comboCfg.size() - 1, static_cast<std::size_t>(std::max(0, combo)))];
+	double u01() noexcept {
+		return std::clamp(((*this)() >> 11) * (1.0 / 9007199254740992.0), 1e-12, 1.0 - 1e-12);
 	}
 
-	int first_combo_accumulate_greater() {
-		static int ret = [&]() {
-			int i = 0, acc = 0;
-			for (; i < combo_table.size() && acc < 6; i++) {
-				acc += combo_table[i];
-			}
-			return i;
-			}();
-		return ret;
+	double normal() noexcept {
+		if (has_spare) {
+			has_spare = false;
+			return spare;
+		}
+		double u = 0, v = 0, s = 0;
+		do {
+			u = 2.0 * u01() - 1.0;
+			v = 2.0 * u01() - 1.0;
+			s = u * u + v * v;
+		} while (s >= 1.0 || s <= 1e-15);
+		const double m = std::sqrt(-2.0 * std::log(s) / s);
+		spare = v * m;
+		has_spare = true;
+		return u * m;
 	}
 
-	Result get(const Result& status, TetrisNode& lp, const TetrisMap& map, int clear, Piece next_node, int upAtt) {
-		auto result = status;
-		auto safe = getSafe(map, next_node);
-		result.clear = clear;
-		result.attack = 0;
-		//get TSpinType
-		if (lp.type == Piece::T && clear > 0 && lp.lastRotate) {
-			lp.typeTSpin = lp.spin ? (clear == 1 && lp.mini ? TSpinType::TSpinMini : TSpinType::TSpin) : TSpinType::None;
+	double gamma(double a, double scale) noexcept {
+		a = std::max(a, 1e-6);
+		if (a < 1.0) {
+			return gamma(a + 1.0, scale) * std::pow(u01(), 1.0 / a);
 		}
-		result.tspin = lp.typeTSpin;
-		result.b2b = (status.b2b && result.clear == 0) || result.clear == 4 || (result.clear != 0 && result.tspin != TSpinType::None);
-		result.combo = result.clear > 0 ? result.combo + 1 : 0;
-		bool b2b = result.b2b && status.b2b;
-		if (result.clear) {
-			switch (result.tspin) {
-			case TSpinType::None:
-				result.attack += clears[clear] + (clear == 4 ? b2b : 0); break;
-			default:
-				result.attack += clear * 2 - (result.tspin == TSpinType::TSpinMini) + b2b * (clear == 3 ? 2 : 1); break;
+		const double d = a - 1.0 / 3.0, c = 1.0 / std::sqrt(9.0 * d);
+		while (true) {
+			const double z = normal();
+			double v = 1.0 + c * z;
+			if (v <= 0.0) {
+				continue;
 			}
-			result.attack += getComboAtt(result.combo - 1);
-			if (map.count == 0)
-				result.attack += 6;
+			v = v * v * v;
+			const double u = u01(), z2 = z * z;
+			if (u < 1.0 - 0.0331 * z2 * z2
+				|| std::log(u) < 0.5 * z2 + d * (1.0 - v + std::log(v))) {
+				return d * v * scale;
+			}
 		}
-		else
-			result.max_attack = 0;
-		result.max_attack = std::max(result.max_attack, result.attack);
-		auto map_rise = result.clear > 0 ? 0 : upAtt;
-		result.alive = safe < 0 ? 0 : (safe - map_rise <= 0 ? -1 : 1);
-		return result;
 	}
 
-	Evaluation evalute(const TetrisNode& node, TetrisMap& _map, Piece hold, std::vector<Piece>* nexts,
-		int index, int needSd, Result& status, Result& prev_status, int upAtt, int erase_piece) {
+private:
+	bool has_spare = false;
+	double spare = 0.0;
+};
 
-		TetrisMap* map_ptr = &_map;
-		double transient_eval = 0, acc_eval = 0;
+struct CredibleInterval {
+	double mean, std_dev, lower_95, upper_95;
+};
 
-		transient_eval += (status.clear == 0 && upAtt > 0 && status.alive == -1) ? std::numeric_limits<double>::lowest() / 1e290 : 0;
+// ---------------------------------------------------------------------------
+//  Belief：连续回报用 NIG 共轭后验，离散胜负用 Beta 共轭后验。
+//  参考实现 C6：支持方差与 95% 贝叶斯可信区间。
+// ---------------------------------------------------------------------------
+template <bool Cont>
+struct Belief {
+	double mu0 = 0.5, n0 = 2.0, var0 = 1.0, obs_n = 0.0, obs_sum = 0.0, obs_m2 = 0.0;
 
-		auto highest_point = _map.roof;
-		transient_eval += board_weights.height[0] * highest_point;
-		transient_eval += board_weights.height[1] * bitwise::max(highest_point - 10, 0);
-		transient_eval += board_weights.height[2] * bitwise::max(highest_point - 15, 0);
-
-		auto ts = std::max<int>(std::count(nexts->begin() + index, nexts->end(), Piece::T) + static_cast<int>(hold == Piece::T), 1);
-		//ts -= static_cast<int>(node.type == Piece::T);
-
-		/*if (_map.roof >= 15)
-			ts = 0;*/
-
-		if (ts > 0)
-			map_ptr = new TetrisMap(_map);
-
-		auto& map = *map_ptr;
-
-
-		auto sigmoid = [](double x) -> double {
-			return 1. / (1. + std::exp(-x));
-			};
-
-
-#ifndef CLASSIC
-		for (auto i = 0; i < ts; i++) {
-			auto lines = -1;
-			std::optional<TetrisNode> piece;
-			if (piece = tslot_tsd(map)) {
-				lines = piece->fillRows(map, piece->x, piece->y, piece->rs);
-			}
-			else if (piece = tslot_tst(map)) {
-				auto piece_cave = cave_tslot(map, *piece);
-				if (piece_cave) {
-					piece = piece_cave;
-					lines = piece->fillRows(map, piece->x, piece->y, piece->rs);
-				}
-				else if (
-					map(piece->x, piece->y) +
-					map(piece->x, piece->y + 2) +
-					map(piece->x + 2, piece->y) +
-					map(piece->x + 2, piece->y + 2) >= 3
-					&& !piece->check(map, piece->x, piece->y - 1)) {
-					if (auto imperial = *piece; (imperial.rs ^= 2, true) && imperial.check(map) && imperial.getDrop(map) == 0) {
-						piece = imperial;
-					}
-					lines = piece->fillRows(map, piece->x, piece->y, piece->rs);
-				}
-				else {
-					piece = std::nullopt;
-				}
-			}
-			else {
-				break;
-			}
-
-			auto sign = 1;// 1 - 2 * (/*context->root->get_props()*/prev_status.b2b && !status.b2b);
-			switch (lines)
-			{
-			case 0: [[fallthrough]];
-			case 1:
-				transient_eval += sign * board_weights.tslot[lines];
-				goto detect_tspine_out;
-			case 2: [[fallthrough]];
-			case 3:
-				transient_eval += sign * board_weights.tslot[lines];
-				piece->attach(map);
-				break;
-			default:
-				goto detect_tspine_out;
-			}
-		}
-	detect_tspine_out:
-#endif
-
-		if (board_weights.well_depth != 0 || board_weights.hole_depth != 0) { //wells
-			auto well_depth = 0, hole_depth = 0;
-#define macro_row_bit(v, mask) (((2 << map.width) + 1 | (v) << 1) >> x & mask)
-			for (auto x = 0; x < map.width; x++)
-				for (auto y = map.roof - 1, cy = map.top[x]; y >= 0; y--) {
-					auto c = 0, cu = 0, bits = 0;
-					for (auto y1 = y; y1 >= 0; y1--) {
-						if (y1 >= cy && macro_row_bit(map[y1], 7) == 5) {
-							cu++;
-							y--;
-						}
-						else if (y1 < cy && macro_row_bit(map[y1], 3) >> 1 == 0) {
-							c++;
-							y--;
-						}
-						else
-							break;
-					}
-					well_depth += cu;
-					hole_depth += c;
-				}
-#undef marco_row_bit
-			transient_eval += board_weights.well_depth * well_depth;
-			transient_eval += board_weights.hole_depth * hole_depth;
-		}
-
-		/*if (board_weights.bumpiness != 0) {
-			auto bumpiness = 0;
-			for (auto x = 0; x + 1 < map.width; x++) {
-				 auto sq = std::abs(map.top[x] - map.top[x + 1]);
-				 bumpiness += sq;
-			}
-			transient_eval += board_weights.bumpiness * bumpiness;
-		}*/
-
-		if (board_weights.row_transition != 0 || board_weights.col_transition != 0)
-		{
-			int row_trans = 0, col_trans = 0, row_bits = (1 << map.width) - 1;
-#define macro_side_fill(v) (v | (1 << map.width - 1))
-			for (int y = map.roof - 1; y >= 0; y--) {
-				row_trans += BitCount(macro_side_fill(map[y]) ^ macro_side_fill(map[y] >> 1));
-				col_trans += BitCount(map[y] ^ map[bitwise::min(y + 1, map.height - 1)]);
-				row_trans += ~map(0, y) & 1;
-				row_trans += ~map(map.width - 1, y) & 1;
-			}
-			col_trans += map.roof == map.height ? BitCount(map[map.height - 1] ^ row_bits) : map.width;
-			col_trans += BitCount(map[0] ^ row_bits);
-			row_trans += 2 * (map.height - map.roof);
-#undef marco_side_fill
-			transient_eval += board_weights.row_transition * row_trans;
-			transient_eval += board_weights.col_transition * col_trans;
-		}
-
-		double covered = 0;
-		{ //holes
-			auto get_coveredcells_on = [&map](int hole_top_y, int hole_top_bits) {
-				auto covered = 0, hy = map.roof;
-				for (int y = hole_top_y; y < bitwise::min(hy, map.roof); y++) {
-					int check = hole_top_bits & map[y];
-					if (check == 0)
-						break;
-					covered += BitCount(check);
-				}
-				return covered;
-				};
-
-			auto holes = 0, cover_bits = 0, hole_lines = 0;
-			for (int y = map.roof - 1; y >= 0; y--) {
-				cover_bits |= map[y];
-				int check = cover_bits ^ map[y];
-				if (check != 0) {
-					holes += BitCount(check);
-					hole_lines++;
-					covered += get_coveredcells_on(y + 1, check) * double(y + 1) / map.roof;
-				}
-			}
-
-			transient_eval += board_weights.hole_lines * hole_lines;
-			transient_eval += board_weights.holes * holes;
-			transient_eval += board_weights.cells_coveredness * covered;
-		}
-
-		if (map_ptr != &_map) {
-			delete map_ptr;
-		}
-
-#ifndef CLASSIC
-		if (status.b2b)
-			transient_eval += placement_weights.back_to_back;
-#endif
-
-		if (status.clear <= prev_status.clear && status.clear == 0) {
-			double hy = node.mean_y() + 1;
-			transient_eval += placement_weights.jeopardy * hy / (_map.roof + 1.);
-		}
-
-		//acc_value
-		acc_eval += needSd * placement_weights.soft_drop;
-
-		if (node.type == Piece::T) {
-			if (!(node.typeTSpin == TSpinType::TSpin && status.clear > 1)) {
-				acc_eval += placement_weights.wasted_t;
-			}
-		}
-
-		/*if (prev_status.combo == 1 && status.clear == 0) {
-			acc_eval += -100;
-		}
-
-		if (!(prev_status.clear > 0 && prev_status.b2b) && (status.clear > 0 && status.b2b) && status.combo < 6) {
-			acc_eval += -150;
-		}*/
-
-		if (status.clear) [[unlikely]] {
-			auto comboAtt = getComboAtt(status.combo - 1);
-			acc_eval += comboAtt * placement_weights.combo_garbage * std::log2(status.combo);
-
-			if (_map.count == 0)
-				acc_eval += placement_weights.perfect_clear;
-			if (status.b2b && prev_status.b2b)
-				acc_eval += placement_weights.b2b_clear;
-			switch (status.clear) {
-			case 1:
-				if (status.tspin == TSpinType::TSpin)
-					acc_eval += placement_weights.tspin1;
-				else if (status.tspin == TSpinType::TSpinMini)
-					acc_eval += placement_weights.mini_tspin;
-				else
-					acc_eval += placement_weights.clear1;
-				break;
-			case 2:
-				if (status.tspin == TSpinType::TSpin)
-					acc_eval += placement_weights.tspin2;
-				else
-					acc_eval += placement_weights.clear2;
-				break;
-			case 3:
-				if (status.tspin == TSpinType::TSpin)
-					acc_eval += placement_weights.tspin3;
-				else
-					acc_eval += placement_weights.clear3;
-				break;
-			case 4:
-				acc_eval += placement_weights.clear4;
-				break;
-			}
-		}
-
-		return {
-			Value{transient_eval, 0},
-			Reward{
-#ifdef CLASSIC
-			0
-#else
-			acc_eval
-#endif
-			, status.clear > 0 ? status.attack : -1}
-		};
+	void init_root() noexcept {
+		mu0 = Cont ? 0.0 : 0.5;
+		n0 = Cont ? 0.0 : 2.0;
+		var0 = 1.0;
+		obs_n = obs_sum = obs_m2 = 0.0;
 	}
 
-	int getSafe(const TetrisMap& map, Piece next_node) {
-		int safe = std::numeric_limits<int>::max();
-		if (next_node != Piece::None) [[likely]] {
-			safe = context->getNode(next_node).getDrop(map);
+	void init_child(double m, double s, double pv) noexcept {
+		mu0 = Cont ? m : std::clamp(m, 1e-4, 1.0 - 1e-4);
+		n0 = std::max(1.0, s);
+		var0 = std::max(1e-6, pv);
+		obs_n = obs_sum = obs_m2 = 0.0;
+	}
+
+	void update(double r) noexcept {
+		obs_n += 1.0;
+		if constexpr (Cont) {
+			const double d = r - obs_sum;
+			obs_sum += d / obs_n;
+			obs_m2 += d * (r - obs_sum);
 		}
 		else {
-			for (auto type = 0; type < 7; type++) {
-				auto& virtualNode = context->getNode(static_cast<Piece>(type));
-				auto dropDis = virtualNode.getDrop(map);
-				safe = bitwise::min(dropDis, safe);
-				if (safe == -1)
-					break;
-			}
-		}
-		return safe;
-	}
-};
-
-//#define USE_MEMORY_BUFFER
-// NOTE: legacy TreeMonitor / monitoring block 已移除（原本就被 HERE_FOJD 关掉，属死代码）。
-
-export template< class T, bool condition>
-using Activate = std::conditional_t<condition, T, std::type_identity<void>>;
-
-export template<class TreeNode>
-struct PolymorphicManager {
-	static constexpr bool memory_buffer_enabled = false;
-	struct Base {
-		std::conditional_t<memory_buffer_enabled,
-			std::pmr::unsynchronized_pool_resource,
-			std::pmr::synchronized_pool_resource> pool;
-		std::pmr::polymorphic_allocator<TreeNode> alloc;
-	};
-
-	struct diy_monotonic_buffer_resource : public std::pmr::monotonic_buffer_resource {
-		using std::pmr::monotonic_buffer_resource::monotonic_buffer_resource;
-		void* do_allocate(std::size_t bytes, std::size_t alignment) override {
-			std::lock_guard guard(mtx);
-			void* p = std::pmr::monotonic_buffer_resource::do_allocate(bytes, alignment);
-			return p;
-		}
-
-		void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
-			std::lock_guard guard(mtx);
-			std::pmr::monotonic_buffer_resource::do_deallocate(p, bytes, alignment);
-		}
-
-		using mutex_type = atomic_shared_mutex<>;
-		mutex_type mtx;
-	};
-
-	struct Extra { //memory resource pool
-		const std::size_t nodes_reserved = 1000;
-		std::vector<std::byte> buf;
-		diy_monotonic_buffer_resource res;
-	};
-
-	struct Certain : Base, Activate<Extra, memory_buffer_enabled> {};
-};
-
-export template<class TreeNode, bool allocator_enabled = true>
-class NodeMemoryAllocator : public Activate<typename PolymorphicManager<TreeNode>::Certain, allocator_enabled> {
-public:
-	static constexpr auto& memory_buffer_enabled = PolymorphicManager<TreeNode>::memory_buffer_enabled;
-	NodeMemoryAllocator() {
-		if constexpr (memory_buffer_enabled) {
-			constexpr bool use_extra = false;
-			this->buf.resize(sizeof(TreeNode) * this->nodes_reserved);
-			InitClass(this->res, this->buf.data(), this->buf.size(), &this->pool);
-			InitClass(this->alloc, &this->res);
+			obs_sum += r;
 		}
 	}
 
-	auto& get_alloc() {
-		return this->alloc;
-	}
-
-	template<class... Args>
-	TreeNode* alloc_node(Args&&... args) {
-		TreeNode* ptr = nullptr;
-		try {
-			if constexpr (allocator_enabled) {
-				ptr = get_alloc().template new_object<TreeNode>(std::forward<Args>(args)...);
-			}
-			else {
-				ptr = new TreeNode(std::forward<Args>(args)...);
-			}
-		}
-		catch (const std::bad_alloc& e) {
-			if constexpr (true) {
-				//std::osyncstream(std::cerr) << e.what() << "\n";
-			}
-		}
-		return ptr;
-	}
-
-	void dealloc_node(TreeNode* ptr, int type = 0) {
-		if constexpr (allocator_enabled) {
-			get_alloc().delete_object(ptr);
-		}
-		else {
-			delete ptr;
-		}
-		return;
-	}
-};
-
-// ============================================================================
-//  诊断追踪（默认关闭）
-//
-//  环境变量：
-//    TETRIS_TRACE_FILE=<路径>   开启，每轮 getBest 写一条 turn 记录（JSONL）
-//    TETRIS_TRACE_RUNS=1        额外记录每次扩展的搜索路径与最佳项替换采样
-//
-//  说明：这是诊断证据文件，不是用户可见消息，因此用独立 ofstream 而不是
-//  utils::console（异步队列会干扰时序与吞吐测量）。
-// ============================================================================
-// 盘面安全项在价值里的权重（越大越保守；攻击为主，安全用来破等值）。
-inline constexpr double tetris_board_weight = 0.01;
-
-// 战略项（对齐人类打法的 b2b + powerstack 思路）：
-//  - 保持 b2b（不消行、或消 4 行 / T-Spin）-> 奖励
-//  - 打断 b2b（消 1~3 行且非 T-Spin）-> 重罚
-//  - 无消行时，若盘面已“堆高且有井且顶面平整”-> 视为 powerstack 蓄爆，给奖励
-inline constexpr double k_b2b_keep_bonus = 0.6;
-inline constexpr double k_b2b_break_penalty = 1.2;
-inline constexpr double k_powerstack_bonus = 0.4;
-
-// “一击必杀”潜力：井深（可做 tetris）+ 待爆行（差一格满）+ 顶面平整度。
-// 高算力的意义就是更深/更广地搜索能把潜力兑现成最大单次攻击的线路。
-inline double burst_potential(const TetrisMap& map) {
-	double well = 0.0;
-	for (int x = 0; x < map.width; ++x) {
-		const int left = x > 0 ? map.top[x - 1] : 20;
-		const int right = x + 1 < map.width ? map.top[x + 1] : 20;
-		const int lowest = (std::min)(left, right);
-		if (lowest - map.top[x] >= 2) {
-			well += static_cast<double>(lowest - map.top[x]);
-		}
-	}
-	int ready_rows = 0;
-	const int full = (1 << map.width) - 1;
-	for (int y = 0; y < map.roof; ++y) {
-		const int row = map[y] & full;
-		if (row != full && std::popcount(static_cast<unsigned>(row)) == map.width - 1) {
-			++ready_rows;
-		}
-	}
-	double roughness = 0.0;
-	for (int x = 0; x + 1 < map.width; ++x) {
-		roughness += std::abs(map.top[x] - map.top[x + 1]);
-	}
-	const double flat = 1.0 / (1.0 + roughness);
-	return well * 0.6 + ready_rows * 0.8 + flat;
-}
-
-inline constexpr double k_burst_weight = 0.06;
-inline constexpr double k_max_hit_weight = 0.25;
-
-inline double powerstack_metric(const TetrisMap& map) {
-	int max_h = 0, min_h = 0x7fffffff;
-	for (int x = 0; x < map.width; ++x) {
-		max_h = (std::max)(max_h, map.top[x]);
-		min_h = (std::min)(min_h, map.top[x]);
-	}
-	if (max_h < 8 || max_h - min_h < 2) {
-		return 0.0;
-	}
-	double roughness = 0.0;
-	for (int x = 0; x + 1 < map.width; ++x) {
-		roughness += std::abs(map.top[x] - map.top[x + 1]);
-	}
-	const double flat = 1.0 - roughness / (static_cast<double>(map.width) * 3.0);
-	return flat > 0.0 ? flat : 0.0;
-}
-
-namespace tetris_trace {
-
-	inline const char* trace_path() {
-		const char* path = std::getenv("TETRIS_TRACE_FILE");
-		return (path != nullptr && *path != '\0') ? path : nullptr;
-	}
-
-	inline bool enabled() {
-		static const bool on = trace_path() != nullptr;
-		return on;
-	}
-
-	inline bool detail_enabled() {
-		static const bool on = std::getenv("TETRIS_TRACE_RUNS") != nullptr;
-		return on;
-	}
-
-	inline std::ofstream& out() {
-		static std::ofstream file = [] {
-			const char* path = trace_path();
-			return std::ofstream(path != nullptr ? path : "tetris_trace.jsonl",
-				std::ios::out | std::ios::trunc | std::ios::binary);
-			}();
-		return file;
-	}
-
-	inline void write(const std::string& line) {
-		if (!enabled()) {
+	void merge_obs(const Belief& o) noexcept {
+		if (o.obs_n <= 0.0) {
 			return;
 		}
-		static std::mutex m;
-		std::lock_guard guard(m);
-		out() << line << '\n';
-	}
-
-	inline std::string num(double v) {
-		char buf[48];
-		std::snprintf(buf, sizeof(buf), "%.5g", v);
-		return buf;
-	}
-
-	// JSON 字符串里只允许 ASCII 安全字符，info 是内部常量，直接透传即可。
-	inline std::string escaped(const std::string& s) {
-		std::string r;
-		r.reserve(s.size());
-		for (char c : s) {
-			if (c == '"' || c == '\\') {
-				r.push_back('\\');
+		if constexpr (Cont) {
+			if (obs_n <= 0.0) {
+				obs_n = o.obs_n;
+				obs_sum = o.obs_sum;
+				obs_m2 = o.obs_m2;
+				return;
 			}
-			r.push_back(c);
+			const double n12 = obs_n + o.obs_n, d = o.obs_sum - obs_sum;
+			obs_sum = (obs_n * obs_sum + o.obs_n * o.obs_sum) / n12;
+			obs_m2 += o.obs_m2 + d * d * (obs_n * o.obs_n / n12);
+			obs_n = n12;
+		}
+		else {
+			obs_n += o.obs_n;
+			obs_sum += o.obs_sum;
+		}
+	}
+
+	[[nodiscard]] double mean() const noexcept {
+		const double dn = n0 + obs_n;
+		if (dn <= 0.0) {
+			return mu0;
+		}
+		return Cont ? (n0 * mu0 + obs_n * obs_sum) / dn : (n0 * mu0 + obs_sum) / dn;
+	}
+
+	[[nodiscard]] double var_scale() const noexcept {
+		if constexpr (Cont) {
+			const double a = 2.0 + 0.5 * (n0 + obs_n);
+			const double gap = (obs_n > 0.0 && n0 > 0.0)
+				? (n0 * obs_n * (obs_sum - mu0) * (obs_sum - mu0)) / (2.0 * (n0 + obs_n))
+				: 0.0;
+			return (var0 * (1.0 + 0.5 * n0) + 0.5 * obs_m2 + gap) / std::max(1.0, a - 1.0);
+		}
+		else {
+			const double m = mean();
+			return (m * (1.0 - m)) / (n0 + obs_n + 1.0);
+		}
+	}
+
+	[[nodiscard]] double sample(FastRNG& rng, double tau) const noexcept {
+		if constexpr (Cont) {
+			const double eff = std::max(1.0, n0 + obs_n), sd = std::sqrt(var_scale() / (eff * tau));
+			if (obs_n >= 4.0) {
+				return mean() + sd * rng.normal();
+			}
+			const double a = 2.0 + 0.5 * (n0 + obs_n), b = var_scale() * std::max(1.0, a - 1.0);
+			const double prec = std::max(rng.gamma(a, 1.0 / std::max(b, 1e-9)), 1e-9);
+			return mean() + std::sqrt(1.0 / (prec * eff * tau)) * rng.normal();
+		}
+		else {
+			const double al = n0 * mu0 + obs_sum, be = n0 * (1.0 - mu0) + (obs_n - obs_sum);
+			if (al * tau >= 4.0 && be * tau >= 4.0) {
+				const double m = al / (al + be), sd = std::sqrt(m * (1.0 - m) / ((al + be) * tau + 1.0));
+				return std::clamp(m + sd * rng.normal(), 0.0, 1.0);
+			}
+			const double x = rng.gamma(al * tau, 1.0), y = rng.gamma(be * tau, 1.0);
+			return (x + y > 0.0) ? std::clamp(x / (x + y), 0.0, 1.0) : mean();
+		}
+	}
+
+	[[nodiscard]] CredibleInterval ci95() const noexcept {
+		const double m = mean();
+		if constexpr (Cont) {
+			const double eff = std::max(1.0, n0 + obs_n), df = 4.0 + n0 + obs_n, sd = std::sqrt(var_scale() / eff);
+			const double tc = 1.96 + 2.37 / std::max(1.0, df - 1.5);
+			return { m, sd, m - tc * sd, m + tc * sd };
+		}
+		else {
+			const double al = std::max(n0 * mu0 + obs_sum, 1e-9);
+			const double be = std::max(n0 * (1.0 - mu0) + obs_n - obs_sum, 1e-9);
+			const double sd = std::sqrt(var_scale()), lmu = std::log(al / be);
+			const double lsd = std::sqrt(1.0 / al + 1.0 / be);
+			auto sig = [](double z) { return 1.0 / (1.0 + std::exp(-z)); };
+			return { m, sd, sig(lmu - 1.96 * lsd), sig(lmu + 1.96 * lsd) };
+		}
+	}
+};
+
+// ---------------------------------------------------------------------------
+//  Schedule：预算感知自适应调度（C9）与无限时间渐近完备性（C10）。
+// ---------------------------------------------------------------------------
+struct Schedule {
+	double omega = 1.0, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
+	double n0_min = 1.0, n0_max = 50.0, child_n0_cap = 5.0, pw_coef = 2.5, pw_pow = 0.5;
+	double anytime_eps_coef = 0.03;
+
+	double tau(double p) const noexcept {
+		return std::min(tau_max, std::pow(1.0 - p, -omega));
+	}
+	double kappa(double p, std::size_t n) const noexcept {
+		return std::min(kappa_max, kappa0 * std::min(std::pow(1.0 - p, -eta), std::sqrt(n + 1.0)));
+	}
+	double n0_meta(double p) const noexcept {
+		return n0_min + (n0_max - n0_min) * p;
+	}
+	double n0_child(double p, std::size_t pn) const noexcept {
+		return std::min(n0_min + (child_n0_cap - n0_min) * p, std::max(1.0, 0.25 * pn));
+	}
+	std::size_t pw_limit(std::size_t n) const noexcept {
+		return std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(pw_coef * std::pow(n + 1.0, pw_pow))));
+	}
+};
+
+}  // namespace pw
+
+// ============================================================================
+//  横→竖棋盘视图与评估（导出给单元测试 / 实验台使用）
+// ============================================================================
+export namespace pw {
+
+inline constexpr int kWidth = 10;
+inline constexpr int kVisibleH = 20;
+inline constexpr int kTotalH = 40;
+
+// 参考实现的 piece id：I=0,O=1,T=2,S=3,Z=4,J=5,L=6；
+// 本项目 Piece：O=0,I=1,T=2,L=3,J=4,S=5,Z=6。
+constexpr int piece_id(Piece p) noexcept {
+	switch (p) {
+	case Piece::I: return 0;
+	case Piece::O: return 1;
+	case Piece::T: return 2;
+	case Piece::S: return 3;
+	case Piece::Z: return 4;
+	case Piece::J: return 5;
+	case Piece::L: return 6;
+	default: return -1;
+	}
+}
+
+constexpr Piece piece_from_id(int id) noexcept {
+	switch (id) {
+	case 0: return Piece::I;
+	case 1: return Piece::O;
+	case 2: return Piece::T;
+	case 3: return Piece::S;
+	case 4: return Piece::Z;
+	case 5: return Piece::J;
+	case 6: return Piece::L;
+	default: return Piece::None;
+	}
+}
+
+// 参考实现是竖板：cols[x] 的 bit y 表示 (x, y) 被占用。
+// 本项目是横板：TetrisMap::data[y] 的 bit x 表示 (x, y) 被占用。
+// from() 是唯一的转置点（y 轴不翻转）。
+struct Board {
+	std::array<std::uint64_t, kWidth> cols{};
+	std::array<int, kWidth> heights{};
+
+	static Board from(const TetrisMap& map) noexcept {
+		Board b{};
+		const int rows = (std::min)(map.height, 64);
+		for (int y = 0; y < rows; ++y) {
+			std::uint32_t row = static_cast<std::uint32_t>(map.data[y]) & ((1u << kWidth) - 1u);
+			while (row != 0u) {
+				const int x = std::countr_zero(row);
+				b.cols[x] |= (std::uint64_t{ 1 } << y);
+				row &= row - 1u;
+			}
+		}
+		b.recompute_heights();
+		return b;
+	}
+
+	void recompute_heights() noexcept {
+		for (int x = 0; x < kWidth; ++x) {
+			heights[x] = 64 - std::countl_zero(cols[x]);
+		}
+	}
+
+	[[nodiscard]] bool is_occupied(int x, int y) const noexcept {
+		return (x < 0 || x >= kWidth || y < 0 || y >= kTotalH)
+			? true
+			: (((cols[x] >> y) & 1ULL) != 0ULL);
+	}
+
+	[[nodiscard]] bool is_air_or_empty(int x, int y) const noexcept {
+		return (x < 0 || x >= kWidth || y < 0)
+			? false
+			: (y >= kTotalH ? true : (((cols[x] >> y) & 1ULL) == 0ULL));
+	}
+
+	[[nodiscard]] std::uint64_t clear_mask() const noexcept {
+		std::uint64_t r = cols[0];
+		for (int i = 1; i < kWidth; ++i) {
+			r &= cols[i];
 		}
 		return r;
 	}
-}
 
-export template<class TreeNode>
-class TreeContext :
-	public NodeMemoryAllocator<TreeNode>
-{
-	friend TreeNode;
-public:
-	using Evaluator = Evaluator<TreeContext>;
-	using Result = std::tuple<TetrisNode*, bool>;
-private:
-	std::atomic<size_t> max_nodes{ 20000000 }; // can be overridden by env TETRIS_MAX_NODES
-public:
-	struct NodeDeleter {
-		static void treeDelete(TreeContext* pThis, TreeNode* t) {
-			if (t != nullptr) {
-				auto get_last_branch = [](TreeNode* _node) {
-					auto node = _node;
-					while (!node->children.empty()) {
-						auto& childs = node->children;
-						auto it = childs.begin();
-						while (it + 1 != childs.end() && (*it)->children.empty()) {
-							++it;
-						}
-						node = *it;
-					}
-					if (node != _node) [[likely]] {
-						node = node->parent;
-					}
-					return node;
-					};
-				while (!t->children.empty()) {
-					auto node = get_last_branch(t);
-					for (auto v : node->children) {
-						pThis->dealloc_node(v);
-					}
-					node->children.clear();
-				}
-				pThis->dealloc_node(t);
-			}
+	[[nodiscard]] int count() const noexcept {
+		int r = 0;
+		for (int i = 0; i < kWidth; ++i) {
+			r += std::popcount(cols[i]);
 		}
-
-		static void skip(TreeContext* pThis, TreeNode* _t) {}
-
-		void operator()(TreeNode* p) {
-			using pointer = decltype(&skip);
-			static std::array<pointer, 2> callback{ treeDelete, skip };
-			callback[static_cast<std::size_t>(forbidden)](pThis, p);
-		}
-
-		TreeContext* pThis;
-		bool forbidden = false;
-	};
-
-	using NodeDeleter = NodeDeleter;
-	std::unique_ptr<TreeNode, NodeDeleter> root;
-	Evaluator evalutator{ this };
-	bool isOpenHold = true;
-	std::atomic<int> count = 0;
-	std::vector<Piece> nexts;
-	std::string info;
-	std::vector<std::unique_ptr<lock_free_stack<TreeNode*>>> deads;
-	TreeNode::mutex_type mtx;
-	std::vector<TetrisNode> nodes;
-	TreeNode::mutex_type only_mtx;
-	std::atomic<bool> is_repropating = false;
-
-	// 归一化基线：root 盘面的静态评估。
-	double root_phi = 0.0;
-	// 当前决策面对的对手屋顶高度（对手感知价值用）。
-	double opp_roof = 0.0;
-
-	bool changed = false;
-
-	// ---- 诊断统计（只在开启 trace 时可观察；不影响搜索决策）----
-	std::atomic<int> trace_best_idx{ -1 };          // 当前 root 最优子节点下标
-	std::atomic<int> trace_best_flips{ 0 };         // 本次 run 内最优项被替换次数
-	std::atomic<std::uint64_t> trace_expansions{ 0 };
-	int trace_turn_id = 0;
-	bool trace_has_last = false;
-	TetrisNode trace_last_best{};
-
-	TreeContext(bool delete_byself = false) :
-		root(nullptr, NodeDeleter{ this, delete_byself })
-	{
-		for (int i = 0; i < 2; i++)
-			deads.emplace_back(new lock_free_stack<TreeNode*>);
-	};
-
-	~TreeContext() {
-		root.get_deleter() = get_delefn();
-		root.reset(nullptr);
-		return;
+		return r;
 	}
 
-	NodeDeleter get_delefn() {
-		return NodeDeleter{ this };
-	}
-
-	void save(TreeNode* t, bool used) {
-		if (true) {
-			auto& dead = this->deads.front();
-			while (!dead->empty()) {
-				if (auto node = dead->pop(); node) {
-					this->dealloc_node(*node);
-				}
-			}
-		}
-		while (true) {
-			auto tree = t->list.pop();
-			if (!tree)
-				break;
-			for (auto p : (*tree)->children) {
-				if (p == nullptr)
-					continue;
-				if (p->cur == Piece::None) {
-					auto k = nexts.size() - 1 - used;
-					p->cur = nexts[k];
-				}
-			}
-		}
-	}
-
-	using SaveFnCaller = self_args_func_t<&TreeContext::save>;
-
-	template<class F = SaveFnCaller>
-	TreeNode* createRoot(const TetrisNode& node, const TetrisMap& map, std::vector<Piece>& dp, Piece hold, bool canHold,
-		int b2b, int combo, int dySpawn, F&& fn = [](auto...args) { return std::invoke(args...); }) {
-		count = 0;
-		auto queue = nexts;
-		nexts = dp;
-		nodes.clear();
-
-		//debug_print(map, node.type, nexts, hold);
-		for (auto i = 0; i < 7; i++)
-			nodes.push_back(TetrisNode::spawn(static_cast<Piece>(i), &map, dySpawn));
-		TreeNode* tree = this->alloc_node();
-		if (tree) { //init for root
-			tree->context = this;
-			tree->cur = node.type;
-			tree->map = map;
-			tree->hold = hold;
-			tree->isHoldLock = !canHold;
-			std::memset(&tree->props, 0, sizeof tree->props);
-			tree->props.status.alive = 1;
-			tree->props.status.b2b = b2b;
-			tree->props.status.combo = combo;
-			tree->props.land_node.type = Piece::None;
-			tree->props.land_node.typeTSpin = TSpinType::None;
-		}
-		else {
-			throw std::runtime_error("can't create root");
-		}
-
-		// 归一化基线：root 盘面的静态评估（不含任何落子）。
-		// 之后每个叶子的价值都按 (路径奖励 + 叶面静态评估 - root_phi) / depth 计算，
-		// 使不同深度的节点评估可直接比较。
-		{
-			TetrisMap baseline_map = tree->map;
-			auto baseline_status = tree->props.status;
-			const auto baseline_node = TetrisNode::spawn(node.type, &baseline_map, dySpawn);
-			root_phi = evalutator.evalute(baseline_node, baseline_map, hold, &nexts, 0, 0,
-				baseline_status, baseline_status, 0, 0).eval.value;
-		}
-
-		return update(tree, queue, fn);
-	}
-
-	void debug_print(const TetrisMap& map, Piece cur, std::vector<Piece>& nexts, Piece hold) {
-		std::ostringstream os;
-		os << "{\n";
-		os << " //TetrisMap map(" << map.width << ", " << map.height << ");\n";
-		os << " map[{0}] = {";
-		for (auto i = 0; i < map.roof; i++) {
-			if (i != 0) {
-				os << ", ";
-			}
-			os << map.data[i];
-		}
-		os << "};\n";
-		os << " tn = TetrisNode::spawn(Piece::" << cur << ", &map, dySpawn);\n";
-		os << " rS.displayBag = {";
-		for (auto i = 0; i < nexts.size(); i++) {
-			if (i != 0) {
-				os << ", ";
-			}
-			os << "Piece::" << nexts[i];
-		}
-		os << "};\n";
-		os << " hS.type = Piece::";
-		if (hold == Piece::None) {
-			os << "None";
-		}
-		else {
-			os << hold;
-		}
-		os << ";\n";
-		os << "}\n\n";
-		utils::console("{}", os.str());
-	}
-
-	// root 子节点里 value 最大的下标（诊断用；不加锁，容忍瞬时读撕裂）。
-	int argmax_child(double* out_value = nullptr) const {
-		auto* node = root.get();
-		if (node == nullptr || node->children.empty()) {
-			if (out_value) *out_value = 0.0;
-			return -1;
-		}
-		int best = 0;
-		double best_v = node->children[0]->props.evaluation.value;
-		for (int idx = 1; idx < static_cast<int>(node->children.size()); ++idx) {
-			const double v = node->children[idx]->props.evaluation.value;
-			if (v > best_v) {
-				best_v = v;
-				best = idx;
-			}
-		}
-		if (out_value) *out_value = best_v;
-		return best;
-	}
-
-	// HBTS-MCTS-Adaptive 的探索系数：搜索越久越偏利用。
-	double adaptive_exploration() const {
-		const double n = static_cast<double>(count.load(std::memory_order_relaxed));
-		const double progress = n / (n + 200000.0);
-		return 0.45 - 0.30 * progress;   // 0.45 → 0.15
-	}
-
-	// UCB 选择：同层价值先归一化，再加探索项，避免绝对值尺度被淹没。
-	static TreeNode* ucb_select(TreeNode* parent, double exploration) {
-		auto& childs = parent->children;
-		double mn = std::numeric_limits<double>::max(), mx = std::numeric_limits<double>::lowest();
-		for (auto* c : childs) {
-			const double v = c->props.evaluation.value;
-			mn = (std::min)(mn, v);
-			mx = (std::max)(mx, v);
-		}
-		const double range = (mx - mn) > 1e-9 ? (mx - mn) : 1.0;
-		const double parent_visits = static_cast<double>(parent->visits.load(std::memory_order_relaxed)) + 1.0;
-		const double log_parent = std::log(parent_visits);
-
-		TreeNode* chosen = childs.front();
-		double best = std::numeric_limits<double>::lowest();
-		for (auto* c : childs) {
-			const double q = (c->props.evaluation.value - mn) / range;
-			const double n = static_cast<double>(c->visits.load(std::memory_order_relaxed)) + 1.0;
-			const double score = q + exploration * std::sqrt(log_parent / n);
-			if (score > best) {
-				best = score;
-				chosen = c;
-			}
-		}
-		return chosen;
-	}
-
-	void run(int upAtt, int thread_idx) {
-		const bool detail = tetris_trace::detail_enabled();
-		std::ostringstream path_os;
-		int depth = 0;
-		int i = 0, m = 0;
-		TreeNode* branch = root.get();
-		TreeNode* apex = branch;
-
-		auto test_sorted = [](auto&& branch) {
-			aver::verify(std::is_sorted(branch->children.begin(), branch->children.end(), TreeNode::TreeNodeCompare),
-				"TreeNode children are not sorted");
-			return;
-			};
-
-		const double exploration = adaptive_exploration();
-
-		while (true) {
-			std::shared_lock guard(branch->mtx);
-			test_sorted(branch);
-			branch->visits.fetch_add(1, std::memory_order_relaxed);
-			if (branch->leaf || branch->children.empty())
-				break;
-			auto& childs = branch->children;
-			auto* chosen = ucb_select(branch, exploration);
-			if (detail) {
-				const auto idx = static_cast<int>(std::find(childs.begin(), childs.end(), chosen) - childs.begin());
-				path_os << (depth ? "," : "")
-					<< "{\"i\":" << idx
-					<< ",\"n\":" << childs.size()
-					<< ",\"v\":" << tetris_trace::num(chosen->props.evaluation.value)
-					<< ",\"vis\":" << chosen->visits.load(std::memory_order_relaxed)
-					<< ",\"deep\":" << chosen->deepest.load(std::memory_order_relaxed)
-					<< "}";
-			}
-			branch = chosen;
-			upAtt = (upAtt - branch->props.status.attack) * (upAtt >= branch->props.status.attack);
-			++i += (branch->parent->hold == Piece::None && branch->hold != Piece::None);
-			switch (m) {
-			case 0: apex = branch; m = 1; break;
-			default: break;
-			}
-			++depth;
-		}
-
-		const int argmax_before = detail ? argmax_child() : -1;
-		branch->extend(apex, i, upAtt, depth);
-
-		if (detail) {
-			double best_v = 0.0;
-			const int argmax_after = argmax_child(&best_v);
-			const auto seq = trace_expansions.fetch_add(1, std::memory_order_relaxed);
-			if (argmax_after != argmax_before) {
-				trace_best_flips.fetch_add(1, std::memory_order_relaxed);
-			}
-			std::ostringstream os;
-			os << "{\"t\":\"expand\""
-				<< ",\"turn\":" << trace_turn_id
-				<< ",\"seq\":" << seq
-				<< ",\"tid\":" << thread_idx
-				<< ",\"depth\":" << depth
-				<< ",\"ndx\":" << i
-				<< ",\"path\":[" << path_os.str() << "]"
-				<< ",\"leaf_kids\":" << branch->children.size()
-				<< ",\"leaf_expanded\":" << (branch->leaf.load(std::memory_order_relaxed) ? 0 : 1)
-				<< ",\"argmax_before\":" << argmax_before
-				<< ",\"argmax_after\":" << argmax_after
-				<< ",\"argmax_value\":" << tetris_trace::num(best_v)
-				<< "}\n";
-			tetris_trace::write(os.str());
-		}
-		return;
-	}
-
-	template<class F>
-	TreeNode* update(TreeNode* node, std::vector<Piece>& queue, F&& outer_call) {
-		TreeNode* last = nullptr;
-		count = 0;
-		info.clear();
-		if (root == nullptr) {
-			root.reset(node);
-			goto end;
-		}
-		else if (*node == *root.get()) {
-			info = "undo+";
-			nexts.swap(queue);
-			this->dealloc_node(node);
-			goto end;
-		}
-		last = root.get();
-		if (auto it = std::find_if(root->children.begin(), root->children.end(), [&](auto val) {return *node == *val; });
-			it != root->children.end()) {
-			info = "found";
-			auto selected = *it;
-			auto used_flag = selected->parent->hold == Piece::None && selected->hold != Piece::None;
-			outer_call(&TreeContext::save, this, selected, used_flag);
-			selected->parent = nullptr;
-			root->children.erase(it);
-			root.reset(selected);
-			this->dealloc_node(node);
-			node = nullptr;
-			goto end;
-		}
-		else {
-			info = "not found";
-			root.reset(node);
-			goto end;
-		}
-	end:
-		deads.front().swap(deads.back());
-		return last;
-	}
-
-	Result empty() {
-		return { nullptr, false };
-	}
-
-	void test_sorted_all(TreeNode* _t) {
-		auto test_sorted = [](auto&& branch) {
-			aver::verify(std::is_sorted(branch->children.begin(), branch->children.end(), TreeNode::TreeNodeCompare),
-				"TreeNode children are not sorted");
-			return;
-			};
-		auto test_childs_is_unique = [](auto&& branch) {
-			std::unordered_set<TetrisNode, TetrisNodeHash> nodes;
-			for (auto& child : branch->children) {
-				aver::verify(nodes.find(child->props.land_node) == nodes.end(), "duplicated land_node in TreeNode children");
-				nodes.insert(child->props.land_node);
-			}
-			return;
-			};
-		trivail_vector<TreeNode*> queue;
-		queue.emplace_back(_t);
-		for (std::size_t i = 0; i < queue.size(); i++) {
-			auto t = queue[i];
-			if (t == nullptr)
-				continue;
-			else {
-				for (auto v : t->children) {
-					queue.emplace_back(v);
-				}
-			}
-			test_sorted(t);
-			test_childs_is_unique(t);
-		}
-		//std::osyncstream(std::cout) << queue.size() << " node:counts:" << count << "\n";
-	}
-
-	// 每轮搜索结束后的决策证据：root 全部子节点评估、当前最优、是否换将、树深。
-	void trace_turn_dump(const Result& result, int upAtt) {
-		if (!tetris_trace::enabled()) {
-			return;
-		}
-		auto* node = root.get();
-		if (node == nullptr) {
-			return;
-		}
-		auto* best_land = std::get<0>(result);
-		const bool is_hold = std::get<1>(result);
-
-		int chosen_idx = -1;
-		if (best_land != nullptr) {
-			for (int idx = 0; idx < static_cast<int>(node->children.size()); ++idx) {
-				if (node->children[idx]->props.land_node == *best_land) {
-					chosen_idx = idx;
-					break;
-				}
-			}
-		}
-
-		std::ostringstream os;
-		os << "{\"t\":\"turn\""
-			<< ",\"turn\":" << trace_turn_id
-			<< ",\"info\":\"" << tetris_trace::escaped(info) << "\""
-			<< ",\"nodes\":" << count.load()
-			<< ",\"expansions\":" << trace_expansions.load()
-			<< ",\"flips\":" << trace_best_flips.load()
-			<< ",\"root_children\":" << node->children.size()
-			<< ",\"root_deepest\":" << node->deepest.load()
-			<< ",\"upAtt\":" << upAtt
-			<< ",\"found\":" << (best_land != nullptr ? 1 : 0)
-			<< ",\"chosen\":" << chosen_idx
-			<< ",\"chosen_hold\":" << (is_hold ? 1 : 0);
-
-		if (chosen_idx >= 0) {
-			auto* c = node->children[chosen_idx];
-			os << ",\"chosen_value\":" << tetris_trace::num(c->props.evaluation.value)
-				<< ",\"chosen_spike\":" << c->props.evaluation.spike
-				<< ",\"chosen_attack\":" << c->props.raw.reward.attack
-				<< ",\"chosen_clear\":" << c->props.raw.reward.value
-				<< ",\"chosen_vis\":" << c->visits.load(std::memory_order_relaxed)
-				<< ",\"chosen_deep\":" << c->deepest.load(std::memory_order_relaxed)
-				<< ",\"chosen_land\":{\"p\":\"" << to_string(c->props.land_node.type) << "\""
-				<< ",\"x\":" << c->props.land_node.x
-				<< ",\"y\":" << c->props.land_node.y
-				<< ",\"rs\":" << c->props.land_node.rs << "}";
-		}
-
-		const bool changed = trace_has_last && best_land != nullptr && !(*best_land == trace_last_best);
-		os << ",\"changed\":" << (changed ? 1 : 0);
-		if (trace_has_last) {
-			os << ",\"prev_land\":{\"p\":\"" << to_string(trace_last_best.type) << "\""
-				<< ",\"x\":" << trace_last_best.x
-				<< ",\"y\":" << trace_last_best.y
-				<< ",\"rs\":" << trace_last_best.rs << "}";
-		}
-
-		os << ",\"children\":[";
-		for (int idx = 0; idx < static_cast<int>(node->children.size()); ++idx) {
-			auto* c = node->children[idx];
-			if (idx != 0) {
-				os << ",";
-			}
-			os << "{\"i\":" << idx
-				<< ",\"p\":\"" << to_string(c->props.land_node.type) << "\""
-				<< ",\"x\":" << c->props.land_node.x
-				<< ",\"y\":" << c->props.land_node.y
-				<< ",\"rs\":" << c->props.land_node.rs
-				<< ",\"v\":" << tetris_trace::num(c->props.evaluation.value)
-				<< ",\"sp\":" << c->props.evaluation.spike
-				<< ",\"atk\":" << c->props.raw.reward.attack
-				<< ",\"clr\":" << c->props.raw.reward.value
-				<< ",\"vis\":" << c->visits.load(std::memory_order_relaxed)
-				<< ",\"deep\":" << c->deepest.load(std::memory_order_relaxed)
-				<< ",\"exp\":" << (c->leaf.load(std::memory_order_relaxed) ? 0 : 1)
-				<< "}";
-		}
-		os << "]}\n";
-		tetris_trace::write(os.str());
-
-		trace_best_flips.store(0, std::memory_order_relaxed);
-		trace_expansions.store(0, std::memory_order_relaxed);
-		trace_turn_id++;
-		trace_has_last = best_land != nullptr;
-		if (best_land != nullptr) {
-			trace_last_best = *best_land;
-		}
-	}
-
-	Result getBest(int upAtt) {
-		//test_sorted_all(root.get());
-		auto result = root->pick(upAtt);
-		trace_turn_dump(result, upAtt);
-		return result;
-	}
-
-	std::vector<std::tuple<TetrisNode, bool>> get_candidates() {
-		return root->get_candidates();
-	}
-
-	auto& getNode(Piece type) {
-		return nodes[static_cast<int>(type)];
-	}
-
-	// =================================================================
-	//  定深束搜索（beam search）——修复“价值随搜索深度膨胀”导致的决策漂移
-	//
-	//  规则：
-	//    * 每一层把候选按“从 root 累计到该节点的价值”排序，只保留前 width 个；
-	//    * 所有候选都在同一个固定深度（nexts.size()，即看满整包）上比较，
-	//      因此价值是可比的，不会因为某个分支恰好被搜得更深而虚高；
-	//    * width 越大，保留的候选集合是 width 小时的超集（同样的排序），
-	//      所以最终最佳值单调不降 —— 算力越高，决策不会变差。
-	// =================================================================
-	struct BeamEntry {
-		TreeNode* node = nullptr;
-		// 只累计“落子奖励”（消行 / T-Spin / combo…），不累计中间盘面的静态评估，
-		// 否则同一盘面的静态项会被重复计 6 次，目标函数被扭曲。
-		double reward_sum = 0.0;
-		double attack_sum = 0.0;
-		double lines_sum = 0.0;
-		int ndx = 0;        // 已消耗的 next 个数（换 hold 会多消耗一个）
-		int upAtt = 0;      // 剩余垃圾行压力
-
-		// 束搜索的排序分数：与树搜索一致，攻击优先，盘面质量做微小 tie-break。
-		[[nodiscard]] double score() const {
-			const double depth = static_cast<double>(node->props.depth);
-			if (depth <= 0.0) {
-				return 0.0;
-			}
-			const double attack_rate = attack_sum / depth;
-			const double attack_eff = attack_sum / (lines_sum + 1.0);
-			const double board_rate = (reward_sum + node->props.raw.eval.value) / depth;
-			return attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight;
-		}
-	};
-
-	struct BeamResult {
-		std::vector<TetrisNode> plan;  // root → 最佳叶子的落点序列
-		bool is_hold = false;          // 首步是否要换 hold
-		double value = 0.0;
-		int depth = 0;
-		std::size_t nodes = 0;
-		bool complete = false;
-
-		// 根层每个落点的最佳分数（同一 board/当前块下与后续 bag 无关，
-		// 因此可以跨“采样的后续 bag”求平均 —— Monte Carlo 期望值）。
-		struct RootScore {
-			TetrisNode land;
-			bool is_hold = false;
-			double score = 0.0;
-		};
-		std::vector<RootScore> roots;
-		std::size_t sims = 0;   // MCTS 模拟次数
-	};
-
-	int mcts_up_att = 0;
-
-	// 从 start 起用“贪心最优落点”把剩余步数走完（固定总视界 = nexts.size）。
-	double rollout_value(TreeNode* start, int ndx, int up, int depth) {
-		double acc = 0.0;
-		TreeNode* cur = start;
-		std::vector<TreeNode*> temp;
-		const int max_depth = static_cast<int>(nexts.size());
-		while (depth < max_depth && cur->cur != Piece::None) {
-			auto&& result = cur->search(ndx, up);
-			auto& produced = result.second.container;
-			TreeNode* best = nullptr;
-			for (auto* c : produced) {
-				if (best == nullptr || c->props.evaluation.value > best->props.evaluation.value) {
-					best = c;
-				}
-			}
-			for (auto* c : produced) {
-				if (c != best) {
-					this->dealloc_node(c);
-				}
-			}
-			if (best == nullptr) {
-				break;
-			}
-			temp.push_back(best);
-			acc += best->props.raw.reward.value
-				+ 10.0 * static_cast<double>(best->props.status.attack);
-			const int atk = best->props.status.attack;
-			up = (up - atk) * (up >= atk);
-			cur = best;
-			++depth;
-			++ndx;
-		}
-		const double board = (cur->props.raw.eval.value - root_phi)
-			/ static_cast<double>((std::max)(1, max_depth));
-		// 归一化到 ~O(1)，否则 UCB 的探索项（~1）会被几百量级的价值淹没。
-		const double v = (acc + board) / 100.0;
-		for (auto* n : temp) {
-			this->dealloc_node(n);
-		}
-		return v;
-	}
-
-	// UCB 选择到叶子；必要时把叶子展开一次。
-	TreeNode* select_leaf(std::vector<TreeNode*>& path, int& ndx, int& up, int& depth) {
-		TreeNode* node = root.get();
-		path.clear();
-		path.push_back(node);
-		ndx = 0;
-		up = mcts_up_att;
-		depth = 0;
-		const int max_depth = static_cast<int>(nexts.size());
-		while (!node->leaf && !node->children.empty()) {
-			const double ln_n = std::log(static_cast<double>(node->mcts_visits) + 1.0);
-			TreeNode* best = nullptr;
-			double best_score = -1e18;
-			for (auto* c : node->children) {
-				const double mean = c->mcts_visits > 0 ? c->mcts_sum / c->mcts_visits : 0.0;
-				const double n_eff = static_cast<double>(c->mcts_visits + c->mcts_pending) + 1.0;
-				const double explore = 1.5 * std::sqrt(ln_n / n_eff);
-				const double score = mean + explore;
-				if (score > best_score) {
-					best_score = score;
-					best = c;
-				}
-			}
-			if (best == nullptr) {
-				break;
-			}
-			const bool used_hold = best->parent->hold == Piece::None && best->hold != Piece::None;
-			best->mcts_pending++;
-			node = best;
-			path.push_back(node);
-			ndx += 1 + (used_hold ? 1 : 0);
-			const int atk = node->props.status.attack;
-			up = (up - atk) * (up >= atk);
-			++depth;
-		}
-		if (node->leaf && node->cur != Piece::None && depth < max_depth) {
-			auto&& result = node->search(ndx, up);
-			node->children = std::move(result.second.container);
-			node->leaf = false;
-		}
-		return node;
-	}
-
-	// 真 MCTS：叶并行（一批叶子并行 rollout，主线程统一平均回溯）。
-	template<class ParallelFor>
-	BeamResult mcts_search(int upAtt, std::size_t workers, ParallelFor&& parallel_for,
-		std::chrono::steady_clock::time_point deadline) {
-		mcts_up_att = upAtt;
-		BeamResult out{};
-		auto* root_node = root.get();
-		const std::size_t batch_size = (std::max)(std::size_t{ 1 }, workers);
-
-		struct Item {
-			TreeNode* leaf = nullptr;
-			std::vector<TreeNode*> path;
-			int ndx = 0, up = 0, depth = 0;
-			double value = 0.0;
-		};
-
-		std::size_t sims = 0;
-		while (std::chrono::steady_clock::now() < deadline) {
-			std::vector<Item> batch(batch_size);
-			for (auto& it : batch) {
-				it.leaf = select_leaf(it.path, it.ndx, it.up, it.depth);
-			}
-			parallel_for(batch.size(), [&](std::size_t i) {
-				auto& it = batch[i];
-				it.value = rollout_value(it.leaf, it.ndx, it.up, it.depth);
-				});
-			for (auto& it : batch) {
-				for (auto* n : it.path) {
-					n->mcts_visits++;
-					n->mcts_sum += it.value;
-					if (n->mcts_pending > 0) {
-						n->mcts_pending--;
-					}
-				}
-			}
-			sims += batch.size();
-		}
-
-		TreeNode* best = nullptr;
-		for (auto* c : root_node->children) {
-			if (best == nullptr || c->mcts_visits > best->mcts_visits) {
-				best = c;
-			}
-		}
-		if (best != nullptr) {
-			out.plan = { best->props.land_node };
-			out.is_hold = best->isHold;
-			out.value = best->mcts_visits > 0 ? best->mcts_sum / static_cast<double>(best->mcts_visits) : 0.0;
-			out.depth = 1;
-			out.complete = true;
-			out.nodes = static_cast<std::size_t>(count.load());
-			out.sims = sims;
-		}
-		return out;
-	}
-	template<class ParallelFor>
-	BeamResult beam_search(std::size_t width, int upAtt, ParallelFor&& parallel_for, int depth_limit = 0) {
-		BeamResult out{};
-		auto* root_node = root.get();
-		const int max_depth = depth_limit > 0 ? (std::min)(depth_limit, static_cast<int>(nexts.size())) : static_cast<int>(nexts.size());
-		const std::size_t start_count = static_cast<std::size_t>(count.load());
-
-		std::vector<BeamEntry> frontier;
-		frontier.push_back({ root_node, 0.0, 0.0, 0.0, 0, upAtt });
-
-		for (int d = 1; d <= max_depth; ++d) {
-			std::vector<std::vector<TreeNode*>> produced(frontier.size());
-			parallel_for(frontier.size(), [&](std::size_t i) {
-				auto&& result = frontier[i].node->search(frontier[i].ndx, frontier[i].upAtt);
-				produced[i] = std::move(result.second.container);
-				});
-
-			std::vector<BeamEntry> next;
-			for (std::size_t i = 0; i < frontier.size(); ++i) {
-				for (auto* child : produced[i]) {
-					const bool used_hold = frontier[i].node->hold == Piece::None && child->hold != Piece::None;
-					const int attack = child->props.status.attack;
-					next.push_back({
-						child,
-						frontier[i].reward_sum + child->props.raw.reward.value,
-						frontier[i].attack_sum + static_cast<double>(child->props.status.attack),
-						frontier[i].lines_sum + static_cast<double>(child->props.clear),
-						frontier[i].ndx + 1 + (used_hold ? 1 : 0),
-						(frontier[i].upAtt - attack) * (frontier[i].upAtt >= attack)
-						});
-				}
-			}
-
-			// 同一层内按 (路径奖励 + 盘面评估) 排序；确定性 tie-break 保证加宽是超集。
-			pdqsort_branchless(next.begin(), next.end(), [](const BeamEntry& a, const BeamEntry& b) {
-				const double sa = a.score();
-				const double sb = b.score();
-				if (sa != sb) return sa > sb;
-				const auto& la = a.node->props.land_node;
-				const auto& lb = b.node->props.land_node;
-				if (la.type != lb.type) return enum_type_value(la.type) < enum_type_value(lb.type);
-				if (la.x != lb.x) return la.x < lb.x;
-				if (la.y != lb.y) return la.y < lb.y;
-				return la.rs < lb.rs;
-				});
-
-			if (next.size() > width) {
-				for (std::size_t i = width; i < next.size(); ++i) {
-					this->dealloc_node(next[i].node);
-				}
-				next.resize(width);
-			}
-
-			// 只把留下来的节点挂进树，保证 NodeDeleter 能完整回收。
-			for (auto& e : next) {
-				e.node->parent->children.push_back(e.node);
-			}
-
-			if (next.empty()) {
-				break;
-			}
-			frontier = std::move(next);
-			out.depth = d;
-		}
-
-		out.nodes = static_cast<std::size_t>(count.load()) - start_count;
-		out.complete = (out.depth == max_depth);
-
-		if (!frontier.empty()) {
-			auto* best = frontier.front().node;
-			out.value = frontier.front().score();
-
-			// 根层每个落点取“该子树里的最高分”，供跨样本平均。
-			for (auto& entry : frontier) {
-				TreeNode* first = entry.node;
-				while (first->parent != nullptr && first->parent != root_node) {
-					first = first->parent;
-				}
-				if (first->parent != root_node) {
-					continue;
-				}
-				const auto& land = first->props.land_node;
-				double score = entry.score();
-				bool merged = false;
-				for (auto& r : out.roots) {
-					if (r.land == land) {
-						if (score > r.score) {
-							r.score = score;
-						}
-						merged = true;
-						break;
-					}
-				}
-				if (!merged) {
-					out.roots.push_back({ land, first->isHold, score });
-				}
-			}
-			for (TreeNode* n = best; n != nullptr && n->parent != nullptr; n = n->parent) {
-				out.plan.push_back(n->props.land_node);
-			}
-			std::reverse(out.plan.begin(), out.plan.end());
-
-			// 首步节点：深度为 1 的那个。
-			TreeNode* first = best;
-			while (first->parent != nullptr && first->parent != root_node) {
-				first = first->parent;
-			}
-			out.is_hold = first->isHold;
-		}
-		return out;
-	}
-};
-
-export class TreeNode {
-	using TreeContext = TreeContext<TreeNode>;
-	using Evaluator = Evaluator<TreeContext>;
-	friend TreeContext;
-
-	static constexpr double GAMMA = 1;// 0.95;
-
-public:
-
-	using mutex_type = //std::shared_mutex;
-		atomic_shared_mutex<>;
-
-
-	struct EvalArgs {
-		TetrisNode land_node;
-		std::size_t clear = 0;
-		Evaluator::Result status;
-		Evaluator::Evaluation raw;
-		Evaluator::ValueEx evaluation;
-		int needSd = 0;
-		// 跨深度归一化所需：从 root 累计的（未折扣）奖励、以及当前深度。
-		double reward_acc = 0.0;
-		int depth = 0;
-		// 攻击视角：累计发送攻击 / 累计消行（用于 attack 与攻击效率）。
-		double attack_acc = 0.0;
-		double lines_acc = 0.0;
-
-		bool operator>(const EvalArgs& other) const {
-			return this->evaluation.value > other.evaluation.value;
-		}
-	};
-
-
-	static bool TreeNodeCompare(TreeNode* const& lhs, TreeNode* const& rhs) {
-		return lhs->props > rhs->props;
-	}
-
-	static void sort_children(std::vector<TreeNode*>& childs) {
-		pdqsort_branchless(childs.begin(), childs.end(), TreeNode::TreeNodeCompare);
-	}
-
-private:
-	TreeNode* parent = nullptr;
-	TreeContext* context = nullptr;
-	TetrisMap map;
-	mutex_type mtx;
-	std::atomic<bool> leaf = true;
-	std::atomic<bool> occupied = false;
-	std::atomic<int> inflight{ 0 };
-	std::atomic<int> visit_count{ 0 };
-	// 诊断：被遍历/扩展的次数，以及子树里已展开的最大深度（相对本节点）。
-	std::atomic<int> visits{ 0 };
-	std::atomic<int> deepest{ 0 };
-	// 真 MCTS：平均回溯的累计值与访问次数（只在主线程备份，故用普通字段）。
-	int mcts_visits = 0;
-	double mcts_sum = 0.0;
-	int mcts_pending = 0;   // 并行虚拟损失占用
-	std::atomic<bool> marked = false;
-	bool isHold = false, isHoldLock = false;
-	Piece cur = Piece::None, hold = Piece::None;
-	EvalArgs props;
-	std::vector<TreeNode*> children;
-	lock_free_stack<TreeNode*> list;
-
-public:
-	struct Child_Res {
-		TreeNode* node;
-		std::vector<TreeNode*> container;
-		Child_Res(TreeNode* _node) : node(_node), container({}) {
-		}
-		~Child_Res() {
-		}
-	};
-
-	using expading_result = std::pair<bool, Child_Res>;
-
-	auto& get_props() {
-		return props;
-	}
-
-	TreeNode() {}
-
-	template<class TetrisMap>
-	TreeNode(TreeContext* _ctx, TreeNode* _parent, Piece _cur, TetrisMap&& _map, Piece _hold, bool _isHold, const EvalArgs& _props) :
-		parent(_parent), context(_ctx), map(std::forward<TetrisMap>(_map)), isHold(_isHold), cur(_cur), hold(_hold), props(_props) {
-	}
-
-	bool operator==(TreeNode& p) {
-		return cur == p.cur &&
-			map == p.map &&
-			hold == p.hold &&
-			props.status.b2b == p.props.status.b2b &&
-			props.status.combo == p.props.status.combo;
-	}
-
-	auto branches() {
-		std::vector<TreeNode*> arr;
-		for (auto& it : children) {
-			if (it->leaf) arr.push_back(it);
-		}
-		return arr;
-	}
-
-	template<class T, class...Ts>
-	TreeNode* generateChildNodeAll(Child_Res& carry, T&& nodes, Ts&&...ts) {
-		for (auto& node : nodes) {
-			generateChildNode(carry, node, std::forward<Ts>(ts)...);
-		}
-		return nullptr;
-	}
-
-	TreeNode* generateChildNode(Child_Res& carry, TetrisNode& land_node,
-		bool _isHoldLock, Piece _hold, bool _isHold, int index, int upAtt) {
-		auto next_node = (index >= context->nexts.size() ? Piece::None : context->nexts[index]);
-		auto map_ = map;
-		auto clear = land_node.attach(map_);
-		auto status = context->evalutator.get(
-			props.status, land_node, map_, clear, next_node, upAtt
-		);
-		TreeNode* new_tree = nullptr;
-		if (status.alive != 0) {
-			auto needSd = land_node.type != Piece::T ? land_node.step : (land_node.typeTSpin == TSpinType::None ? land_node.step : 0);
-			int erase_piece;
-			land_node.fillRows(map, land_node.x, land_node.y, land_node.rs, &erase_piece);
-			auto raw = context->evalutator.evalute(
-				land_node, map_, _hold, &context->nexts, index, needSd, status, props.status, upAtt, erase_piece
-			);
-
-			// ---- 跨深度公平化 ----
-			// 路径上只累加“落子奖励”，叶子的静态盘面评估相对 root 只计一次，
-			// 最后除以深度得到“每步平均收益”，不同深度的节点才可直接比较。
-			const double reward_acc = props.reward_acc + raw.reward.value;
-			const int depth = props.depth + 1;
-			const double board_rate = (reward_acc + raw.eval.value - context->root_phi) / static_cast<double>(depth);
-			// 攻击优先：主序是“每步平均攻击量”，盘面质量只作为次级 tie-break。
-			const double attack_acc = props.attack_acc + static_cast<double>(status.attack);
-			const double lines_acc = props.lines_acc + static_cast<double>(clear);
-			const double attack_rate = attack_acc / static_cast<double>(depth);
-			// 攻击效率（发送攻击 / 消行），+1 平滑避免 0 行时爆表；
-			// 目标同时看“总攻击”和“攻击效率”，盘面质量只做极小的 tie-break。
-			const double attack_eff = attack_acc / (lines_acc + 1.0);
-			// 战略项：b2b 维持/打断 + 无消行时的 powerstack 蓄爆。
-			double strategic = 0.0;
-			const bool broke_b2b = props.status.b2b && clear > 0 && clear < 4
-				&& status.tspin == TSpinType::None;
-			if (status.b2b && clear == 0) {
-				strategic += k_b2b_keep_bonus;
-			}
-			if (broke_b2b) {
-				strategic -= k_b2b_break_penalty;
-			}
-			if (clear == 0) {
-				strategic += k_powerstack_bonus * powerstack_metric(map_);
-			}
-			// “一击必杀”取向：单次最大攻击 + 盘面爆发潜力。
-			strategic += k_max_hit_weight * static_cast<double>(status.max_attack);
-			strategic += k_burst_weight * burst_potential(map_);
-			const double normalized = attack_rate + 0.5 * attack_eff + board_rate * tetris_board_weight + strategic;
-
-			Evaluator::ValueEx value{};
-			value.value = normalized;
-			value.spike = raw.reward.attack > 0 ? raw.reward.attack : 0;
-			value.potential = raw.eval.value - context->root_phi;
-			value.q_reward = reward_acc;
-
-			EvalArgs props_{
-				land_node,
-				clear,
-				status,
-				raw,
-				value,
-				needSd,
-				reward_acc,
-				depth,
-				attack_acc,
-				lines_acc
-			};
-			new_tree = context->alloc_node(context, this, next_node, std::move(map_), _hold, _isHold, props_);
-			if (!new_tree) goto end;
-			new_tree->isHoldLock = _isHoldLock;
-			context->count++;
-			carry.container.push_back(new_tree);
-		}
-	end:
-		return new_tree;
-	}
-
-	expading_result search(int ndx, int upAtt) {
-		if (context->isOpenHold && !isHoldLock) {
-			return search_hold(ndx, upAtt);
-		}
-		Child_Res carry(this);
-		generateChildNodeAll(carry, Search::search(context->getNode(cur), map),
-			false, hold, bool(isHold), ndx, upAtt);
-		return expading_result{ ndx == context->nexts.size(), carry };
-	}
-
-	template<size_t select = 0>
-	expading_result search_hold(int ndx, int upAtt) {
-		Child_Res carry(this);
-		if constexpr (select == 0) {
-			if (hold == Piece::None) return search_hold<1>(ndx, upAtt);
-			else return search_hold<2>(ndx, upAtt);
-		}
-		else if constexpr (select == 1) { //hold is none
-			generateChildNodeAll(carry, Search::search(context->getNode(cur), map),
-				false, hold, false, ndx, upAtt);
-			if (std::size_t after = ndx; hold == Piece::None && after < context->nexts.size()) {
-				auto take = context->nexts[after];
-				if (take != cur) {
-					generateChildNodeAll(carry, Search::search(context->getNode(take), map),
-						false, cur, true, ndx + 1, upAtt);
-				}
-			}
-		}
-		else if constexpr (select == 2) { //has hold
-			// 先尝试换 hold（cur != hold 时），再尝试直接用 cur。
-			if (cur != hold) {
-				generateChildNodeAll(carry, Search::search(context->getNode(hold), map),
-					false, cur, true, ndx, upAtt);
-			}
-			generateChildNodeAll(carry, Search::search(context->getNode(cur), map),
-				false, hold, false, ndx, upAtt);
-		}
-		return expading_result{ ndx == context->nexts.size(), carry };
-	}
-
-
-	static void modify_sorted_batch(std::vector<TreeNode*>& s, TreeNode* update_one, bool flag) {
-		auto pos = std::find(s.begin(), s.end(), update_one);
-		auto n = std::distance(s.begin(), pos);
-		if (flag) {
-			for (auto i = n; i + 1 < s.size(); ++i) {
-				if (TreeNode::TreeNodeCompare(s[i + 1], s[i]))
-					std::swap(s[i], s[i + 1]);
-				else
-					break;
-			}
-		}
-		else {
-			for (auto i = n; i > 0; --i) {
-				if (TreeNode::TreeNodeCompare(s[i], s[i - 1]))
-					std::swap(s[i], s[i - 1]);
-				else
-					break;
-			}
-		}
-		return;
-	}
-
-	//#define USE_IS_BETTER
-#ifdef USE_IS_BETTER
-	bool is_better(const Evaluator::Value& lf, const Evaluator::Value& ri) {
-		return lf.value < ri.value || lf.spike < ri.value;
-	}
-#endif
-
-	void repropagate(TreeNode* start, std::vector<TreeNode*>* subs = nullptr) {
-		//std::unique_lock guard(context->only_mtx);
-		if (!start)
-			return;
-		context->is_repropating = true;
-		auto node = start;
-		auto assign_subs = [this](TreeNode* self, std::vector<TreeNode*>* src) {
-			std::unique_lock lk(self->mtx, std::defer_lock);
-			lk.lock();
-			if (self == this && src) {
-				self->children.swap(*src);
-			}
-			return lk;
-			};
-		for (std::unique_lock held = assign_subs(node, subs); node; node = node->parent) {
-			TreeNode* parent = node->parent;
-			if (node->children.empty()) {
-				break;
-			}
-			if (node == start) {
-				sort_children(node->children);
-			}
-
-			auto& it = node;
-			// 子节点评估已经过“每步平均”归一化，父节点直接取最大值即可，
-			// 不能再用 + it->props.raw.reward（那会把不同深度的价值再次叠加）。
-			Evaluator::ValueEx improved = it->children.front()->props.evaluation;
-			for (auto c = it->children.begin() + 1; c != it->children.end(); ++c) {
-				improved.improve((*c)->props.evaluation);
-			}
-
-			if (node->props.evaluation != improved || node == start) {
-				std::unique_lock upper(parent ? parent->mtx : context->mtx);
-				node->props.evaluation = improved;
-				if (parent) {
-					sort_children(parent->children);
-				}
-				held = std::move(upper);
-			}
-			else {
-				break;
-			}
-		}
-	}
-
-	void prune_death_path(TreeNode*& it) {
-		for (std::unique_lock base(it->mtx); it; it = it->parent) {
-			std::unique_lock guard(it->parent ? it->parent->mtx : it->context->mtx);
-			if (it->parent) {
-				std::erase(it->parent->children, it);
-				it->context->count--;
-				it->context->deads.back()->push(it);
-				if (it->parent->children.empty()) {
-					base = std::move(guard);
-				}
-				else {
-					it = it->parent;
-					break;
-				}
-			}
-		}
-	}
-
-	bool extend(TreeNode* apex, int ndx, int upAtt, int depth) {
-		bool result = false, expected = false;
-		while (!occupied.compare_exchange_strong(expected, true)) {
-			if (expected) {
+	[[nodiscard]] bool empty() const noexcept {
+		for (int i = 0; i < kWidth; ++i) {
+			if (cols[i] != 0) {
 				return false;
 			}
 		}
-		if (auto it = this; leaf && cur != Piece::None) {
-			// 诊断：统计访问次数与“子树已展开深度”（相对本节点）。
-			visits.fetch_add(1, std::memory_order_relaxed);
-			{
-				int k = 0;
-				for (TreeNode* n = this; n != nullptr; n = n->parent, ++k) {
-					const int cand = depth - k;
-					if (cand <= 0) {
-						break;
+		return true;
+	}
+
+	[[nodiscard]] std::uint64_t hash64(std::uint64_t ctx) const noexcept {
+		std::uint64_t h = FastRNG::splitmix64(ctx);
+		for (int i = 0; i < kWidth; ++i) {
+			h = FastRNG::splitmix64(h ^ (cols[i] + 0x9E3779B97F4A7C15ULL * std::uint64_t(i + 1)));
+		}
+		return h != 0 ? h : 1ULL;
+	}
+
+	// 参考实现的掩码消行：一次处理全部满行（位图平移）。
+	int clear() noexcept {
+		std::uint64_t mask = clear_mask();
+		if (mask == 0) {
+			return 0;
+		}
+		const int tz = std::countr_zero(mask);
+		const std::uint64_t sh = mask >> tz;
+		for (int i = 0; i < kWidth; ++i) {
+			const std::uint64_t low = cols[i] & ((1ULL << tz) - 1ULL);
+			std::uint64_t hi = cols[i] >> tz;
+			switch (sh) {
+			case 0b0001: hi >>= 1; break;
+			case 0b0011: hi >>= 2; break;
+			case 0b0111: hi >>= 3; break;
+			case 0b1111: hi >>= 4; break;
+			case 0b0101: hi = ((hi >> 1) & 0b0001ULL) | ((hi >> 3) << 1); break;
+			case 0b1001: hi = ((hi >> 1) & 0b0011ULL) | ((hi >> 4) << 2); break;
+			case 0b1011: hi = ((hi >> 2) & 0b0001ULL) | ((hi >> 4) << 1); break;
+			case 0b1101: hi = ((hi >> 1) & 0b0001ULL) | ((hi >> 4) << 1); break;
+			default: {
+				std::uint64_t nw = low;
+				int dst = tz;
+				for (int b = tz; b < kTotalH; ++b) {
+					if (((mask >> b) & 1ULL) == 0ULL) {
+						if (((cols[i] >> b) & 1ULL) != 0ULL) {
+							nw |= (1ULL << dst);
+						}
+						++dst;
 					}
-					int old = n->deepest.load(std::memory_order_relaxed);
-					while (cand > old &&
-						!n->deepest.compare_exchange_weak(old, cand, std::memory_order_relaxed)) {
-					}
 				}
+				cols[i] = nw;
+				continue;
 			}
-			if (auto&& [tail, carray] = search(ndx, upAtt); true) {
-				/*if (visit_count > 0) {
-					std::exit(-1);
-				}*/
-				/*sort_children(carray.container);
-				{
-					std::unique_lock lock(it->mtx);
-					children.swap(carray.container);
-				}*/
-				if (carray.container.empty()) {
-					prune_death_path(it);
-				}
-				else if (tail) {
-					apex->list.push(it);
-				}
-				result = true;
-				repropagate(it, &carray.container);
 			}
-			leaf = false;
-			//visit_count++;
-			goto out;
+			cols[i] = low | (hi << tz);
 		}
-		else {
-			goto out;
-		}
-	out:
-		occupied = false;
-		return result;
+		recompute_heights();
+		return std::popcount(sh);
 	}
 
-
-	std::vector<std::tuple<TetrisNode, bool>> get_candidates() {
-		std::vector<std::tuple<TetrisNode, bool>> candidates;
-		if (children.empty())
-			return candidates;
-		TreeNode* tree = this;
-		while (!tree->children.empty()) {
-			tree = tree->children.front();
-			if (tree->props.land_node.type != Piece::None)
-				candidates.emplace_back(tree->props.land_node, tree->isHold);
-		}
-		return candidates;
-	}
-
-	TreeContext::Result pick(int upAtt) {
-		TreeNode* backup = nullptr;
-		auto& childs = children;
-		for (auto mv : childs) {
-			if (upAtt == 0 || std::all_of(mv->map.top + 3, mv->map.top + 7, [&](auto h) {
-				return upAtt - mv->props.status.attack + h <= 20;
-				})) {
-				backup = mv;
-				break;
+	// 落点预览：按本项目 TetrisNode 的旋转点写位（与横板坐标一致）。
+	void place(const TetrisNode& land) noexcept {
+		for (const auto& pt : land.data().points) {
+			const int x = land.x + pt.x, y = land.y + pt.y;
+			if (x >= 0 && x < kWidth && y >= 0 && y < 64) {
+				cols[x] |= (std::uint64_t{ 1 } << y);
 			}
-			if (backup == nullptr)
-				backup = mv;
-			else if (prefer_select(backup, mv))
-				backup = mv;
 		}
-
-		if (backup == nullptr) {
-			return context->empty();
-		}
-		return { &backup->props.land_node, backup->isHold };
-	}
-
-	static bool prefer_select(const TreeNode* lhs, const TreeNode* rhs) {
-		if (lhs->props.evaluation.spike == 0 && rhs->props.evaluation.spike == 0) {
-			return lhs->props.raw.reward.attack < rhs->props.raw.reward.attack;
-		}
-		else if (lhs->props.evaluation.spike < rhs->props.evaluation.spike) {
-			return true;
-		}
-		else
-			return false;
+		recompute_heights();
 	}
 };
 
+// T-Slot 评估只用到 T 块的 SRS 形状；为与参考实现的坐标约定完全一致，
+// 这里内置参考的 T 形状表（仅评估使用，不参与落点枚举）。
+struct Cell {
+	int dx, dy;
+};
 
+inline constexpr Cell kTShapes[4][4] = {
+	{ { 0, 1 }, { 1, 1 }, { 2, 1 }, { 1, 2 } },
+	{ { 1, 2 }, { 1, 1 }, { 1, 0 }, { 2, 1 } },
+	{ { 2, 1 }, { 1, 1 }, { 0, 1 }, { 1, 0 } },
+	{ { 1, 0 }, { 1, 1 }, { 1, 2 }, { 0, 1 } },
+};
+
+inline bool fits_t(const Board& b, int rot, int x, int y) noexcept {
+	for (const auto& c : kTShapes[rot]) {
+		if (!b.is_air_or_empty(x + c.dx, y + c.dy)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+struct HoleMetrics {
+	int cavities, overhangs, top_blocker, hmin, cover;
+};
+
+// 评估权重：全部来自 ref/pw-hbts-mcts.hpp 的 eval_action_clys / eval_board_tt。
+struct Weights {
+	int critical_height = 15;
+	int cheese_height = 10;
+	int cheese_pending = 4;
+
+	int tslot_safe[4] = { 10, 120, 440, 880 };
+	int tslot_cheese[4] = { 10, 260, 520, 900 };
+	int t_valley_safe = 55;
+	int t_valley_cheese = 40;
+
+	int height_safe = -24, height_cheese = -42, height_critical = -65;
+	int height_over11 = -140, height_over15 = -480;
+	int pending_penalty = -165;
+
+	int well_safe = 48, well_cheese = 25;
+	int well_mask[10] = { 25, 10, 10, 45, 40, 20, 45, 10, 10, 25 };
+	int bump = -14, transition_safe = -11, transition_critical = -18;
+
+	int cavities_safe = -175, cavities_cheese = -185, cavities_critical = -210;
+	int overhangs_safe = -22, overhangs_cheese = -32, overhangs_critical = -115;
+	int blocker_safe = -35, blocker_cheese = -70, blocker_critical = -110;
+	int hmin_safe = -22, hmin_cheese = -40, hmin_critical = -60;
+	int cover_safe = -16, cover_cheese = -26, cover_critical = -40;
+
+	int pc_runway[6] = { 0, 1650, 720, 420, 240, 130 };
+	int b2b_safe = 120, b2b_cheese = 140;
+	int ren_step = 45;
+	int ren_bonus[5] = { 120, 240, 380, 520, 680 };
+
+	int action_base = -30;
+	int pc_bonus = 1800;
+	int ts_action_safe[3] = { 90, 720, 1250 };
+	int ts_action_cheese[3] = { 280, 780, 1300 };
+	int mini_critical = 80, mini_cheese = 40, mini_safe2 = -60, mini_safe1 = -150;
+	int tetris_bonus = 460;
+	int clear_critical = 100, clear_cheese = 15;
+	int safe_clear[3] = { -195, -130, -65 };
+	int pending_cancel = 110, canceled_bonus = 190;
+	int combo_safe = 150, combo_cheese = 105;
+	int combo_tetris = 180;
+	int b2b_hit_safe = 220, b2b_hit_cheese = 250;
+	int b2b_break_safe = -190, b2b_break_cheese = -110;
+	int t_penalty_safe = -380, t_penalty_cheese = -200;
+	int i_penalty = -85;
+	int hold_penalty = -8;
+	int sent_weight = 70;
+};
+
+constexpr Weights default_weights() {
+	return Weights{};
+}
+
+namespace detail {
+
+inline int tier_of(int mh, int pending, const Weights& w) noexcept {
+	return (mh >= w.critical_height) ? 2 : ((mh >= w.cheese_height || pending >= w.cheese_pending) ? 1 : 0);
+}
+
+inline std::pair<int, int> get_well(const Board& cb, const int h[10]) noexcept {
+	int wx = 0;
+	for (int i = 1; i < 10; ++i) {
+		if (h[i] < h[wx]) {
+			wx = i;
+		}
+	}
+	std::uint64_t mask = ~0ULL;
+	for (int i = 0; i < 10; ++i) {
+		if (i != wx) {
+			mask &= cb.cols[i];
+		}
+	}
+	return { std::countr_one(mask >> h[wx]), wx };
+}
+
+inline int get_bump(const int h[10], int wx) noexcept {
+	int bmp = 0, left = (wx == 0) ? 1 : 0;
+	for (int i = 1; i < 10; ++i) {
+		if (i == wx) {
+			continue;
+		}
+		int d = std::abs(h[left] - h[i]);
+		bmp += d * d;
+		left = i;
+	}
+	return bmp;
+}
+
+inline int get_transition(const Board& cb, int mh) noexcept {
+	if (mh <= 0) {
+		return 0;
+	}
+	const std::uint64_t wm = (1ULL << mh) - 1ULL;
+	int res = std::popcount((~cb.cols[0]) & wm) + std::popcount((~cb.cols[9]) & wm);
+	for (int i = 0; i < 9; ++i) {
+		res += std::popcount(cb.cols[i] ^ cb.cols[i + 1]);
+	}
+	return res;
+}
+
+inline HoleMetrics get_hole_metrics(const Board& cb, const int h[10], int wx) noexcept {
+	int cavities = 0, overhangs = 0, cov = 0, top_cav_y = -1, top_blocker = 0;
+	for (int x = 0; x < 10; ++x) {
+		if (h[x] <= 1) {
+			continue;
+		}
+		std::uint64_t holes = (~cb.cols[x]) & ((1ULL << h[x]) - 1ULL);
+		while (holes != 0) {
+			const int y = std::countr_zero(holes);
+			holes &= (holes - 1ULL);
+			const bool open_l = (x > 0 && h[x - 1] <= y) || (x > 1 && h[x - 1] <= y - 1 && h[x - 2] <= y);
+			const bool open_r = (x < 9 && h[x + 1] <= y) || (x < 8 && h[x + 1] <= y - 1 && h[x + 2] <= y);
+			if (open_l || open_r) {
+				++overhangs;
+			}
+			else {
+				++cavities;
+				const int blk = h[x] - 1 - y;
+				if (y > top_cav_y) {
+					top_cav_y = y;
+					top_blocker = blk;
+				}
+				else if (y == top_cav_y) {
+					top_blocker = std::min(top_blocker, blk);
+				}
+			}
+			cov += std::min(h[x] - 1 - y, 5);
+		}
+	}
+	return { cavities, overhangs, top_blocker, h[wx], cov };
+}
+
+// ---- clys 多步 PC：next / split / fillable / parity ----
+// np 使用参考实现的 piece id（0=I,1=O,2=T,3=S,4=Z,5=J,6=L）。
+inline bool pc_next(const Board& cb, int np) noexcept {
+	if (np < 0 || np >= 7) {
+		return false;
+	}
+	const int cnt = cb.count();
+	if (cnt != 6 && cnt != 16 && cnt != 26 && cnt != 36) {
+		return false;
+	}
+	if (np == 0) {
+		if (cnt == 36) {
+			for (int i = 0; i < 10; ++i) {
+				if (!cb.cols[i]) {
+					return true;
+				}
+			}
+		}
+		else if (cnt == 6) {
+			for (int i = 0; i < 7; ++i) {
+				if (!cb.cols[i] && !cb.cols[i + 1] && !cb.cols[i + 2] && !cb.cols[i + 3]) {
+					return true;
+				}
+			}
+		}
+	}
+	else if (np == 1 && cnt == 16) {
+		for (int i = 0; i < 9; ++i) {
+			if (!cb.cols[i] && !cb.cols[i + 1]) {
+				return true;
+			}
+		}
+	}
+	else if (np == 2 && cnt == 16) {
+		for (int i = 0; i < 8; ++i) {
+			if (cb.cols[i] == 1 && cb.cols[i + 1] == 0 && cb.cols[i + 2] == 1) {
+				return true;
+			}
+		}
+	}
+	else if (np == 3 && cnt == 16) {
+		for (int i = 0; i < 8; ++i) {
+			if (cb.cols[i] == 2 && cb.cols[i + 1] == 0 && cb.cols[i + 2] == 1) {
+				return true;
+			}
+		}
+	}
+	else if (np == 4 && cnt == 16) {
+		for (int i = 0; i < 8; ++i) {
+			if (cb.cols[i] == 1 && cb.cols[i + 1] == 0 && cb.cols[i + 2] == 2) {
+				return true;
+			}
+		}
+	}
+	else if (np == 6) {
+		if (cnt == 26) {
+			for (int i = 0; i < 9; ++i) {
+				if (cb.cols[i] == 3 && !cb.cols[i + 1]) {
+					return true;
+				}
+			}
+		}
+		else if (cnt == 16) {
+			for (int i = 0; i < 8; ++i) {
+				if ((!cb.cols[i] && cb.cols[i + 1] == 1 && cb.cols[i + 2] == 1)
+					|| (cb.cols[i] == 2 && cb.cols[i + 1] == 2 && !cb.cols[i + 2])) {
+					return true;
+				}
+			}
+		}
+	}
+	else if (np == 5) {
+		if (cnt == 26) {
+			for (int i = 0; i < 9; ++i) {
+				if (!cb.cols[i] && cb.cols[i + 1] == 3) {
+					return true;
+				}
+			}
+		}
+		else if (cnt == 16) {
+			for (int i = 0; i < 8; ++i) {
+				if ((cb.cols[i] == 1 && cb.cols[i + 1] == 1 && !cb.cols[i + 2])
+					|| (!cb.cols[i] && cb.cols[i + 1] == 2 && cb.cols[i + 2] == 2)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+inline bool pc_split(const Board& cb, int height) noexcept {
+	const std::uint64_t mask = (1ULL << height) - 1ULL;
+	int empty = 0;
+	for (int i = 0; i < 10; ++i) {
+		if (cb.cols[i] == mask && (empty & 3) != 0) {
+			return false;
+		}
+		empty += height - std::popcount(cb.cols[i]);
+	}
+	return true;
+}
+
+inline bool pc_fillable(const Board& cb, int height) noexcept {
+	const std::uint64_t mask = (1ULL << height) - 1ULL;
+	for (int i = 0; i < 10; ++i) {
+		if (cb.cols[i] == mask) {
+			continue;
+		}
+		if (cb.cols[i] == 0ULL && height == 4) {
+			continue;
+		}
+		const std::uint64_t hole = (~cb.cols[i]) & mask;
+		const std::uint64_t l = (i > 0) ? cb.cols[i - 1] : mask;
+		const std::uint64_t r = (i < 9) ? cb.cols[i + 1] : mask;
+		if ((hole & l & r) == hole) {
+			return false;
+		}
+	}
+	return true;
+}
+
+inline int pc_able(const Board& cb, const int h[10]) noexcept {
+	const int cnt = cb.count();
+	if (cnt & 1) {
+		return 0;
+	}
+	if (cnt == 0) {
+		return 2;
+	}
+	int height = *std::max_element(h, h + 10);
+	if (height > 4) {
+		return 0;
+	}
+	if (((height * 10 - cnt) & 3) != 0) {
+		height += 1;
+	}
+	while (height <= 4) {
+		if (pc_split(cb, height) && pc_fillable(cb, height)) {
+			return height;
+		}
+		height += 2;
+	}
+	return 0;
+}
+
+inline bool pc_parity(const Board& cb, int need, int cur_p,
+	const std::array<int, 5>& next_q, int hold_p) noexcept {
+	int parity = 0;
+	for (int i = 0; i < 10; ++i) {
+		parity += (i & 1) ? std::popcount(cb.cols[i]) : -std::popcount(cb.cols[i]);
+	}
+	parity = std::abs(parity) / 2;
+
+	int seq[7]{};
+	int sn = 0;
+	seq[sn++] = cur_p;
+	for (int i = 0; i < 5 && sn < need; ++i) {
+		seq[sn++] = next_q[i];
+	}
+
+	int change_max = 0, non_lj = 0;
+	for (int i = 0; i < sn; ++i) {
+		const int p = seq[i];
+		change_max += (p == 5 || p == 6 || p == 2) ? 1 : (p == 0 ? 2 : 0);
+		if (p != 5 && p != 6) {
+			++non_lj;
+		}
+	}
+	if (hold_p >= 0) {
+		change_max += (hold_p == 5 || hold_p == 6 || hold_p == 2) ? 1 : (hold_p == 0 ? 2 : 0);
+		if (hold_p != 5 && hold_p != 6) {
+			++non_lj;
+		}
+	}
+	if (parity > change_max) {
+		return false;
+	}
+	const int must_change = need - std::min(non_lj, need);
+	if (must_change == change_max && (((parity ^ must_change) & 1) != 0)) {
+		return false;
+	}
+	return true;
+}
+
+inline int compute_pc_need(const Board& cb, const int h[10], int rem_garb,
+	int cur_p, const std::array<int, 5>& next_q, int hold_p) noexcept {
+	if (rem_garb > 0) {
+		return 0;
+	}
+	const int cnt = cb.count();
+	if (cnt == 0 || cnt > 36 || (cnt & 1)) {
+		return 0;
+	}
+	if (pc_next(cb, cur_p) || pc_next(cb, hold_p) || pc_next(cb, next_q[0])) {
+		return 1;
+	}
+	const int pc_h = pc_able(cb, h);
+	if (pc_h == 0) {
+		return 0;
+	}
+	const int need = (pc_h * 10 - cnt) / 4;
+	if (need < 2 || need > 5) {
+		return 0;
+	}
+	return pc_parity(cb, need, cur_p, next_q, hold_p) ? need : 0;
+}
+
+struct TPose {
+	std::uint8_t rot;
+	int cx, cy;
+};
+
+inline std::optional<TPose> find_best_tslot(const Board& cb, const int h[10]) noexcept {
+	for (int x = 0; x <= 7; ++x) {
+		if (h[x + 1] <= h[x + 2] - 1 && h[x + 2] >= 1) {
+			int y = h[x + 2] + 1;
+			if (cb.is_occupied(x, y) && !cb.is_occupied(x, y - 1) && cb.is_occupied(x, y - 2)) {
+				return TPose{ 2, x + 1, h[x + 2] };
+			}
+		}
+		if (h[x + 1] <= h[x] - 1 && h[x] >= 1) {
+			int y = h[x] + 1;
+			if (cb.is_occupied(x + 2, y) && !cb.is_occupied(x + 2, y - 1) && cb.is_occupied(x + 2, y - 2)) {
+				return TPose{ 2, x + 1, h[x] };
+			}
+		}
+	}
+	for (int x = 0; x <= 7; ++x) {
+		std::optional<TPose> tst;
+		if (h[x] <= h[x + 1] && h[x + 1] >= 3
+			&& cb.is_occupied(x - 1, h[x + 1]) == cb.is_occupied(x - 1, h[x + 1] + 1)) {
+			int y = h[x + 1] + 1;
+			if (cb.is_occupied(x + 2, y) && !cb.is_occupied(x + 2, y - 1) && !cb.is_occupied(x + 2, y - 2)
+				&& !cb.is_occupied(x + 1, y - 3) && !cb.is_occupied(x + 2, y - 3) && !cb.is_occupied(x + 2, y - 4)) {
+				tst = TPose{ 3, x + 2, h[x + 1] - 2 };
+			}
+		}
+		else if (h[x + 2] <= h[x + 1] && h[x + 1] >= 3
+			&& cb.is_occupied(x + 3, h[x + 1]) == cb.is_occupied(x + 3, h[x + 1] + 1)) {
+			int y = h[x + 1] + 1;
+			if (cb.is_occupied(x, y) && !cb.is_occupied(x, y - 1) && !cb.is_occupied(x, y - 2)
+				&& !cb.is_occupied(x, y - 3) && !cb.is_occupied(x + 1, y - 3) && !cb.is_occupied(x, y - 4)) {
+				tst = TPose{ 1, x, h[x + 1] - 2 };
+			}
+		}
+		if (tst) {
+			TPose sp = *tst;
+			while (sp.cy > 0 && fits_t(cb, sp.rot, sp.cx - 1, sp.cy - 2)) {
+				--sp.cy;
+			}
+			int cx = sp.cx, cy = sp.cy;
+			if (sp.rot == 1) {
+				if (!cb.is_occupied(cx - 1, cy) && cb.is_occupied(cx - 1, cy - 1)
+					&& cb.is_occupied(cx + 1, cy - 1) && cb.is_occupied(cx - 1, cy + 1)) {
+					return TPose{ 2, cx, cy };
+				}
+				if (!cb.is_occupied(cx + 1, cy - 1) && !cb.is_occupied(cx + 2, cy - 1)
+					&& !cb.is_occupied(cx + 1, cy - 2) && cb.is_occupied(cx - 1, cy)
+					&& cb.is_occupied(cx + 2, cy) && cb.is_occupied(cx, cy - 2)
+					&& cb.is_occupied(cx + 2, cy - 2)) {
+					return TPose{ 2, cx + 1, cy - 1 };
+				}
+			}
+			else {
+				if (!cb.is_occupied(cx + 1, cy) && cb.is_occupied(cx + 1, cy + 1)
+					&& cb.is_occupied(cx + 1, cy - 1) && cb.is_occupied(cx - 1, cy - 1)) {
+					return TPose{ 2, cx, cy };
+				}
+				if (!cb.is_occupied(cx - 1, cy - 1) && !cb.is_occupied(cx - 2, cy - 1)
+					&& !cb.is_occupied(cx - 1, cy - 2) && cb.is_occupied(cx + 1, cy)
+					&& cb.is_occupied(cx - 2, cy) && cb.is_occupied(cx - 2, cy - 2)
+					&& cb.is_occupied(cx, cy - 2)) {
+					return TPose{ 2, cx - 1, cy - 1 };
+				}
+			}
+			int cn = int(cb.is_occupied(tst->cx - 1, tst->cy - 1)) + int(cb.is_occupied(tst->cx + 1, tst->cy - 1))
+				+ int(cb.is_occupied(tst->cx - 1, tst->cy + 1)) + int(cb.is_occupied(tst->cx + 1, tst->cy + 1));
+			if (cn >= 3 && fits_t(cb, tst->rot, tst->cx - 1, tst->cy - 1)
+				&& !fits_t(cb, tst->rot, tst->cx - 1, tst->cy - 2)) {
+				return tst;
+			}
+		}
+	}
+	for (int x = 0; x <= 6; ++x) {
+		if (h[x] <= h[x + 1] + 1 && h[x + 1] >= 2) {
+			int y = h[x + 1] + 2;
+			if (cb.is_occupied(x + 2, y) && cb.is_occupied(x + 3, y)
+				&& !cb.is_occupied(x + 2, y - 1) && !cb.is_occupied(x + 3, y - 1)
+				&& !cb.is_occupied(x + 2, y - 2) && !cb.is_occupied(x + 3, y - 2)
+				&& cb.is_occupied(x + 4, y - 2) && !cb.is_occupied(x + 2, y - 3)
+				&& !cb.is_occupied(x + 3, y - 3) && cb.is_occupied(x + 2, y - 4)
+				&& !cb.is_occupied(x + 3, y - 4) && cb.is_occupied(x + 4, y - 4)) {
+				return TPose{ 3, x + 3, h[x + 1] - 1 };
+			}
+		}
+		if (h[x + 3] <= h[x + 2] + 1 && h[x + 2] >= 2
+			&& cb.is_occupied(x - 1, h[x + 2]) && cb.is_occupied(x - 1, h[x + 2] - 2)) {
+			int y = h[x + 2] + 2;
+			if (cb.is_occupied(x, y) && cb.is_occupied(x + 1, y)
+				&& !cb.is_occupied(x, y - 1) && !cb.is_occupied(x + 1, y - 1)
+				&& !cb.is_occupied(x, y - 2) && !cb.is_occupied(x + 1, y - 2)
+				&& !cb.is_occupied(x, y - 3) && !cb.is_occupied(x + 1, y - 3)
+				&& !cb.is_occupied(x, y - 4) && cb.is_occupied(x + 1, y - 4)) {
+				return TPose{ 1, x, h[x + 2] - 1 };
+			}
+		}
+	}
+	return std::nullopt;
+}
+
+inline int count_t_valleys(const Board& cb, const int h[10]) noexcept {
+	int v = 0;
+	for (int x = 1; x <= 8; ++x) {
+		if (h[x - 1] >= h[x] + 1 && h[x + 1] >= h[x] + 1
+			&& std::min(h[x - 1], h[x + 1]) - h[x] == 1 && !cb.is_occupied(x, h[x])) {
+			++v;
+		}
+	}
+	return std::min(v, 2);
+}
+
+struct EvalTT {
+	static constexpr std::size_t kSize = 8192, kMask = kSize - 1;
+	struct Entry {
+		std::uint64_t key = 0;
+		int val = 0;
+	};
+	std::array<Entry, kSize> tab{};
+
+	bool probe(std::uint64_t k, int& out) noexcept {
+		const auto& e = tab[k & kMask];
+		if (e.key == k) {
+			out = e.val;
+			return true;
+		}
+		return false;
+	}
+
+	void store(std::uint64_t k, int v) noexcept {
+		tab[k & kMask] = { k, v };
+	}
+};
+
+inline thread_local EvalTT tls_tt{};
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+//  动作评估（参考 eval_action_clys）：三态 tier 下的消行 / T-Spin / B2B /
+//  combo / PC 奖励。sent 为本回合实际发送的攻击，canceled 为被抵消的部分。
+// ---------------------------------------------------------------------------
+inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
+	bool pre_b2b, bool post_b2b, bool b2b_hit, int nren, bool pc,
+	int canceled, int sent, int pre_pend, int mh, const Weights& w = {}) noexcept {
+	const int spin = (land.lastRotate && land.spin) ? (land.mini ? 1 : 2) : 0;
+	const int tier = detail::tier_of(mh, pre_pend, w);
+	int acc = w.action_base;
+	if (pc) {
+		acc += w.pc_bonus;
+	}
+	else if (clear > 0) {
+		if (spin == 2) {
+			acc += (tier == 1 ? w.ts_action_cheese : w.ts_action_safe)[std::min(2, clear - 1)];
+		}
+		else if (spin == 1) {
+			acc += (tier == 2) ? (clear * w.mini_critical)
+				: (tier == 1 ? (clear * w.mini_cheese) : (clear >= 2 ? w.mini_safe2 : w.mini_safe1));
+		}
+		else if (clear >= 4) {
+			acc += w.tetris_bonus;
+		}
+		else if (tier == 2) {
+			acc += clear * w.clear_critical;
+		}
+		else if (tier == 1) {
+			acc += clear * w.clear_cheese;
+		}
+		else {
+			acc += w.safe_clear[clear - 1];
+		}
+		if (pre_pend > 0) {
+			acc += w.pending_cancel + canceled * w.canceled_bonus;
+		}
+		if (nren > 1) {
+			static constexpr int kCG[12] = { 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5 };
+			acc += (tier == 1 ? w.combo_cheese : w.combo_safe) * kCG[std::min(11, nren)];
+			if (clear == 4 || spin == 2) {
+				acc += w.combo_tetris;
+			}
+		}
+	}
+	if (clear > 0 && b2b_hit) {
+		acc += (tier == 1 ? w.b2b_hit_cheese : w.b2b_hit_safe);
+	}
+	if (tier < 2 && clear > 0 && pre_b2b && !post_b2b && !pc) {
+		acc += (tier == 0 ? w.b2b_break_safe : w.b2b_break_cheese);
+	}
+	if (!pc && tier == 0) {
+		if (land.type == Piece::T && !(spin == 2 && clear > 0)) {
+			acc += w.t_penalty_safe;
+		}
+		if (land.type == Piece::I && clear < 4) {
+			acc += w.i_penalty;
+		}
+	}
+	else if (!pc && tier == 1) {
+		if (land.type == Piece::T && !(spin == 2 && clear > 0)) {
+			acc += w.t_penalty_cheese;
+		}
+	}
+	if (!pc && use_hold) {
+		acc += w.hold_penalty;
+	}
+	return double(acc + sent * w.sent_weight);
+}
+
+// ---------------------------------------------------------------------------
+//  盘面评估（参考 eval_board_tt）：T-Slot 挖掘、多步 PC 跑道、洞与屋檐、
+//  井/凸起/转换、B2B/combo 维持，带 thread-local 置换表。
+// ---------------------------------------------------------------------------
+inline double evaluate_board(const Board& cb, int eff_mh, bool b2b, int ren, int rem_garb,
+	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
+	std::uint8_t bag_mask, const Weights& w = {}) noexcept {
+	const int cur_id = piece_id(cur_p);
+	const int hold_id = piece_id(hold_p);
+	std::array<int, 5> next_ids{};
+	for (int i = 0; i < 5; ++i) {
+		next_ids[i] = piece_id(next_q[i]);
+	}
+
+	const bool has_t_next = (cur_p == Piece::T)
+		|| (std::find(next_q.begin(), next_q.end(), Piece::T) != next_q.end());
+	const int tier = detail::tier_of(eff_mh, rem_garb, w);
+
+	const int raw_ts = (hold_p == Piece::T ? 1 : 0)
+		+ ((has_t_next || ((bag_mask & (1u << piece_id(Piece::T))) != 0u)) ? 1 : 0);
+	const int ts = (tier == 2) ? 0 : (tier == 1 ? std::min(1, raw_ts) : raw_ts);
+	const int pc_need = (tier == 0)
+		? detail::compute_pc_need(cb, cb.heights.data(), rem_garb, cur_id, next_ids, hold_id)
+		: 0;
+
+	const std::uint64_t ctx = (std::uint64_t(b2b) << 0)
+		| (std::uint64_t(std::min(15, ren)) << 1)
+		| (std::uint64_t(std::min(31, rem_garb)) << 5)
+		| (std::uint64_t(ts) << 10)
+		| (std::uint64_t(pc_need) << 13)
+		| (std::uint64_t(std::min(31, eff_mh)) << 16);
+	const std::uint64_t key = cb.hash64(ctx);
+	int cached = 0;
+	if (detail::tls_tt.probe(key, cached)) {
+		return cached;
+	}
+
+	int score = 0;
+	Board work = cb;
+	int h[10];
+	std::copy(cb.heights.begin(), cb.heights.end(), h);
+
+	int tslots_found = 0;
+	for (int i = 0; i < ts; ++i) {
+		auto loc = detail::find_best_tslot(work, h);
+		if (!loc) {
+			break;
+		}
+		const int ox = loc->cx - 1, oy = loc->cy - 1;
+		if (!fits_t(work, loc->rot, ox, oy)) {
+			break;
+		}
+		Board next_cb = work;
+		for (const auto& c : kTShapes[loc->rot]) {
+			const int x = ox + c.dx, y = oy + c.dy;
+			if (x >= 0 && x < kWidth && y >= 0 && y < 64) {
+				next_cb.cols[x] |= (std::uint64_t{ 1 } << y);
+			}
+		}
+		next_cb.recompute_heights();
+		const int cl = next_cb.clear();
+		score += (tier == 1 ? w.tslot_cheese : w.tslot_safe)[std::clamp(cl, 0, 3)];
+		++tslots_found;
+		if (cl >= 2) {
+			work = std::move(next_cb);
+			std::copy(work.heights.begin(), work.heights.end(), h);
+		}
+		else {
+			break;
+		}
+	}
+	if (tier < 2 && tslots_found == 0 && ts > 0) {
+		score += (tier == 0 ? w.t_valley_safe : w.t_valley_cheese) * detail::count_t_valleys(work, h);
+	}
+
+	const int mh = std::max(eff_mh, *std::max_element(h, h + 10));
+	score += (tier == 2 ? w.height_critical : (tier == 1 ? w.height_cheese : w.height_safe)) * mh
+		+ (mh > 11 ? w.height_over11 * (mh - 11) : 0)
+		+ (mh > 15 ? w.height_over15 * (mh - 15) : 0)
+		+ w.pending_penalty * rem_garb;
+
+	auto [well, wx] = detail::get_well(work, h);
+	const int ew = (tier == 0) ? std::min(well, 4) : std::min(well, 2);
+	score += ew * (tier == 0 ? w.well_safe : w.well_cheese)
+		+ ((ew > 0 && tier == 0) ? w.well_mask[wx] : 0);
+	score += w.bump * detail::get_bump(h, wx)
+		+ (tier == 2 ? w.transition_critical : w.transition_safe)
+		* detail::get_transition(work, *std::max_element(h, h + 10));
+
+	const auto hm = detail::get_hole_metrics(work, h, wx);
+	score += (tier == 2 ? w.cavities_critical : (tier == 1 ? w.cavities_cheese : w.cavities_safe)) * hm.cavities;
+	score += (tier == 2 ? w.overhangs_critical : (tier == 1 ? w.overhangs_cheese : w.overhangs_safe)) * hm.overhangs;
+	score += (tier == 2 ? w.blocker_critical : (tier == 1 ? w.blocker_cheese : w.blocker_safe)) * hm.top_blocker;
+	score += (tier == 2 ? w.hmin_critical : (tier == 1 ? w.hmin_cheese : w.hmin_safe)) * hm.hmin;
+	score += (tier == 2 ? w.cover_critical : (tier == 1 ? w.cover_cheese : w.cover_safe)) * hm.cover;
+
+	if (pc_need > 0 && hm.cavities == 0) {
+		score += w.pc_runway[std::clamp(pc_need, 0, 5)];
+	}
+
+	if (b2b) {
+		score += (tier == 1 ? w.b2b_cheese : w.b2b_safe);
+	}
+	if (ren > 1) {
+		score += (ren - 1) * w.ren_step
+			+ (ren > 2 ? w.ren_bonus[std::clamp((ren - 2) / 2, 0, 4)] : 0);
+	}
+
+	detail::tls_tt.store(key, score);
+	return score;
+}
+
+// ---------------------------------------------------------------------------
+//  马拉松线性评估（参考 bench_tetris_marathon::eval_state）：
+//  直接吃横板行掩码；已移植，暂未接入搜索（见 docs/TODO-PW-HBTS.md）。
+// ---------------------------------------------------------------------------
+inline double evaluate_marathon(const TetrisMap& map) noexcept {
+	constexpr int H = 20;
+	std::array<std::uint16_t, H> rows{};
+	for (int y = 0; y < H; ++y) {
+		rows[y] = static_cast<std::uint16_t>(map.data[y] & 0x3FF);
+	}
+	std::array<int, 10> ch{};
+	int mh = 0;
+	std::uint16_t rem = 0x3FFu;
+	for (int r = H - 1; r >= 0 && rem != 0u; --r) {
+		const std::uint16_t hrow = static_cast<std::uint16_t>(rows[r] & rem);
+		if (hrow != 0u) {
+			if (mh == 0) {
+				mh = r + 1;
+			}
+			for (int c = 0; c < 10; ++c) {
+				if ((hrow & (1u << c)) != 0u) {
+					ch[c] = r + 1;
+				}
+			}
+			rem = static_cast<std::uint16_t>(rem & ~hrow);
+		}
+	}
+
+	int agg = 0, bmp = 0;
+	for (int c = 0; c < 10; ++c) {
+		agg += ch[c];
+		if (c + 1 < 10) {
+			bmp += std::abs(ch[c] - ch[c + 1]);
+		}
+	}
+	int holes = 0, rt = 0, ct = 0, wells = 0, wd[10]{};
+	std::uint16_t fa = 0, prev = 0;
+	for (int r = std::min(H - 1, mh); r >= 0; --r) {
+		const std::uint16_t row = rows[r];
+		holes += std::popcount(static_cast<std::uint16_t>(fa & (~row) & 0x3FFu));
+		fa = static_cast<std::uint16_t>(fa | row);
+		const std::uint16_t pad = static_cast<std::uint16_t>((row << 1) | 1u | (1u << 11));
+		rt += std::popcount(static_cast<std::uint16_t>((pad ^ (pad >> 1)) & 0x7FFu));
+		ct += std::popcount(static_cast<std::uint16_t>((row ^ prev) & 0x3FFu));
+		prev = row;
+		const std::uint16_t wm = static_cast<std::uint16_t>((~row) & ((row << 1) | 1u)
+			& ((row >> 1) | (1u << 9)) & 0x3FFu);
+		if (wm != 0u) {
+			for (int c = 0; c < 10; ++c) {
+				if ((wm & (1u << c)) != 0u) {
+					wells += ++wd[c];
+				}
+				else {
+					wd[c] = 0;
+				}
+			}
+		}
+		else {
+			std::fill(std::begin(wd), std::end(wd), 0);
+		}
+	}
+	ct += std::popcount(static_cast<std::uint16_t>((prev ^ 0x3FFu) & 0x3FFu));
+	return -0.60 * agg - 1.50 * mh - 0.45 * bmp - 24.0 * holes - 3.22 * rt - 9.35 * ct - 3.39 * wells;
+}
+
+}  // namespace pw
+
+// ============================================================================
+//  Tetris 环境：把本项目的横板 / Search 落点 / 游戏规则接到 PW-HBTS 树上。
+//
+//  * 落点不重写：直接用 Search::search(spawn(piece), map) 枚举；
+//  * 攻击 / B2B / combo / T-Spin / PC 用 TetrisGame::sendTrash 的同一套表；
+//  * 前 6 个已知块严格来自 GameState.bag，之后按 7-bag 采样近似；
+//  * 参考实现是随机环境（kIsStochastic=true），走开放环动作匹配分支。
+// ============================================================================
+namespace pw {
+
+export class TetrisEnv {
+public:
+	struct Action {
+		TetrisNode land;
+		bool use_hold = false;
+
+		bool operator==(const Action&) const = default;
+	};
+
+	static constexpr bool kIsZeroSum = false;
+	static constexpr bool kContinuousReward = true;
+	static constexpr bool kIsStochastic = true;
+
+	TetrisEnv(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
+		std::vector<Piece> known_next, int up_att, int b2b, int combo,
+		int dy_spawn, std::uint64_t seed)
+		: map_(map),
+		board_(Board::from(map)),
+		cur_(cur),
+		hold_(hold),
+		can_hold_(can_hold),
+		dy_spawn_(dy_spawn),
+		known_(std::move(known_next)),
+		rng_(seed),
+		up_att_((std::max)(0, up_att)),
+		b2b_(b2b),
+		combo_(combo) {
+		for (int i = 0; i < 5; ++i) {
+			ensure_queue();
+		}
+		check_top_out();
+	}
+
+	[[nodiscard]] bool is_terminal() const noexcept { return top_out_; }
+	[[nodiscard]] int current_player() const noexcept { return 0; }
+
+	void set_seed(std::uint64_t s) noexcept { rng_.reseed(s); }
+
+	void fill_legal_actions(std::vector<Action>& out) const {
+		if (top_out_) {
+			return;
+		}
+		auto add_for = [&](Piece p, bool use_hold) {
+			if (p == Piece::None) {
+				return;
+			}
+			auto first = TetrisNode::spawn(p, &map_, dy_spawn_);
+			if (!first.check(map_)) {
+				return;
+			}
+			auto nodes = Search::search(first, map_);
+			for (auto& land : nodes) {
+				out.push_back(Action{ land, use_hold });
+			}
+		};
+		add_for(cur_, false);
+		if (can_hold_) {
+			if (hold_ == Piece::None) {
+				if (!queue_.empty() && queue_.front() != cur_) {
+					add_for(queue_.front(), true);
+				}
+			}
+			else if (hold_ != cur_) {
+				add_for(hold_, true);
+			}
+		}
+	}
+
+	[[nodiscard]] std::vector<Action> legal_actions() const {
+		std::vector<Action> actions;
+		actions.reserve(64);
+		fill_legal_actions(actions);
+		return actions;
+	}
+
+	Action pick_best_heuristic(std::span<const Action> cs) const noexcept {
+		aver::verify(!cs.empty(), "pick_best_heuristic 需要至少一个动作");
+		Action best = cs.front();
+		double best_v = -1e30;
+		for (const auto& a : cs) {
+			const double v = quick_eval(a);
+			if (v > best_v) {
+				best_v = v;
+				best = a;
+			}
+		}
+		return best;
+	}
+
+	Action rollout_action(FastRNG& rng) const {
+		const auto actions = legal_actions();
+		if (actions.empty()) {
+			return Action{};
+		}
+		return ((rng() & 31ULL) != 0ULL)
+			? pick_best_heuristic(actions)
+			: actions[static_cast<std::size_t>(rng() % actions.size())];
+	}
+
+	int step_and_get_sent(Action act) {
+		if (top_out_) {
+			return 0;
+		}
+		const bool placed_is_next = act.use_hold && hold_ == Piece::None;
+		const bool placed_is_hold = act.use_hold && hold_ != Piece::None;
+		aver::verify(act.land.type == cur_ || (placed_is_next && act.land.type == queue_.front())
+			|| (placed_is_hold && act.land.type == hold_), "TetrisEnv: 非法动作");
+
+		const int pre_b2b = b2b_, pre_combo = combo_, pre_pend = up_att_;
+
+		if (act.use_hold) {
+			if (hold_ == Piece::None) {
+				hold_ = cur_;
+				cur_ = queue_.front();
+				queue_.pop_front();
+			}
+			else {
+				std::swap(cur_, hold_);
+			}
+		}
+		else {
+			cur_ = queue_.front();
+			queue_.pop_front();
+		}
+		ensure_queue();
+
+		const int clear = static_cast<int>(act.land.attach(map_));
+		const int spin = spin_of(act.land);
+		const bool pc = (map_.count == 0);
+		const Status st = resolve_status(pre_b2b, pre_combo, clear, spin, pc);
+
+		const int canceled = (std::min)(st.attack, up_att_);
+		const int sent = st.attack - canceled;
+		up_att_ -= canceled;
+
+		lines_ += static_cast<std::size_t>(clear);
+		total_attack_ += static_cast<std::size_t>(st.attack);
+		total_canceled_ += static_cast<std::size_t>(canceled);
+		total_sent_ += static_cast<std::size_t>(sent);
+		switch (spin) {
+		case 1: ++t_mini_; break;
+		case 2:
+			if (clear == 1) ++t1_;
+			else if (clear == 2) ++t2_;
+			else if (clear >= 3) ++t3_;
+			break;
+		default: break;
+		}
+		if (clear == 4) {
+			++tetrises_;
+		}
+		if (st.b2b_hit) {
+			++b2b_hits_;
+		}
+		if (pc) {
+			++pc_count_;
+		}
+
+		bool rose = false;
+		if (clear == 0 && up_att_ > 0) {
+			const int rise = (std::min)(8, up_att_);
+			up_att_ -= rise;
+			apply_garbage(rise);
+			rose = true;
+		}
+
+		board_ = Board::from(map_);
+		const int mh = max_height();
+		acc_eval_ += evaluate_action(act.land, act.use_hold, clear,
+			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh);
+		b2b_ = st.b2b;
+		combo_ = st.combo;
+		++pieces_;
+		check_top_out();
+		if (top_out_ && rose) {
+			dead_from_rise_ = true;
+		}
+		return sent;
+	}
+
+	void step(Action act) {
+		(void)step_and_get_sent(act);
+	}
+
+	[[nodiscard]] double evaluate_p0() const noexcept {
+		if (top_out_) {
+			return -100.0;
+		}
+		return (acc_eval_ + evaluate_board(board_, max_height(), b2b_ > 0, combo_, up_att_,
+			hold_, cur_, next5(), bag_mask_)) / 100.0;
+	}
+
+	[[nodiscard]] std::size_t pieces() const noexcept { return pieces_; }
+	[[nodiscard]] std::size_t lines() const noexcept { return lines_; }
+	[[nodiscard]] std::size_t total_attack() const noexcept { return total_attack_; }
+	[[nodiscard]] std::size_t total_sent() const noexcept { return total_sent_; }
+	[[nodiscard]] std::size_t total_canceled() const noexcept { return total_canceled_; }
+	[[nodiscard]] int pending_garbage() const noexcept { return up_att_; }
+	[[nodiscard]] int max_height() const noexcept {
+		return *std::max_element(board_.heights.begin(), board_.heights.end());
+	}
+	[[nodiscard]] bool died_from_garbage() const noexcept { return dead_from_rise_; }
+
+private:
+	struct Status {
+		int attack = 0;
+		int b2b = 0;
+		int combo = 0;
+		bool b2b_hit = false;
+	};
+
+	static int spin_of(const TetrisNode& land) noexcept {
+		return (land.lastRotate && land.spin) ? (land.mini ? 1 : 2) : 0;
+	}
+
+	// 攻击规则与 TetrisGame::sendTrash 保持一致：
+	//   T-Spin 单/双/三 = 2/4/6(+b2b)，mini 单 = 1(+b2b)；
+	//   普通 1/2/3/4 消 = 0/1/2/4(+b2b)；PC +6；combo 查表。
+	Status resolve_status(int pre_b2b, int pre_combo, int clear, int spin, bool pc) const noexcept {
+		Status s{};
+		s.combo = clear > 0 ? pre_combo + 1 : 0;
+		const bool pre = pre_b2b > 0;
+		s.b2b = pre_b2b;
+		if (clear > 0) {
+			int attack = 0;
+			if (spin != 0) {
+				switch (clear) {
+				case 1: attack += (spin == 1 ? 1 : 2) + (pre ? 1 : 0); break;
+				case 2: attack += 4 + (pre ? 1 : 0); break;
+				case 3: attack += pre ? 8 : 6; break;
+				default: break;
+				}
+				s.b2b_hit = pre;
+			}
+			else {
+				static constexpr int kClears[5] = { 0, 0, 1, 2, 4 };
+				attack += kClears[(std::min)(clear, 4)] + ((clear == 4 && pre) ? 1 : 0);
+				s.b2b_hit = (clear == 4 && pre);
+			}
+			if (pc) {
+				attack += 6;
+			}
+			static constexpr int kCombo[13] = { 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, -1 };
+			attack += kCombo[std::clamp(s.combo - 1, 0, 12)];
+			s.attack = attack;
+			if (clear == 4 || spin != 0) {
+				s.b2b = pre_b2b + 1;
+			}
+			else {
+				s.b2b = 0;
+			}
+		}
+		return s;
+	}
+
+	void ensure_queue() {
+		while (queue_.size() < 5) {
+			queue_.push_back(draw());
+		}
+	}
+
+	// 前 6 个已知块优先；之后按 7-bag 采样（近似“第 7 块之后未知”）。
+	Piece draw() {
+		if (known_i_ < known_.size()) {
+			return known_[known_i_++];
+		}
+		if (bag_mask_ == 0u) {
+			bag_mask_ = 0x7Fu;
+		}
+		int avail[7]{};
+		int n = 0;
+		for (int i = 0; i < 7; ++i) {
+			if ((bag_mask_ & (1u << i)) != 0u) {
+				avail[n++] = i;
+			}
+		}
+		const int pick = avail[static_cast<std::size_t>(rng_() % static_cast<unsigned>(n))];
+		bag_mask_ &= static_cast<std::uint8_t>(~(1u << pick));
+		return piece_from_id(pick);
+	}
+
+	[[nodiscard]] std::array<Piece, 5> next5() const noexcept {
+		std::array<Piece, 5> q{ Piece::None, Piece::None, Piece::None, Piece::None, Piece::None };
+		for (std::size_t i = 0; i < queue_.size() && i < 5; ++i) {
+			q[i] = queue_[i];
+		}
+		return q;
+	}
+
+	void apply_garbage(int n) {
+		const int full = (1 << map_.width) - 1;
+		for (int g = 0; g < n; ++g) {
+			// 与参考实现一致：30% 概率换洞，否则沿用上一行洞位。
+			if ((rng_() % 10ULL) < 3ULL) {
+				last_gcol_ = static_cast<int>(rng_() % static_cast<unsigned>(map_.width));
+			}
+			std::memmove(map_.data + 1, map_.data, static_cast<std::size_t>(map_.height - 1) * sizeof(int));
+			map_.data[0] = full & ~(1 << last_gcol_);
+		}
+		map_.update();
+		if (max_height_of(Board::from(map_)) >= kVisibleH + 1) {
+			dead_from_rise_ = true;
+		}
+	}
+
+	void check_top_out() noexcept {
+		if (!TetrisNode::spawn(cur_, &map_, dy_spawn_).check(map_)) {
+			top_out_ = true;
+		}
+	}
+
+	static int max_height_of(const Board& b) noexcept {
+		return *std::max_element(b.heights.begin(), b.heights.end());
+	}
+
+	// 动作预览：只在棋盘视图上落子，不改真实状态，供 rollout 的启发式选择用。
+	double quick_eval(const Action& act) const noexcept {
+		Board nb = board_;
+		nb.place(act.land);
+		const int clear = nb.clear();
+		const int spin = spin_of(act.land);
+		const bool pc = (nb.count() == 0);
+		const Status st = resolve_status(b2b_, combo_, clear, spin, pc);
+		const int canceled = (std::min)(st.attack, up_att_);
+		const int sent = st.attack - canceled;
+		const int rem = up_att_ - canceled;
+		const int imm_rise = (clear == 0 && rem > 0) ? (std::min)(8, rem) : 0;
+		const int eff_mh = max_height_of(nb) + imm_rise;
+		if (eff_mh >= kVisibleH) {
+			return -99.0 - static_cast<double>(eff_mh - kVisibleH);
+		}
+
+		// 预览下一步的 hold / cur / next，让 T-Slot 与 PC 判断看到正确的未来。
+		Piece nh = hold_, ncur = cur_;
+		std::deque<Piece> nq = queue_;
+		if (act.use_hold) {
+			if (nh == Piece::None) {
+				nh = cur_;
+				ncur = nq.front();
+				nq.pop_front();
+			}
+			else {
+				std::swap(ncur, nh);
+			}
+		}
+		else {
+			ncur = nq.front();
+			nq.pop_front();
+		}
+		std::array<Piece, 5> next_q{ Piece::None, Piece::None, Piece::None, Piece::None, Piece::None };
+		for (std::size_t i = 0; i < nq.size() && i < 5; ++i) {
+			next_q[i] = nq[i];
+		}
+
+		const double acc = acc_eval_ + evaluate_action(act.land, act.use_hold, clear,
+			b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh);
+		return (acc + evaluate_board(nb, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, next_q, bag_mask_)) / 100.0;
+	}
+
+	TetrisMap map_;
+	Board board_;
+	Piece cur_ = Piece::None, hold_ = Piece::None;
+	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false;
+	int dy_spawn_ = 0;
+	std::vector<Piece> known_;
+	std::size_t known_i_ = 0;
+	std::deque<Piece> queue_;
+	std::uint8_t bag_mask_ = 0x7Fu;
+	FastRNG rng_;
+	int up_att_ = 0;
+	int b2b_ = 0, combo_ = 0;
+	int last_gcol_ = 4;
+	double acc_eval_ = 0.0;
+	std::size_t pieces_ = 0, lines_ = 0;
+	std::size_t total_attack_ = 0, total_sent_ = 0, total_canceled_ = 0;
+	std::size_t t1_ = 0, t2_ = 0, t3_ = 0, t_mini_ = 0, tetrises_ = 0, pc_count_ = 0, b2b_hits_ = 0;
+};
+
+}  // namespace pw
+
+// ============================================================================
+//  PW-HBTS 树节点 / 搜索器
+//
+//  参考实现的 Node 只保存动作与统计，状态由 Env 沿选择路径逐步推进；
+//  arena 用下标而不是指针，避免旧树的分配器与并发回收复杂度。
+// ============================================================================
+inline constexpr std::uint32_t kInvalidNode = (std::numeric_limits<std::uint32_t>::max)();
+
+class TreeNode {
+public:
+	using Action = pw::TetrisEnv::Action;
+
+	Action action{};
+	std::uint32_t parent = kInvalidNode;
+	int jm_player = 0, to_move = 0;
+	std::size_t depth = 0, n = 0;
+	pw::Belief<true> belief{};
+	bool terminal = false;
+	std::optional<double> solved;
+	std::vector<Action> untried;
+	std::vector<std::uint32_t> children;
+
+	void reset() noexcept {
+		action = Action{};
+		parent = kInvalidNode;
+		jm_player = to_move = 0;
+		depth = n = 0;
+		terminal = false;
+		solved.reset();
+		untried.clear();
+		children.clear();
+	}
+};
+
+class TreeContext {
+public:
+	struct Config {
+		std::size_t budget = 1600;
+		std::size_t rollout_max_depth = 0;
+		std::uint64_t seed = 20250501ULL;
+		pw::Schedule schedule{};
+	};
+
+	struct ActionStats {
+		pw::TetrisEnv::Action action;
+		std::size_t visits = 0;
+		pw::CredibleInterval ci{};
+		std::optional<double> solved_for_mover;
+		pw::Belief<true> belief{};
+	};
+
+	struct Result {
+		bool found = false;
+		pw::TetrisEnv::Action best{};
+		std::vector<ActionStats> roots;
+		std::size_t sims = 0;
+		std::size_t max_depth = 0;
+		std::size_t root_expanded = 0;
+	};
+
+	template <class ParallelFor>
+	Result search(const pw::TetrisEnv& root_env, const Config& cfg, ParallelFor&& parallel_for,
+		std::size_t workers, std::chrono::steady_clock::time_point deadline) {
+		cfg_ = cfg;
+		const std::size_t budget = (std::max)(std::size_t{ 1 }, cfg_.budget);
+		const std::size_t nw = (workers > 1) ? (std::min)(workers, budget) : 1;
+		while (workers_.size() < nw) {
+			workers_.emplace_back(cfg_, cfg_.seed ^ (0x9E3779B97F4A7C15ULL * (workers_.size() + 1)));
+		}
+		if (nw > 1) {
+			parallel_for(nw, [&](std::size_t i) {
+				const std::size_t part = budget / nw + (i < budget % nw ? 1 : 0);
+				workers_[i].run(root_env, part, deadline);
+			});
+		}
+		else {
+			workers_[0].run(root_env, budget, deadline);
+		}
+
+		Result result{};
+		std::size_t sum_visits = 0;
+		for (std::size_t w = 0; w < nw; ++w) {
+			result.max_depth = (std::max)(result.max_depth, workers_[w].max_depth);
+			result.root_expanded = (std::max)(result.root_expanded, workers_[w].root_expanded);
+			for (const auto& st : workers_[w].stats) {
+				sum_visits += st.visits;
+				auto it = std::find_if(result.roots.begin(), result.roots.end(),
+					[&](const ActionStats& x) { return x.action == st.action; });
+				if (it == result.roots.end()) {
+					result.roots.push_back(st);
+				}
+				else {
+					it->visits += st.visits;
+					it->belief.merge_obs(st.belief);
+				}
+			}
+		}
+		for (auto& st : result.roots) {
+			st.ci = st.belief.ci95();
+		}
+		result.sims = sum_visits;
+
+		if (!result.roots.empty()) {
+			// C8：连续回报用最小访问门限的 LCB 消偏，避免“少访高估”抢走首步。
+			const std::size_t min_rel = (std::max)(std::size_t{ 8 }, sum_visits / 12);
+			std::sort(result.roots.begin(), result.roots.end(), [&](const ActionStats& a, const ActionStats& b) {
+				const bool ra = a.visits >= min_rel, rb = b.visits >= min_rel;
+				if (ra != rb) {
+					return ra;
+				}
+				if (ra && rb) {
+					const double la = a.ci.mean - 0.5 * a.ci.std_dev;
+					const double lb = b.ci.mean - 0.5 * b.ci.std_dev;
+					if (std::abs(la - lb) > 1e-9) {
+						return la > lb;
+					}
+				}
+				return a.visits > b.visits;
+			});
+			result.found = true;
+			result.best = result.roots.front().action;
+		}
+		return result;
+	}
+
+private:
+	struct Worker {
+		Config cfg;
+		pw::FastRNG rng;
+		std::vector<TreeNode> arena;
+		std::size_t used = 0, max_depth = 0, root_expanded = 0;
+		std::vector<pw::TetrisEnv::Action> s_legal, s_untried;
+		std::vector<std::uint32_t> s_children;
+		std::vector<ActionStats> stats;
+
+		Worker(Config c, std::uint64_t seed) : cfg(c), rng(seed) {
+			s_legal.reserve(96);
+			s_untried.reserve(96);
+			s_children.reserve(96);
+		}
+
+		std::uint32_t alloc() {
+			const auto id = static_cast<std::uint32_t>(used++);
+			arena[id].reset();
+			return id;
+		}
+
+		double anchor(const TreeNode& u, int mover) const noexcept {
+			const double m = u.belief.mean();
+			return (mover == u.jm_player) ? m : (1.0 - m);
+		}
+
+		std::uint32_t expand(std::uint32_t pid, pw::TetrisEnv& env,
+			pw::TetrisEnv::Action act, double amu, double p) {
+			const int mv = env.current_player();
+			env.step(act);
+			const std::uint32_t cid = alloc();
+			TreeNode& ch = arena[cid];
+			ch.action = act;
+			ch.parent = pid;
+			ch.jm_player = mv;
+			ch.to_move = env.current_player();
+			ch.depth = arena[pid].depth + 1;
+			ch.belief.init_child(amu, cfg.schedule.n0_child(p, arena[pid].n), arena[pid].belief.var_scale());
+			arena[pid].children.push_back(cid);
+			return cid;
+		}
+
+		pw::TetrisEnv::Action pick_untried(const pw::TetrisEnv& env,
+			std::vector<pw::TetrisEnv::Action>& pool) const {
+			return env.pick_best_heuristic(pool);
+		}
+
+		std::uint32_t select(std::uint32_t rid, pw::TetrisEnv& env, double p, double tau) {
+			std::uint32_t cur_id = rid;
+			while (!arena[cur_id].terminal) {
+				if (env.is_terminal()) {
+					return cur_id;
+				}
+				s_legal.clear();
+				env.fill_legal_actions(s_legal);
+				if (s_legal.empty()) {
+					return cur_id;
+				}
+
+				s_children.clear();
+				s_untried.clear();
+				std::size_t lv = 0;
+				std::array<std::uint64_t, 2> seen{};
+				std::uint8_t piece_mask = 0;
+				for (const auto& a : s_legal) {
+					const int id = pw::piece_id(a.land.type);
+					if (id >= 0) {
+						piece_mask |= static_cast<std::uint8_t>(1u << id);
+					}
+				}
+				// C11：随机环境下动作集合会随采样变化，按“当前合法集合”做动态匹配。
+				for (std::uint32_t cid : arena[cur_id].children) {
+					const auto& ca = arena[cid].action;
+					const int id = pw::piece_id(ca.land.type);
+					if (id < 0 || (piece_mask & (1u << id)) == 0u) {
+						continue;
+					}
+					for (std::size_t k = 0; k < s_legal.size(); ++k) {
+						if (s_legal[k] == ca) {
+							s_children.push_back(cid);
+							lv += arena[cid].n;
+							if (k < 128) {
+								seen[k >> 6] |= (1ULL << (k & 63U));
+							}
+							break;
+						}
+					}
+				}
+				for (std::size_t k = 0; k < s_legal.size(); ++k) {
+					if (k < 128) {
+						if ((seen[k >> 6] & (1ULL << (k & 63U))) == 0ULL) {
+							s_untried.push_back(s_legal[k]);
+						}
+					}
+					else if (std::none_of(s_children.begin(), s_children.end(),
+						[&](std::uint32_t cid) { return arena[cid].action == s_legal[k]; })) {
+						s_untried.push_back(s_legal[k]);
+					}
+				}
+
+				const double amu = anchor(arena[cur_id], env.current_player());
+				if (s_children.empty()) {
+					return expand(cur_id, env, pick_untried(env, s_untried), amu, p);
+				}
+				const bool can_exp = !s_untried.empty() && s_children.size() < cfg.schedule.pw_limit(lv);
+
+				// C10：anytime ε(n) = c/sqrt(n+1) 的随机探索底线。
+				if (rng.u01() < cfg.schedule.anytime_eps_coef / std::sqrt(double(lv) + 1.0)) {
+					if (can_exp) {
+						return expand(cur_id, env, pick_untried(env, s_untried), amu, p);
+					}
+					const std::uint32_t rc = s_children[static_cast<std::size_t>(rng() % s_children.size())];
+					env.step(arena[rc].action);
+					cur_id = rc;
+					continue;
+				}
+
+				// C3 + C5：汤普森采样 + λ 向父均值收缩。
+				const double kap = cfg.schedule.kappa(p, lv);
+				std::uint32_t best = kInvalidNode;
+				double best_score = -1e30;
+				for (std::uint32_t cid : s_children) {
+					const TreeNode& ch = arena[cid];
+					const double lam = ch.n / (ch.n + kap);
+					const double sc = lam * ch.belief.sample(rng, tau) + (1.0 - lam) * amu;
+					if (sc > best_score) {
+						best_score = sc;
+						best = cid;
+					}
+				}
+				// C7：Virtual Meta-Arm，用“未尝试虚拟臂”与已展开最优臂竞争。
+				if (can_exp) {
+					pw::Belief<true> meta;
+					meta.init_child(amu, cfg.schedule.n0_meta(p), arena[cur_id].belief.var_scale());
+					const double meta_score = (1.0 / (1.0 + kap)) * meta.sample(rng, 1.0)
+						+ (1.0 - 1.0 / (1.0 + kap)) * amu;
+					if (meta_score > best_score) {
+						return expand(cur_id, env, pick_untried(env, s_untried), amu, p);
+					}
+				}
+				env.step(arena[best].action);
+				cur_id = best;
+			}
+			return cur_id;
+		}
+
+		void run(const pw::TetrisEnv& root_env, std::size_t budget,
+			std::chrono::steady_clock::time_point deadline) {
+			if (arena.size() < budget + 2) {
+				arena.resize(budget + 2);
+			}
+			used = 0;
+			max_depth = 0;
+			const std::uint32_t rid = alloc();
+			TreeNode& rt = arena[rid];
+			rt.to_move = root_env.current_player();
+			rt.jm_player = 0;
+			rt.belief.init_root();
+			rt.terminal = root_env.is_terminal();
+
+			for (std::size_t t = 0; t < budget; ++t) {
+				if (t > 0 && (t & 15U) == 0U && std::chrono::steady_clock::now() >= deadline) {
+					break;
+				}
+				const double p = (budget <= 1) ? 0.0
+					: std::clamp(double(t) / double(budget), 0.0, 1.0 - 1e-6);
+				pw::TetrisEnv sim = root_env;
+				sim.set_seed(rng());
+				const std::uint32_t lid = select(rid, sim, p, cfg.schedule.tau(p));
+				max_depth = (std::max)(max_depth, arena[lid].depth);
+
+				for (std::size_t s = 0; !sim.is_terminal() && s < cfg.rollout_max_depth; ++s) {
+					sim.step(sim.rollout_action(rng));
+				}
+				const double r0 = sim.evaluate_p0();
+				for (std::uint32_t cid = lid; cid != kInvalidNode; cid = arena[cid].parent) {
+					TreeNode& u = arena[cid];
+					u.belief.update(r0);
+					u.n += 1;
+				}
+			}
+
+			root_expanded = arena[rid].children.size();
+			stats.clear();
+			for (std::uint32_t cid : arena[rid].children) {
+				const TreeNode& ch = arena[cid];
+				stats.push_back(ActionStats{ ch.action, ch.n, ch.belief.ci95(), std::nullopt, ch.belief });
+			}
+		}
+	};
+
+	Config cfg_{};
+	std::vector<Worker> workers_;
+};
+
+// ============================================================================
+//  TetrisDelegator —— 对外调度器（run / suggest / 配置属性）
+// ============================================================================
 export class TetrisDelegator {
 public:
-	using TreeContext_t = TreeContext<TreeNode>;
-
 	struct GameState {
 		int dySpawn;
 		int upAtt;
@@ -2395,7 +2175,6 @@ public:
 		bool b2b;
 		std::size_t combo;
 		bool path_sd;
-		int opp_roof = 0;   // 对手盘面屋顶高度（对手感知）
 
 		GameState& operator=(const GameState& p) {
 			dySpawn = p.dySpawn;
@@ -2408,7 +2187,6 @@ public:
 			b2b = p.b2b;
 			combo = p.combo;
 			path_sd = p.path_sd;
-			opp_roof = p.opp_roof;
 			return *this;
 		}
 	};
@@ -2417,75 +2195,41 @@ public:
 		std::optional<TetrisNode> migrate;
 		std::optional<TetrisNode> landpoint;
 		std::string info;
-		std::size_t nodeCounts;
+		std::size_t nodeCounts = 0;
 		std::vector<std::tuple<TetrisNode, bool>> candidates;
-		int pathCost;
+		int pathCost = 0;
 	};
 
 	struct Config {
-		bool use_static = false;
-		bool delete_byself = true;
 		unsigned int thread_num = 1;
-		unsigned int beam_width = 0;   // >0 = 固定宽度单次束搜索（对照实验）
-		unsigned int mc_width = 128;  // 迭代加深的固定宽度（每层成本 ~ 半个预算，线程数可换来更深一层）
-		unsigned int mc_seed = 0;      // MC 采样种子（不同 bot 用不同值，避免样本相关）
-	};
-
-	struct EvalArgs {
-		using Eval = Evaluator<TreeContext_t>;
-		Eval::BoardWeights board_weights;
-		Eval::PlacementWeights placement_weights;
-
-		static EvalArgs default_args() {
-			return{
-				Eval::BoardWeights::default_args(),
-				Eval::PlacementWeights::default_args()
-			};
-		}
+		std::size_t search_budget = 1600;
+		std::size_t rollout_depth = 0;
+		unsigned int search_seed = 20250501u;
+		double pw_coef = 2.4;
+		double n0_max = 8.0;
 	};
 
 private:
 	Config cfg;
-	std::optional<EvalArgs> eval_args;
-	std::unique_ptr<TreeContext_t> context;
 	std::unique_ptr<async::thread_pool> thread_pool;
-	bool eval_args_freshed;
-
-	// 首回合标定后整局复用的束宽（0 = 尚未标定）。
-	std::size_t calibrated_width_ = 0;
-
-	// 最近一次束搜索的决策与统计（供 suggest 使用）。
-	std::vector<TetrisNode> beam_plan_;
-	bool beam_is_hold_ = false;
-	std::size_t beam_nodes_ = 0;
-	std::size_t beam_width_ = 0;
-	int beam_depth_ = 0;
-	std::string beam_info_;
+	TreeContext searcher;
+	std::optional<TetrisNode> best_land_;
+	bool best_is_hold_ = false;
+	std::vector<std::pair<TetrisNode, bool>> root_actions_;
+	std::string search_info_;
+	std::size_t search_sims_ = 0;
+	std::size_t search_root_ = 0;
+	int search_depth_ = 0;
 
 public:
-	// =================================================================
-	// 统一配置面：全部由 common::Property 管理（替代旧的 set_xxx / get_xxx）
-	//     bot.thread_num = 4;                  // 写入
-	//     unsigned n = bot.thread_num;         // 读取
-	// =================================================================
-
-	// 计算线程数（写入会重建线程池）。
 	common::Property<unsigned int&> thread_num;
-	// 是否复用已有的搜索树。
-	common::Property<bool&> use_static;
-	// 删除树时是否由自身负责。
-	common::Property<bool&> delete_byself;
-	// 评估权重。
-	common::Property<EvalArgs&> board_weights;
-	// 束宽：>0 时使用固定宽度（确定性实验用），0 表示走 Monte Carlo 采样。
-	common::Property<unsigned int&> beam_width;
-	// MC 采样时每个样本的束宽（越大单样本越准，但同样预算下样本数越少）。
-	common::Property<unsigned int&> mc_width;
-	// MC 采样种子（对抗/对照实验里给两个 bot 不同值）。
-	common::Property<unsigned int&> mc_seed;
+	common::Property<std::size_t&> search_budget;
+	common::Property<std::size_t&> rollout_depth;
+	common::Property<unsigned int&> search_seed;
+	common::Property<double&> pw_coef;
+	common::Property<double&> n0_max;
 
 private:
-	// 属性持有 lambda，移动之后必须重新绑定到新对象。
 	void bind_properties() {
 		thread_num = common::Property<unsigned int&>{
 			[this] { return cfg.thread_num; },
@@ -2494,301 +2238,199 @@ private:
 				thread_pool = std::make_unique<async::thread_pool>(cfg.thread_num);
 			}
 		};
-
-		use_static = common::Property<bool&>{
-			[this] { return cfg.use_static; },
-			[this](const bool& v) { cfg.use_static = v; }
+		search_budget = common::Property<std::size_t&>{
+			[this] { return cfg.search_budget; },
+			[this](const std::size_t& v) { cfg.search_budget = v == 0u ? 1u : v; }
 		};
-
-		delete_byself = common::Property<bool&>{
-			[this] { return cfg.delete_byself; },
-			[this](const bool& v) {
-				cfg.delete_byself = v;
-				if (context) context->root.get_deleter().forbidden = v;
-			}
+		rollout_depth = common::Property<std::size_t&>{
+			[this] { return cfg.rollout_depth; },
+			[this](const std::size_t& v) { cfg.rollout_depth = v; }
 		};
-
-		board_weights = common::Property<EvalArgs&>{
-			[this] { return eval_args ? *eval_args : EvalArgs::default_args(); },
-			[this](const EvalArgs& v) {
-				eval_args = v;
-				eval_args_freshed = true;
-			}
+		search_seed = common::Property<unsigned int&>{
+			[this] { return cfg.search_seed; },
+			[this](const unsigned int& v) { cfg.search_seed = v; }
 		};
-
-		beam_width = common::Property<unsigned int&>{
-			[this] { return cfg.beam_width; },
-			[this](const unsigned int& v) { cfg.beam_width = v; }
+		pw_coef = common::Property<double&>{
+			[this] { return cfg.pw_coef; },
+			[this](const double& v) { cfg.pw_coef = v <= 0.0 ? 1.0 : v; }
 		};
-
-		mc_seed = common::Property<unsigned int&>{
-			[this] { return cfg.mc_seed; },
-			[this](const unsigned int& v) { cfg.mc_seed = v; }
-		};
-
-		mc_width = common::Property<unsigned int&>{
-			[this] { return cfg.mc_width; },
-			[this](const unsigned int& v) { cfg.mc_width = v == 0u ? 1u : v; }
+		n0_max = common::Property<double&>{
+			[this] { return cfg.n0_max; },
+			[this](const double& v) { cfg.n0_max = v < 1.0 ? 1.0 : v; }
 		};
 	}
 
-	struct Task_manage {
-		std::atomic<bool> complete;
-		std::atomic<unsigned int> count;
-
-		Task_manage(unsigned int task_count) :complete(false), count(task_count) {}
-
-		void arrive() {
-			--count;
-			if (count.load() == 0) {
-				complete = true;
-				complete.notify_one();
+	template <class F>
+	void parallel_for(std::size_t n, F&& body) {
+		if (n == 0) {
+			return;
+		}
+		const std::size_t workers = (std::min)(static_cast<std::size_t>(cfg.thread_num), n);
+		if (workers <= 1 || !thread_pool) {
+			for (std::size_t i = 0; i < n; ++i) {
+				body(i);
 			}
+			return;
 		}
-
-		void wait() {
-			complete.wait(false);
+		std::vector<std::future<void>> pending;
+		pending.reserve(workers);
+		for (std::size_t w = 0; w < workers; ++w) {
+			const std::size_t begin = n * w / workers;
+			const std::size_t end = n * (w + 1) / workers;
+			pending.push_back(thread_pool->enqueue([&body, begin, end]() {
+				for (std::size_t i = begin; i < end; ++i) {
+					body(i);
+				}
+				}));
 		}
-	};
-
-	TetrisDelegator(const Config& _cfg, const std::optional<EvalArgs>& _eval_args = EvalArgs{}) :
-		cfg(_cfg),
-		eval_args(_eval_args),
-		context(std::make_unique<TreeContext<TreeNode>>(cfg.delete_byself)),
-		thread_pool(std::make_unique<async::thread_pool>(cfg.thread_num)),
-		eval_args_freshed(true)
-	{
-		bind_properties();
+		for (auto& f : pending) {
+			f.get();
+		}
 	}
 
 public:
+	explicit TetrisDelegator(const Config& _cfg) : cfg(_cfg) {
+		if (cfg.thread_num == 0u) {
+			cfg.thread_num = 1u;
+		}
+		thread_pool = std::make_unique<async::thread_pool>(cfg.thread_num);
+		bind_properties();
+	}
+
 	TetrisDelegator() noexcept = delete;
 	TetrisDelegator(const TetrisDelegator&) noexcept = delete;
 	TetrisDelegator& operator=(const TetrisDelegator& p) noexcept = delete;
 
-	TetrisDelegator(TetrisDelegator&& p) noexcept {
-		cfg = p.cfg;
-		eval_args.swap(p.eval_args);
-		context.swap(p.context);
-		thread_pool.swap(p.thread_pool);
-		eval_args_freshed = p.eval_args_freshed;
+	TetrisDelegator(TetrisDelegator&& p) noexcept
+		: cfg(p.cfg),
+		thread_pool(std::move(p.thread_pool)),
+		searcher(std::move(p.searcher)),
+		best_land_(std::move(p.best_land_)),
+		best_is_hold_(p.best_is_hold_),
+		root_actions_(std::move(p.root_actions_)),
+		search_info_(std::move(p.search_info_)),
+		search_sims_(p.search_sims_),
+		search_root_(p.search_root_),
+		search_depth_(p.search_depth_) {
+		if (!thread_pool) {
+			thread_pool = std::make_unique<async::thread_pool>(cfg.thread_num);
+		}
 		bind_properties();
 	}
 
 	TetrisDelegator& operator=(TetrisDelegator&& p) noexcept {
 		cfg = p.cfg;
-		eval_args.swap(p.eval_args);
-		context.swap(p.context);
-		thread_pool.swap(p.thread_pool);
-		eval_args_freshed = p.eval_args_freshed;
+		thread_pool = std::move(p.thread_pool);
+		searcher = std::move(p.searcher);
+		best_land_ = std::move(p.best_land_);
+		best_is_hold_ = p.best_is_hold_;
+		root_actions_ = std::move(p.root_actions_);
+		search_info_ = std::move(p.search_info_);
+		search_sims_ = p.search_sims_;
+		search_root_ = p.search_root_;
+		search_depth_ = p.search_depth_;
+		if (!thread_pool) {
+			thread_pool = std::make_unique<async::thread_pool>(cfg.thread_num);
+		}
 		bind_properties();
 		return *this;
 	}
 
-	static TetrisDelegator launch(const Config& cfg = { .use_static = true, .delete_byself = true, .thread_num = 1 }) {
+	static TetrisDelegator launch(const Config& cfg = { .thread_num = 1u }) {
 		return TetrisDelegator{ cfg };
 	}
 
-	void run(const GameState& state, int limitTime, bool suppress_monitor_print = false) {
-		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd, opp_roof_in] = state;
-		const unsigned int thread_num = cfg.thread_num;
-
-#ifdef  CLASSIC
-		auto dp = std::vector<Piece>();
-		context->isOpenHold = false;
-#else
-		auto dp = std::vector(bag->begin(), bag->end());
-#endif
-
-		if (eval_args_freshed) {
-			eval_args_freshed = false;
-			if (eval_args) {
-				context->evalutator.board_weights = eval_args->board_weights;
-				context->evalutator.placement_weights = eval_args->placement_weights;
-			}
+	void run(const GameState& state, int limitTime, bool = false) {
+		const TetrisMap& field = state.field();
+		const TetrisNode& start = state.cur();
+		std::vector<Piece> known(state.bag().begin(), state.bag().end());
+		if (known.size() > 6) {
+			known.resize(6);
 		}
 
-		context->opp_roof = static_cast<double>(opp_roof_in);
+		pw::TetrisEnv env(field, start.type, state.hold, state.canHold, std::move(known),
+			state.upAtt, state.b2b ? 1 : 0, static_cast<int>(state.combo),
+			state.dySpawn, cfg.search_seed);
 
-		beam_plan_.clear();
-		beam_is_hold_ = false;
-		beam_nodes_ = 0;
-		beam_width_ = 0;
-		beam_depth_ = 0;
-		beam_info_.clear();
+		TreeContext::Config sc{};
+		sc.budget = cfg.search_budget;
+		sc.rollout_max_depth = cfg.rollout_depth;
+		sc.seed = cfg.search_seed;
+		sc.schedule.pw_coef = cfg.pw_coef;
+		sc.schedule.n0_max = cfg.n0_max;
 
-		// ---- 对照实验通道：固定宽度束搜索（cfg.beam_width > 0）----
-		if (cfg.beam_width != 0) {
-			auto parallel_for = [&](std::size_t n, auto&& body) {
-				if (n == 0) {
-					return;
-				}
-				if (thread_num <= 1 || n <= 2) {
-					for (std::size_t i = 0; i < n; ++i) {
-						body(i);
-					}
-					return;
-				}
-				std::vector<std::future<void>> pending;
-				pending.reserve(n);
-				for (std::size_t i = 0; i < n; ++i) {
-					pending.push_back(thread_pool->enqueue([&body, i]() { body(i); }));
-				}
-				for (auto& f : pending) {
-					f.get();
-				}
-				};
+		const auto t0 = std::chrono::steady_clock::now();
+		const auto deadline = t0 + std::chrono::milliseconds((std::max)(0, limitTime));
+		auto result = searcher.search(env, sc,
+			[this](std::size_t n, auto&& body) { parallel_for(n, body); },
+			cfg.thread_num, deadline);
+		const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - t0).count();
 
-			context->root.reset(nullptr);
-			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
-			auto result = context->beam_search(cfg.beam_width, upAtt, parallel_for);
-			if (result.depth > 0) {
-				beam_plan_ = std::move(result.plan);
-				beam_is_hold_ = result.is_hold;
-				beam_nodes_ = result.nodes;
-				beam_width_ = cfg.beam_width;
-				beam_depth_ = result.depth;
-				beam_info_ = std::format("beam w={} d={} v={:.1f}", cfg.beam_width, result.depth, result.value);
-			}
-			return;
-		}
-
-		// ---- Monte Carlo over the unknown future bag ----
-		// 规则上只能看到 6 步（displayBag）；第 7 步之后是未知的 7-bag 排列。
-		// 每次采样一个后续 bag 排列，跑一次定视界束搜索，把“根层每个落点的分数”累加，
-		// 最后按平均分选首步 —— 算力越多，采样越多，期望值方差越小。
-		auto parallel_for = [&](std::size_t n, auto&& body) {
-			if (n == 0) {
-				return;
-			}
-			const std::size_t workers = (std::min)(static_cast<std::size_t>(thread_num), n);
-			if (workers <= 1) {
-				for (std::size_t i = 0; i < n; ++i) {
-					body(i);
-				}
-				return;
-			}
-			std::vector<std::future<void>> pending;
-			pending.reserve(workers);
-			for (std::size_t w = 0; w < workers; ++w) {
-				const std::size_t begin = n * w / workers;
-				const std::size_t end = n * (w + 1) / workers;
-				pending.push_back(thread_pool->enqueue([&body, begin, end]() {
-					for (std::size_t i = begin; i < end; ++i) {
-						body(i);
-					}
-					}));
-			}
-			for (auto& f : pending) {
-				f.get();
-			}
-			};
-
-		// ????????????????????????????
-		// 100ms ?????400ms ?? 6 ? ?? ???????????????
-		const std::size_t width = cfg.beam_width != 0 ? cfg.beam_width : cfg.mc_width;
-		const auto budget = std::chrono::milliseconds(limitTime);
-		const auto t_start = std::chrono::steady_clock::now();
-		const int max_depth = static_cast<int>(dp.size());
-		for (int depth = 1; depth <= max_depth; ++depth) {
-			if (std::chrono::steady_clock::now() - t_start >= budget) {
-				break;
-			}
-			context->root.reset(nullptr);
-			context->createRoot(cur, field, dp, hold, canHold, b2b, static_cast<int>(combo), dySpawn);
-			auto result = context->beam_search(width, upAtt, parallel_for, depth);
-			const auto used = std::chrono::steady_clock::now() - t_start;
-			if (used > budget) {
-				break;   // ??????????????????
-			}
-			if (result.depth > 0) {
-				beam_plan_ = std::move(result.plan);
-				beam_is_hold_ = result.is_hold;
-				beam_nodes_ = result.nodes;
-				beam_width_ = width;
-				beam_depth_ = result.depth;
-				beam_info_ = std::format("id w={} d={} v={:.1f} t={}ms", width, result.depth, result.value,
-					static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(used).count()));
+		best_land_.reset();
+		best_is_hold_ = false;
+		root_actions_.clear();
+		if (result.found) {
+			best_land_ = result.best.land;
+			best_is_hold_ = result.best.use_hold;
+			root_actions_.reserve(result.roots.size());
+			for (const auto& st : result.roots) {
+				root_actions_.emplace_back(st.action.land, st.action.use_hold);
 			}
 		}
-		return;
+		search_sims_ = result.sims;
+		search_root_ = result.root_expanded;
+		search_depth_ = static_cast<int>(result.max_depth);
+		search_info_ = std::format("hbts sims={} root={} depth={} t={}ms",
+			result.sims, result.root_expanded, result.max_depth, elapsed);
 	}
 
-	std::size_t last_beam_width() const { return beam_width_; }
-	std::size_t last_beam_depth() const { return static_cast<std::size_t>(beam_depth_); }
+	[[nodiscard]] std::size_t last_root_actions() const noexcept { return root_actions_.size(); }
+	[[nodiscard]] std::size_t last_sims() const noexcept { return search_sims_; }
 
 	std::optional<std::vector<Oper>> suggest(const GameState& state, OutInfo& out_info) {
-		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd, opp_roof_in] = state;
+		auto& [dySpawn, upAtt, bag, cur, field, canHold, hold, b2b, combo, path_sd] = state;
 		auto& [migrate, landpoint, info, nodeCounts, candidates, pathCost] = out_info;
 
 		std::optional<TetrisNode> best_node = std::nullopt;
 		bool ishold = false;
-		if (!beam_plan_.empty()) {
-			best_node = beam_plan_.front();
-			ishold = beam_is_hold_;
-			candidates.clear();
-			candidates.reserve(beam_plan_.size());
-			for (auto& land : beam_plan_) {
-				candidates.emplace_back(land, false);
+		candidates.clear();
+		if (best_land_) {
+			best_node = *best_land_;
+			ishold = best_is_hold_;
+			candidates.reserve(root_actions_.size());
+			for (auto& [land, use_hold] : root_actions_) {
+				candidates.emplace_back(land, use_hold);
 			}
 		}
-		else {
-			auto&& [node, hold_flag] = context->getBest(upAtt);
-			if (node != nullptr) {
-				best_node = *node;
-				ishold = hold_flag;
-			}
-			candidates = context->get_candidates();
-		}
-		std::optional<std::vector<Oper>> path = std::nullopt;
-
-#ifdef TIMER_MEASURE
-		Timer timer;
-#endif
 		if (!best_node) {
 			landpoint = std::nullopt;
-			goto end;
+			nodeCounts = search_sims_;
+			info = search_info_;
+			return std::nullopt;
 		}
+
+		std::optional<std::vector<Oper>> path = std::nullopt;
 		if (!ishold) {
-			migrate = cur, landpoint = *best_node;
-			//#ifndef  CLASSIC
-#ifdef TIMER_MEASURE
-			timer.reset();
-#endif
+			migrate = cur;
+			landpoint = *best_node;
 			path = Search::make_path(cur, *best_node, field, path_sd);
-#ifdef TIMER_MEASURE
-			pathCost = timer.elapsed<Timer::us>();
-#endif
-			//#endif
 		}
 		else {
 			auto holdNode = TetrisNode::spawn(hold != Piece::None ? hold : bag()[0], &field(), dySpawn);
-			migrate = holdNode, landpoint = *best_node;
-			//#ifndef  CLASSIC
-#ifdef TIMER_MEASURE
-			timer.reset();
-#endif
+			migrate = holdNode;
+			landpoint = *best_node;
 			path = Search::make_path(holdNode, *best_node, field, path_sd);
-#ifdef TIMER_MEASURE
-			pathCost = timer.elapsed<Timer::us>();
-#endif
 			if (path) {
 				path->insert(path->begin(), Oper::Hold);
 			}
 			else {
 				path = std::vector<Oper>{ Oper::Hold, Oper::HardDrop };
 			}
-			//#endif
 		}
-	end:
-		if (!beam_plan_.empty()) {
-			nodeCounts = beam_nodes_;
-			info = beam_info_;
-		}
-		else {
-			nodeCounts = context->count;
-			info = context->info;
-		}
+
+		nodeCounts = search_sims_;
+		info = search_info_;
 		return path;
 	}
 };

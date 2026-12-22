@@ -1,5 +1,10 @@
 # 搜索收敛性诊断报告（HBTS-MCTS-Adaptive）
 
+> **注意（2026-12）**：搜索实现已由 `ref/pw-hbts-mcts.hpp` 的 PW-HBTS-MCTS 重写
+> （`TreeContext` / `TreeNode` 整体替换，旧的 UCB / 束搜索 / 迭代加深 / `tetris_trace`
+> 已删除）。本文件记录的历史实验数据对应**旧树**，复现时请从 `main` 分支取代码；
+> 新树参数与实验方式见 [docs/TODO-PW-HBTS.md](docs/TODO-PW-HBTS.md) 与 README。
+
 > 目标：**同等 EvalArgs 下，高算力 bot 必须战胜低算力 bot**（线程数或时间预算更高），
 > 且每一步决策的**累计攻击量**与**攻击效率（发送攻击 / 消行）**都要高于对方。
 >

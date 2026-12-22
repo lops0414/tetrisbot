@@ -27,7 +27,7 @@ pdqsort              3rdparty/pdqsort.h          模式击败快排
 
 Tetris               src/tetris/tetris.h         主模块，重导出三个分区
 ├─ Tetris:Base       src/tetris/tetrisBase.h    棋盘 / 方块 / 操作 / 查表
-├─ Tetris:Core       src/tetris/tetrisCore.h    搜索 / 评估 / 树 / 调度器
+├─ Tetris:Core       src/tetris/tetrisCore.h    PW-HBTS 搜索树 / 评估 / Env / 调度器
 └─ Tetris:Game       src/tetris/tetrisGame.h    随机 / Hold / 录制 / 模式 / 游戏状态机
    实现单元：src/tetris/tetrisBase.cpp、src/tetris/tetrisGame.cpp（`module Tetris;`）
 

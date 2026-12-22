@@ -9,8 +9,8 @@
 //    bot_experiment --mode single --ms 200 --pieces 300 --seed 12345 --out r200.jsonl
 //    bot_experiment --mode duel --a-ms 100 --b-ms 200 --matches 40 --seed 1000
 //    bot_experiment --mode duel --a-threads 1 --b-threads 2 --matches 40 --seed 1000
-//
-//  环境变量 TETRIS_TRACE_FILE / TETRIS_TRACE_RUNS 见 tetrisCore.h。
+//    bot_experiment --mode single --ms 100 --pieces 300 --budget 1600
+//    bot_experiment --mode duel --a-budget 1600 --b-budget 800 --matches 40 --seed 1000
 // ============================================================================
 import std;
 
@@ -27,9 +27,9 @@ struct Options {
 	int a_ms = 100, b_ms = 100;
 	bool a_ms_set = false, b_ms_set = false;
 	int a_threads = 1, b_threads = 1;
-	int width = 0;          // >0：固定束宽（确定性，忽略时间预算）
-	int a_width = 0, b_width = 0;
-	bool a_width_set = false, b_width_set = false;
+	int budget = 1600;      // 每回合模拟次数上限（仍受 --ms 时间预算截断）
+	int a_budget = 1600, b_budget = 1600;
+	bool a_budget_set = false, b_budget_set = false;
 	int pieces = 300;
 	int matches = 20;
 	unsigned seed = 12345u;
@@ -48,9 +48,9 @@ Options parse(int argc, char** argv) {
 		else if (k == "--b-ms") { o.b_ms = std::stoi(next()); o.b_ms_set = true; }
 		else if (k == "--a-threads") o.a_threads = std::stoi(next());
 		else if (k == "--b-threads") o.b_threads = std::stoi(next());
-		else if (k == "--width") o.width = std::stoi(next());
-		else if (k == "--a-width") { o.a_width = std::stoi(next()); o.a_width_set = true; }
-		else if (k == "--b-width") { o.b_width = std::stoi(next()); o.b_width_set = true; }
+		else if (k == "--budget") o.budget = std::stoi(next());
+		else if (k == "--a-budget") { o.a_budget = std::stoi(next()); o.a_budget_set = true; }
+		else if (k == "--b-budget") { o.b_budget = std::stoi(next()); o.b_budget_set = true; }
 		else if (k == "--pieces") o.pieces = std::stoi(next());
 		else if (k == "--matches") o.matches = std::stoi(next());
 		else if (k == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
@@ -60,8 +60,8 @@ Options parse(int argc, char** argv) {
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
 	if (!o.b_ms_set) o.b_ms = o.ms;
-	if (!o.a_width_set) o.a_width = o.width;
-	if (!o.b_width_set) o.b_width = o.width;
+	if (!o.a_budget_set) o.a_budget = o.budget;
+	if (!o.b_budget_set) o.b_budget = o.budget;
 	return o;
 }
 
@@ -87,8 +87,7 @@ public:
 			.hold = hS.type,
 			.b2b = !!gd.b2b,
 			.combo = gd.combo,
-			.path_sd = false,
-			.opp_roof = opponent != nullptr ? opponent->field_roof() : 0
+			.path_sd = false
 		};
 		bot.run(state, limitTime);
 	}
@@ -132,8 +131,6 @@ public:
 
 	TetrisDelegator::GameState state{};
 	TetrisDelegator bot = TetrisDelegator::launch({
-		.use_static = false,
-		.delete_byself = true,
 		.thread_num = 1u
 		});
 
@@ -175,7 +172,7 @@ int run_single(const Options& o) {
 
 	HeadlessBot b;
 	b.bot.thread_num = static_cast<unsigned>(o.a_threads);
-	b.bot.beam_width = static_cast<unsigned>(o.a_width);
+	b.bot.search_budget = static_cast<std::size_t>(o.a_budget);
 	b.restart(o.seed);
 
 	for (int turn = 0; turn < o.pieces && !b.gd.deaded; ++turn) {
@@ -235,10 +232,10 @@ int run_duel(const Options& o) {
 		HeadlessBot a, b;
 		a.bot.thread_num = static_cast<unsigned>(o.a_threads);
 		b.bot.thread_num = static_cast<unsigned>(o.b_threads);
-		a.bot.beam_width = static_cast<unsigned>(o.a_width);
-		b.bot.beam_width = static_cast<unsigned>(o.b_width);
-		a.bot.mc_seed = 1;
-		b.bot.mc_seed = 2;
+		a.bot.search_budget = static_cast<std::size_t>(o.a_budget);
+		b.bot.search_budget = static_cast<std::size_t>(o.b_budget);
+		a.bot.search_seed = 1;
+		b.bot.search_seed = 2;
 		a.restart(seed);
 		b.restart(seed);
 		// 真实对战：互相发垃圾行（与 src/bot.cpp 的 Battle 模式一致）。
@@ -297,7 +294,7 @@ int run_duel(const Options& o) {
 				"{{\"t\":\"match\",\"match\":{},\"seed\":{},\"winner\":\"{}\",\"a_clears\":{},\"b_clears\":{},\"a_attack\":{},\"b_attack\":{},\"a_dead\":{},\"b_dead\":{},\"turns\":{},\"a_w\":{},\"b_w\":{}}}\n",
 				m, seed, w == 1 ? "A" : (w == 2 ? "B" : "D"),
 				a.gd.clear, b.gd.clear, a.gd.attack, b.gd.attack,
-				a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn, a.bot.last_beam_width(), b.bot.last_beam_width()).wait();
+				a.gd.deaded ? 1 : 0, b.gd.deaded ? 1 : 0, turn, a.bot.last_root_actions(), b.bot.last_root_actions()).wait();
 		}
 	}
 
