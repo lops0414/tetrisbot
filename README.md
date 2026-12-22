@@ -19,6 +19,7 @@ tetrisBotWip/
 ├─ cmake/Rules.cmake           规则实现：add_module_units / source_group_by_dir / /utf-8
 ├─ RULES.md  AGENTS.md         工程约束 / Agent 入口
 ├─ docs/TODO-PW-HBTS.md        PW-HBTS 移植后未接入的场地/落点清单
+├─ docs/PLACEMENT-BENCH.md     Search vs SRS BFS 落点枚举基准（速度/集合）
 ├─ ref/pw-hbts-mcts.hpp        PW-HBTS-MCTS 参考实现（不参与构建）
 ├─ 3rdparty/
 │  ├─ traits.h                 模块 traits：只放编译期 / 模板元编程
@@ -44,11 +45,12 @@ tetrisBotWip/
 │  ├─ bot.cpp                  bot_demo 主程序（import 使用方）
 │  └─ tetris/
 │     ├─ tetris.h              主模块 Tetris（重导出三个分区）
-│     ├─ tetrisBase.h/.cpp     Tetris:Base   棋盘 / 方块 / 操作 / 旋转表
+│     ├─ tetrisBase.h/.cpp     Tetris:Base   竖板列位棋盘 / 方块 / 旋转表 / SRS BFS
 │     ├─ tetrisCore.h          Tetris:Core   PW-HBTS 树 / 评估 / Env / 调度器
 │     └─ tetrisGame.h/.cpp     Tetris:Game   随机 / Hold / 录制 / 模式 / 状态机
 ├─ test/unit/test_tetris.cpp   单元测试（aver::verify + utils.fatal_trap）
-└─ test/exp/bot_experiment.cpp 同种子 / 不同算力的对照实验台
+├─ test/exp/bot_experiment.cpp 同种子 / 不同算力的对照实验台
+└─ test/exp/placement_bench.cpp Search vs SRS BFS 落点枚举基准
 ```
 
 模块依赖是单向的：
@@ -125,6 +127,7 @@ build/TetrisBot.slnx                      VS 解决方案（VS 2026 的 XML 解�
 bin/Release/bot_demo.exe                  主程序
 bin/Release/unit_tests.exe                单元测试
 bin/Release/bot_experiment.exe            搜索收敛性实验台（诊断用）
+bin/Release/placement_bench.exe           落点枚举基准（Search vs SRS BFS）
 build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 ```
 
@@ -146,6 +149,20 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 .\bin\Release\bot_experiment.exe --mode duel --a-ms 100 --b-ms 200 --matches 10 --pieces 150 --seed 3000
 .\bin\Release\bot_experiment.exe --mode duel --a-budget 1600 --b-budget 800 --matches 24 --pieces 120 --seed 500
 ```
+
+落点枚举基准（诊断用）：
+
+```powershell
+# 速度 + 落点集合一致性（45 个盘面 × 7 方块）
+.\bin\Release\placement_bench.exe 50 24
+# 用出生位唯一 seed，排除参考实现的 seed 近似
+.\bin\Release\placement_bench.exe 50 24 spawn
+```
+
+实测（Release，45 盘面 × 7 方块 × 50 次）：`Search` 平均约 **5–9 µs/次**，
+SRS BFS 约 **20–33 µs/次**（慢约 4×）；落点集合在空盘/平地上完全一致，
+真实堆叠盘面上 SRS BFS 多出 528 个不可执行落点（旋转锚点/踢墙几何不同）。
+细节见 [docs/PLACEMENT-BENCH.md](docs/PLACEMENT-BENCH.md)。
 
 `--budget` 是每回合模拟次数上限，实际次数还会被 `--ms` 时间预算截断；每步的
 `info` 里会打印 `hbts sims=... root=... depth=... t=...ms`。旧树的
@@ -183,6 +200,13 @@ build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
 | `error C7620: 不是接口单元` | 给模块分区写了独立实现单元；分区实体应由主模块实现单元（`module Tetris;`）定义 |
 | VS 里中文注释乱码 | 源文件必须是 UTF-8 **带 BOM**；不要用 PowerShell / Python 文本级改写源码，见 RULES.md RULE-9（`.md` 文档则是 UTF-8 无 BOM，方便各类 Markdown 工具） |
 | `fatal_trap.txt` 里中文显示成乱码 | 只是控制台编码问题（文件本身是 UTF-8），用 UTF-8 方式打开即可 |
+
+## 棋盘表示
+
+`TetrisMap` 现在是**竖板列位板**：`data[x]`（`std::uint64_t`）的 bit `y` 表示
+`(x, y)` 被占用，消行是整列位图平移；`top[x]` 是列高，`roof/count` 增量维护。
+行级接口（`map[y] = mask`、`map[{0,2}] = {...}`、`row(y)`、`set_row`）保留，
+供旧的初始化、渲染与测试代码使用。
 
 ## PW-HBTS 搜索参数
 

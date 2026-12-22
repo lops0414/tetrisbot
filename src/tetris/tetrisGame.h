@@ -87,9 +87,8 @@ export namespace Modes {
 					row = 0b1111111111;
 					num = int(randSys.randGen() % 10);
 					row &= ~(1 << num);
-				} while (row == map[0]);
-				std::memmove(map.data + 1, map.data, (map.height - 1) * sizeof(int));
-				map.data[0] = row;
+				} while (row == static_cast<int>(map.row(0)));
+				map.push_row(static_cast<std::uint64_t>(row));
 				if (!isInit) {
 					map.colorDatas.pop_back();
 					map.colorDatas.insert(map.colorDatas.begin(), std::vector<Piece>(map.width, Piece::Trash));
@@ -137,8 +136,7 @@ export namespace Modes {
 				num = int(rS.randGen() % 10);
 				row &= ~(1 << num);
 				for (auto i = 0; i < rows; i++) {
-					std::memmove(map.data + 1, map.data, (map.height - 1) * sizeof(int));
-					map.data[0] = row;
+					map.push_row(static_cast<std::uint64_t>(row));
 					map.colorDatas.pop_back();
 					map.colorDatas.insert(map.colorDatas.begin(), std::vector<Piece>(map.width, Piece::Trash));
 					map.colorDatas[0][num] = Piece::None;

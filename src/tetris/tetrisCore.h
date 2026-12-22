@@ -577,14 +577,9 @@ struct Board {
 
 	static Board from(const TetrisMap& map) noexcept {
 		Board b{};
-		const int rows = (std::min)(map.height, 64);
-		for (int y = 0; y < rows; ++y) {
-			std::uint32_t row = static_cast<std::uint32_t>(map.data[y]) & ((1u << kWidth) - 1u);
-			while (row != 0u) {
-				const int x = std::countr_zero(row);
-				b.cols[x] |= (std::uint64_t{ 1 } << y);
-				row &= row - 1u;
-			}
+		// TetrisMap 已是竖板（cols[x] 的 bit y = (x, y)），这里直接拷贝列掩码。
+		for (int x = 0; x < kWidth; ++x) {
+			b.cols[x] = map.data[x];
 		}
 		b.recompute_heights();
 		return b;
@@ -1392,7 +1387,7 @@ inline double evaluate_marathon(const TetrisMap& map) noexcept {
 	constexpr int H = 20;
 	std::array<std::uint16_t, H> rows{};
 	for (int y = 0; y < H; ++y) {
-		rows[y] = static_cast<std::uint16_t>(map.data[y] & 0x3FF);
+		rows[y] = static_cast<std::uint16_t>(map.row(y) & 0x3FF);
 	}
 	std::array<int, 10> ch{};
 	int mh = 0;
@@ -1766,10 +1761,13 @@ private:
 			if ((rng_() % 10ULL) < 3ULL) {
 				last_gcol_ = static_cast<int>(rng_() % static_cast<unsigned>(map_.width));
 			}
-			std::memmove(map_.data + 1, map_.data, static_cast<std::size_t>(map_.height - 1) * sizeof(int));
-			map_.data[0] = full & ~(1 << last_gcol_);
+			for (int x = 0; x < map_.width; ++x) {
+				if ((map_.data[x] >> (kVisibleH - 1)) & 1ULL) {
+					top_out_ = true;
+				}
+			}
+			map_.push_row(static_cast<std::uint64_t>(full & ~(1 << last_gcol_)));
 		}
-		map_.update();
 		if (max_height_of(Board::from(map_)) >= kVisibleH + 1) {
 			dead_from_rise_ = true;
 		}

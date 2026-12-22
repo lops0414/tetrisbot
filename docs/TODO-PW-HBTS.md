@@ -8,27 +8,35 @@
 
 ---
 
-## 1. `ColBoard` 竖排位板作为主棋盘态
+## 1. `TetrisMap` 竖排位板（已完成主体）
 
 - **参考做法**：棋盘是 `std::uint64_t cols[10]`，每列一个 64 位掩码；消行是整列位图平移，
   `clear()` 一条 switch 就能清掉 1–4 行。
-- **现状**：主棋盘仍是横板 `TetrisMap::data[y]`（每行一个 10 位掩码），
-  `pw::Board::from(map)` 每步做一次 x/y 转置；`TetrisMap` 拷贝会 `new int[]`。
-- **暂缓原因**：改主棋盘态会波及 `TetrisMap` / `TetrisNode` / `Search` / `TetrisGame`
-  全部代码，属于“场地”算法，按约定本轮不动。
-- **接入前置**：给 `TetrisMap` 做列位板视图或双表示（行 + 列）并保证 `top/roof/count`
-  增量维护一致；`Board::from` 的转置测试改成双表示一致性测试。
+- **现状**：`TetrisMap` 已改为列位板存储（`data[x]` 的 bit y），`clear()` /
+  `update()` / `push_row()` 都是列位图操作；行级接口（`operator[]`、`set_row`、`row`）
+  保留给旧初始化/渲染代码。随机消行测试与旧行算法逐格一致。
+- **剩余**：`pw::Board::from(map)` 现在只是逐列拷贝（不再转置），但评估仍在拷贝一份
+  `Board`；`TetrisMap` 本身也仍可被 `TetrisMapEx` 按行访问。
+- **接入前置**：让 `pw::evaluate_board` 直接吃 `TetrisMap`（去掉 `pw::Board` 副本），
+  并把 `TetrisMapEx::colorDatas` 改成与列位板一致的增量维护。
 
-## 2. 参考的 SRS / 踢墙表 + BFS 落点枚举
+## 2. 参考的 SRS / 踢墙表 + BFS 落点枚举（已移植并对比，未采用）
 
 - **参考做法**：`kSRS` 四方向形状 + `jlstz_cw` / `i_cw` 五组踢墙 offset，
   `gather_piece_placements` 用 BFS 从出生位枚举旋转 / 左右 / 下落的全部可达落点，
   T-Spin 由 `detect_tspin`（kick index + 四角占用）判定。
-- **现状**：沿用 `TetrisNode::rotate` / `Search::search` 的落点枚举与 T-Spin 标记
-  （`lastRotate` / `spin` / `mini`）。评估里的 T-Slot 检测单独内置了参考的 T 形状表。
-- **暂缓原因**：这是本项目落点算法的核心，替换等于重写 `Search`；本轮要求“暂时不动”。
-- **接入前置**：先用同一盘面/同一方块比对两套枚举的落点集合（含踢墙与 T-Spin 标记），
-  再决定是替换还是把参考 BFS 作为可选实现做 A/B。
+- **现状**：已移植为 `srs::enumerate()`（`tetrisBase.h`）并新增
+  `test/exp/placement_bench.cpp` 做逐盘面对比。基准结果：
+  Search 平均约 **5–9 µs**，SRS BFS 约 **20–33 µs**（慢约 4×）；
+  315 次 map×piece 里 Search 7671 个落点、SRS 8193 个，
+  `only_Search=6`、`only_SRS=528`、T-Spin 标记差 5。详见
+  [PLACEMENT-BENCH.md](PLACEMENT-BENCH.md)。
+- **未采用原因**：参考 SRS 锚点与本项目 `TetrisNode` 各旋转的局部原点不一致
+  （形状相同、平移不同），同一踢墙位移产生的实际格子位移不同；SRS BFS 多出的 528
+  个落点在本游戏里**走不到**（`make_path` 播放会偏）。改用出生位唯一 seed 后
+  `only_SRS` 仍是 528，排除 seed 近似因素。
+- **接入前置**：若要统一，先把 `TetrisNode` 四套旋转表改成统一 SRS 锚点并重验踢墙表，
+  再决定是否用 BFS 替换；否则保持 `Search` 为准。
 
 ## 3. 落点去重与动作剪枝
 
@@ -118,3 +126,15 @@
 - **暂缓原因**：`CLASSIC` 是旧搜索的对照实验宏，是否需要保留取决于后续实验设计。
 - **接入前置**：若还要跑无 hold 对照，在 `TetrisEnv` 增加 `open_hold` 开关，
   由调度器 Config 传入，并补一条动作集合测试。
+
+## 13. 统一 `TetrisNode` 旋转锚点与参考 SRS 踢墙
+
+- **参考做法**：四种旋转共享官方 SRS 锚点，踢墙表是绝对锚点位移。
+- **现状**：`TetrisNode::rotateDatas` 每个旋转使用不同的局部原点（例如 I rot1 的
+  锚点相对参考平移 (0,-3)、rot2 为 (-3,0)），本项目踢墙表是按这套锚点调的；
+  参考 SRS BFS 直接套自己的锚点，所以两边可达集合不同（见 PLACEMENT-BENCH）。
+- **暂缓原因**：改旋转表会影响 `ops` 回放、录制、make_path 与所有历史录制数据，
+  属于落点/操作层的大改。
+- **接入前置**：保留旧表做兼容层或版本化录制格式；用 `placement_bench` 的
+  footprint 集合与 kick 序列做回归，确认新表下 `Search`/BFS 的落点集合一致。
+

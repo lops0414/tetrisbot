@@ -169,6 +169,14 @@ if(TETRIS_BUILD_EXPERIMENTS)
     target_link_libraries(bot_experiment PRIVATE tetris_modules)
     enable_project_warnings(bot_experiment)
     source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} experiment_sources)
+
+    # 落点枚举对比：Search::search vs srs::enumerate（速度 + 落点集合）
+    set(placement_bench_sources "${CMAKE_CURRENT_SOURCE_DIR}/test/exp/placement_bench.cpp")
+    add_executable(placement_bench ${placement_bench_sources})
+    target_compile_features(placement_bench PRIVATE cxx_std_23)
+    target_link_libraries(placement_bench PRIVATE tetris_modules)
+    enable_project_warnings(placement_bench)
+    source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} placement_bench_sources)
 endif()
 
 # ============================================================================

@@ -112,16 +112,16 @@ struct TetrisMapDelegate {
 
 	TetrisMapDelegate& operator=(std::initializer_list<std::size_t> bits) {
 		auto row_it = rows.begin();
-		auto i = 0;
+		int i = 0;
 		for (auto& value : bits) {
 			if (row_it != rows.end()) {
-				i = *row_it;
+				i = static_cast<int>(*row_it);
 				++row_it;
 			}
-			else ++i;
-			if (!value) continue;
-			auto row = *row_it;
-			map.data[i] = value;
+			else {
+				++i;
+			}
+			map.set_row(i, static_cast<std::uint64_t>(value));
 		}
 		return *this;
 	}
@@ -131,26 +131,47 @@ struct TetrisMapDelegate {
 export class TetrisMap {
 public:
 	int width, height, roof, count;
-	int* data, * top;
+	// 竖板存储：data[x] 的 bit y 表示 (x, y) 被占用（y=0 为底部）。
+	// 行级接口（operator[] / set_row / row）保留，供旧的初始化与渲染代码使用。
+	std::uint64_t* data;
+	int* top;
+
+	struct RowRef {
+		TetrisMap& map;
+		int y;
+
+		RowRef& operator=(std::uint64_t bits) noexcept {
+			map.set_row(y, bits);
+			return *this;
+		}
+		RowRef& operator|=(std::uint64_t bits) noexcept {
+			map.set_row(y, map.row(y) | bits);
+			return *this;
+		}
+		RowRef& operator&=(std::uint64_t bits) noexcept {
+			map.set_row(y, map.row(y) & bits);
+			return *this;
+		}
+		operator std::uint64_t() const noexcept { return map.row(y); }
+	};
 
 	TetrisMap(int _width = 0, int _height = 0) noexcept : width(_width), height(_height), roof(0), count(0), data(nullptr), top(nullptr) {
-		data = new int[height];
-		top = new int[width];
-		std::memset(data, 0, height * sizeof(int));
-		std::memset(top, 0, width * sizeof(int));
+		data = new std::uint64_t[width]();
+		top = new int[width]();
 	}
 
 	TetrisMap(int _width, int _height, std::initializer_list<std::pair<int, int>> list) noexcept : TetrisMap(_width, _height) {
 		for (const auto& [idx, v] : list) {
-			this->data[idx] = v;
+			set_row(idx, static_cast<std::uint64_t>(v));
 		}
 		update();
 	}
 
 	TetrisMap(const TetrisMap& p) noexcept {
 		width = p.width, height = p.height, roof = p.roof, count = p.count;
-		data = new int[height], top = new int[width];
-		std::copy(p.data, p.data + height, data);
+		data = new std::uint64_t[width];
+		top = new int[width];
+		std::copy(p.data, p.data + width, data);
 		std::copy(p.top, p.top + width, top);
 	}
 
@@ -162,12 +183,13 @@ public:
 
 	TetrisMap& operator=(const TetrisMap& p) noexcept {
 		if (this != &p) {
-			if (width != p.width && height != p.height) {
+			if (width != p.width) {
 				delete[] data, delete[] top;
-				data = new int[p.height], top = new int[p.width];
+				data = new std::uint64_t[p.width];
+				top = new int[p.width];
 			}
 			width = p.width, height = p.height, roof = p.roof, count = p.count;
-			std::copy(p.data, p.data + height, data);
+			std::copy(p.data, p.data + width, data);
 			std::copy(p.top, p.top + width, top);
 		}
 		return *this;
@@ -185,70 +207,148 @@ public:
 
 	~TetrisMap() {
 		delete[] data, delete[] top;
-		data = top = nullptr;
+		data = nullptr;
+		top = nullptr;
 	}
 
-	bool operator==(const TetrisMap& p) const{
-		return width == p.width && height == p.height && count == p.count && (!std::memcmp(data, p.data, height * sizeof(int)));
+	bool operator==(const TetrisMap& p) const {
+		return width == p.width && height == p.height && count == p.count
+			&& (!std::memcmp(data, p.data, static_cast<std::size_t>(width) * sizeof(std::uint64_t)));
 	}
 
+	[[nodiscard]] std::uint64_t row_bits() const noexcept {
+		return (height >= 64) ? ~0ULL : ((1ULL << height) - 1ULL);
+	}
+
+	[[nodiscard]] std::uint64_t full_row_bits() const noexcept {
+		return (width >= 64) ? ~0ULL : ((1ULL << width) - 1ULL);
+	}
+
+	// 参考实现 ColBoard::clear 的位图消行，返回被消除的行号（升序）。
 	auto clear() {
 		std::vector<int> change;
-		auto full = (1 << width) - 1;
-		for (auto i = 0; i < roof; ++i) {
-			if (data[i] == full) {
-				change.emplace_back(i);
-				data[i] = 0;
-			}
-			else if (!change.empty()) {
-				data[i - change.size()] = data[i];
-				data[i] = 0;
+		std::uint64_t mask = ~0ULL;
+		for (int x = 0; x < width; ++x) {
+			mask &= data[x];
+		}
+		mask &= row_bits();
+		if (mask == 0ULL) {
+			return change;
+		}
+		for (int y = 0; y < height; ++y) {
+			if ((mask >> y) & 1ULL) {
+				change.push_back(y);
 			}
 		}
-		if (!change.empty()) {
-			count -= change.size() * width;
-			roof = 0;
-			for (auto i = 0; i < width; i++) {
-				top[i] = std::min<int>(top[i] - change.size(), height);
-				while (!(*this)(i, top[i] - 1) && --top[i] > 0) {}
-				roof = bitwise::max(top[i], roof);
+
+		const int tz = std::countr_zero(mask);
+		const std::uint64_t sh = mask >> tz;
+		for (int x = 0; x < width; ++x) {
+			const std::uint64_t low = data[x] & ((1ULL << tz) - 1ULL);
+			std::uint64_t hi = data[x] >> tz;
+			switch (sh) {
+			case 0b0001: hi >>= 1; break;
+			case 0b0011: hi >>= 2; break;
+			case 0b0111: hi >>= 3; break;
+			case 0b1111: hi >>= 4; break;
+			case 0b0101: hi = ((hi >> 1) & 0b0001ULL) | ((hi >> 3) << 1); break;
+			case 0b1001: hi = ((hi >> 1) & 0b0011ULL) | ((hi >> 4) << 2); break;
+			case 0b1011: hi = ((hi >> 2) & 0b0001ULL) | ((hi >> 4) << 1); break;
+			case 0b1101: hi = ((hi >> 1) & 0b0001ULL) | ((hi >> 4) << 1); break;
+			default: {
+				std::uint64_t nw = low;
+				int dst = tz;
+				for (int b = tz; b < height; ++b) {
+					if (((mask >> b) & 1ULL) == 0ULL) {
+						if (((data[x] >> b) & 1ULL) != 0ULL) {
+							nw |= (1ULL << dst);
+						}
+						++dst;
+					}
+				}
+				data[x] = nw;
+				continue;
 			}
+			}
+			data[x] = low | (hi << tz);
+		}
+
+		count -= static_cast<int>(change.size()) * width;
+		roof = 0;
+		for (int x = 0; x < width; ++x) {
+			top[x] = 64 - std::countl_zero(data[x]);
+			roof = bitwise::max(roof, top[x]);
 		}
 		return change;
 	}
 
-	int row(int x) const {
-		if (x < 0 || x > height - 1) return 0;
-		else return data[x];
+	// 行读取：把 10 列的第 y 位拼回行掩码（供旧的行级接口使用）。
+	[[nodiscard]] std::uint64_t row(int y) const noexcept {
+		if (y < 0 || y >= height) {
+			return 0ULL;
+		}
+		std::uint64_t r = 0ULL;
+		for (int x = 0; x < width; ++x) {
+			if ((data[x] >> y) & 1ULL) {
+				r |= (1ULL << x);
+			}
+		}
+		return r;
+	}
+
+	void set_row(int y, std::uint64_t bits) noexcept {
+		if (y < 0 || y >= height) {
+			return;
+		}
+		const std::uint64_t bit = 1ULL << y;
+		for (int x = 0; x < width; ++x) {
+			if ((bits >> x) & 1ULL) {
+				data[x] |= bit;
+			}
+			else {
+				data[x] &= ~bit;
+			}
+		}
+	}
+
+	// 整行上移：底部写入 bits（游戏模式发垃圾行 / 挖掘用）。
+	void push_row(std::uint64_t bits) noexcept {
+		for (int x = 0; x < width; ++x) {
+			data[x] = (data[x] << 1) | ((bits >> x) & 1ULL);
+		}
+		update();
 	}
 
 	template<bool value = true> void set(int x, int y) {
-		if constexpr (value) data[y] |= (1 << x);
-		else data[y] &= ~(1 << x);
+		if constexpr (value) data[x] |= (1ULL << y);
+		else data[x] &= ~(1ULL << y);
 	}
 
 	int operator()(int x, int y) const {
 		if (y < 0 || y > height - 1 || x < 0 || x > width - 1) return 1;
-		else return (data[y] >> x) & 1;
+		else return (data[x] >> y) & 1;
 	}
 
 	TetrisMapDelegate<TetrisMap> operator[](std::initializer_list<std::size_t> list) {
 		return { *this, list };
 	}
 
-	auto& operator[](std::size_t index) const {
-		return data[index];
+	RowRef operator[](std::size_t index) noexcept {
+		return RowRef{ *this, static_cast<int>(index) };
+	}
+
+	std::uint64_t operator[](std::size_t index) const noexcept {
+		return row(static_cast<int>(index));
 	}
 
 	void update() {
 		roof = count = 0;
-		for (auto y = 0; y < height; y++)
-			for (auto x = 0; x < width; x++) {
-				if (row(y) && (*this)(x, y)) {
-					roof = bitwise::max(roof, y + 1), top[x] = bitwise::max(top[x], y + 1);
-					count++;
-				}
-			}
+		for (int x = 0; x < width; ++x) {
+			const int h = 64 - std::countl_zero(data[x]);
+			top[x] = h;
+			count += std::popcount(data[x]);
+			roof = bitwise::max(roof, h);
+		}
 	}
 
 	void print(std::ostream& out) const {
@@ -465,10 +565,10 @@ public:
 		for (auto& point : points) {
 			auto px = point.x + x, py = point.y + y;
 			auto diff = pre != py;
-			row = diff * map[py] | !diff * row;
+			row = diff * static_cast<int>(map.row(py)) | !diff * row;
 			row |= 1 << px;
 			count += (row == full);
-			erase_count += (row == full) * BitCount(row ^ map[py]);
+			erase_count += (row == full) * BitCount(row ^ static_cast<int>(map.row(py)));
 			pre = py;
 		}
 		if (erase_piece)
@@ -752,3 +852,293 @@ class filterLookUp<T, false> {
 public:
 	filterLookUp(const TetrisMap& map) {}
 };
+
+// ============================================================================
+//  SRS BFS 落点枚举（移植自 ref/pw-hbts-mcts.hpp 的 gather_piece_placements）
+//
+//  只做“给定方块 + 当前盘面 -> 全部可达落点”的枚举，不参与游戏状态推进。
+//  坐标/踢墙/T-Spin 判定与参考实现一致；canon_footprint 按真实占用格去重。
+//  目前用于和 Search::search 做速度 / 落点集合对比（见 test/exp/placement_bench.cpp）。
+// ============================================================================
+export namespace srs {
+
+struct Cell {
+	int dx, dy;
+};
+
+struct ShapeTable {
+	std::array<std::array<std::array<Cell, 4>, 4>, 7> shapes{};
+	std::array<std::array<Cell, 5>, 4> jlstz_cw{};
+	std::array<std::array<Cell, 5>, 4> i_cw{};
+};
+
+consteval ShapeTable build_shapes() {
+	ShapeTable t{};
+	constexpr std::array<std::array<Cell, 4>, 7> kSpawn = { {
+		{ { { 0, 2 }, { 1, 2 }, { 2, 2 }, { 3, 2 } } },
+		{ { { 1, 2 }, { 2, 2 }, { 1, 1 }, { 2, 1 } } },
+		{ { { 0, 1 }, { 1, 1 }, { 2, 1 }, { 1, 2 } } },
+		{ { { 1, 2 }, { 2, 2 }, { 0, 1 }, { 1, 1 } } },
+		{ { { 0, 2 }, { 1, 2 }, { 1, 1 }, { 2, 1 } } },
+		{ { { 0, 2 }, { 0, 1 }, { 1, 1 }, { 2, 1 } } },
+		{ { { 2, 2 }, { 0, 1 }, { 1, 1 }, { 2, 1 } } },
+	} };
+	constexpr std::array<int, 7> kBoxN = { 4, 4, 3, 3, 3, 3, 3 };
+	for (int p = 0; p < 7; ++p) {
+		t.shapes[p][0] = kSpawn[p];
+		const int n = kBoxN[p];
+		for (int r = 1; r < 4; ++r) {
+			for (int i = 0; i < 4; ++i) {
+				const auto [x, y] = t.shapes[p][r - 1][i];
+				t.shapes[p][r][i] = (p == 1) ? Cell{ x, y } : Cell{ y, n - 1 - x };
+			}
+		}
+	}
+	t.jlstz_cw[0] = { { { 0, 0 }, { -1, 0 }, { -1, 1 }, { 0, -2 }, { -1, -2 } } };
+	t.jlstz_cw[1] = { { { 0, 0 }, { 1, 0 }, { 1, -1 }, { 0, 2 }, { 1, 2 } } };
+	t.jlstz_cw[2] = { { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, -2 }, { 1, -2 } } };
+	t.jlstz_cw[3] = { { { 0, 0 }, { -1, 0 }, { -1, -1 }, { 0, 2 }, { -1, 2 } } };
+	t.i_cw[0] = { { { 0, 0 }, { -2, 0 }, { 1, 0 }, { -2, -1 }, { 1, 2 } } };
+	t.i_cw[1] = { { { 0, 0 }, { -1, 0 }, { 2, 0 }, { -1, 2 }, { 2, -1 } } };
+	t.i_cw[2] = { { { 0, 0 }, { 2, 0 }, { -1, 0 }, { 2, 1 }, { -1, -2 } } };
+	t.i_cw[3] = { { { 0, 0 }, { 1, 0 }, { -2, 0 }, { 1, -2 }, { -2, 1 } } };
+	return t;
+}
+
+inline constexpr ShapeTable kShapes = build_shapes();
+
+// 参考实现的 piece id：I=0,O=1,T=2,S=3,Z=4,J=5,L=6。
+constexpr int ref_id(Piece p) noexcept {
+	switch (p) {
+	case Piece::I: return 0;
+	case Piece::O: return 1;
+	case Piece::T: return 2;
+	case Piece::S: return 3;
+	case Piece::Z: return 4;
+	case Piece::J: return 5;
+	case Piece::L: return 6;
+	default: return -1;
+	}
+}
+
+struct Action {
+	int rot = 0;
+	int x = 0;
+	int y = 0;
+	int spin = 0;   // 0=none, 1=mini, 2=T-Spin
+
+	bool operator==(const Action&) const = default;
+};
+
+inline bool fits(const TetrisMap& map, int p, int rot, int x, int y) noexcept {
+	for (const auto& c : kShapes.shapes[p][rot]) {
+		const int gx = x + c.dx, gy = y + c.dy;
+		if (gx < 0 || gx >= map.width || gy < 0 || gy >= map.height) {
+			return false;
+		}
+		if (map(gx, gy) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+inline bool occupied(const TetrisMap& map, int x, int y) noexcept {
+	return (x < 0 || x >= map.width || y < 0 || y >= map.height) ? true : (map(x, y) != 0);
+}
+
+inline int detect_tspin(const TetrisMap& map, int rot, int x, int y, bool last_rot, int kidx) noexcept {
+	if (!last_rot) {
+		return 0;
+	}
+	const bool tl = occupied(map, x, y + 2), tr = occupied(map, x + 2, y + 2);
+	const bool bl = occupied(map, x, y), br = occupied(map, x + 2, y);
+	if (int(tl) + int(tr) + int(bl) + int(br) < 3) {
+		return 0;
+	}
+	const int front = (rot == 0) ? (int(tl) + int(tr))
+		: ((rot == 1) ? (int(tr) + int(br))
+			: ((rot == 2) ? (int(br) + int(bl)) : (int(bl) + int(tl))));
+	return (front == 2 || kidx == 4) ? 2 : 1;
+}
+
+inline std::uint32_t canonical_footprint(int p, int rot, int x, int y) noexcept {
+	std::uint8_t c[4]{};
+	const auto& cells = kShapes.shapes[p][rot];
+	for (int i = 0; i < 4; ++i) {
+		c[i] = static_cast<std::uint8_t>((y + cells[i].dy) * 10 + (x + cells[i].dx));
+	}
+	auto sw = [](std::uint8_t& a, std::uint8_t& b) { if (a > b) { std::swap(a, b); } };
+	sw(c[0], c[1]); sw(c[2], c[3]); sw(c[0], c[2]); sw(c[1], c[3]); sw(c[1], c[2]);
+	return std::uint32_t(c[0]) | (std::uint32_t(c[1]) << 8)
+		| (std::uint32_t(c[2]) << 16) | (std::uint32_t(c[3]) << 24);
+}
+
+inline std::array<Pos, 4> cells(Piece piece, const Action& act) noexcept {
+	const int p = ref_id(piece);
+	std::array<Pos, 4> out{};
+	for (int i = 0; i < 4; ++i) {
+		const auto& c = kShapes.shapes[p][act.rot][i];
+		out[i] = Pos{ act.x + c.dx, act.y + c.dy };
+	}
+	return out;
+}
+
+struct State {
+	int rot;
+	int x;
+	int y;
+	bool last_rot;
+	int kick;
+};
+
+// 与参考实现相同的 BFS + canonical footprint 去重。
+// 把本项目 TetrisNode 的出生锚点换算成参考 SRS 锚点（形状只差一个平移）。
+inline Action spawn_action(const TetrisMap& map, Piece piece) {
+	Action act{};
+	const int p = ref_id(piece);
+	if (p < 0) {
+		return act;
+	}
+	const TetrisNode node = TetrisNode::spawn(piece, &map, 0);
+	const auto& pts = node.data(0).points;
+	int our_min_x = pts[0].x, our_min_y = pts[0].y;
+	for (int i = 1; i < 4; ++i) {
+		our_min_x = (std::min)(our_min_x, pts[i].x);
+		our_min_y = (std::min)(our_min_y, pts[i].y);
+	}
+	int ref_min_x = kShapes.shapes[p][0][0].dx, ref_min_y = kShapes.shapes[p][0][0].dy;
+	for (int i = 1; i < 4; ++i) {
+		ref_min_x = (std::min)(ref_min_x, kShapes.shapes[p][0][i].dx);
+		ref_min_y = (std::min)(ref_min_y, kShapes.shapes[p][0][i].dy);
+	}
+	act.rot = 0;
+	act.x = node.x + (our_min_x - ref_min_x);
+	act.y = node.y + (our_min_y - ref_min_y);
+	return act;
+}
+
+inline std::vector<Action> enumerate(const TetrisMap& map, Piece piece, bool seed_above = true, bool spawn_seed = false) {
+	std::vector<Action> out;
+	const int p = ref_id(piece);
+	if (p < 0 || map.width <= 0 || map.height <= 0) {
+		return out;
+	}
+	const int H = map.height;
+	const int max_h = *std::max_element(map.top, map.top + map.width);
+	const int vis_w = 12;   // x ∈ [-2, 9]
+	// 参考实现的锚点在方块包围盒左上，落地时 y 可以是 -min_dy（最低 -3）。
+	// 这里给 y 加 3 的偏移，避免像参考那样把“O 块贴地”的落点漏掉。
+	constexpr int kYOffset = 3;
+	const int vis_h = H + kYOffset;
+	// 固定缓冲：避免每次枚举的堆分配，也不引入 thread_local 的析构注册。
+	constexpr int kMaxVisH = 64 + kYOffset;
+	std::array<std::uint8_t, 4 * vis_w * kMaxVisH> visited{};
+	auto& visited_ref = visited;
+	auto slot = [&](int r, int x, int y) -> std::uint8_t& {
+		return visited[(static_cast<std::size_t>(r) * vis_w + (x + 2)) * vis_h + (y + kYOffset)];
+	};
+	std::array<State, 4096> queue;
+	std::size_t queue_size = 0;
+	auto push = [&](int r, int x, int y, bool last_rot, int kick) {
+		if (x < -2 || x >= map.width || y < -kYOffset || y >= H) {
+			return;
+		}
+		const std::uint8_t bit = last_rot ? 2U : 1U;
+		if ((slot(r, x, y) & bit) == 0U && fits(map, p, r, x, y)) {
+			slot(r, x, y) |= bit;
+			if (queue_size < queue.size()) {
+				queue[queue_size++] = State{ r, x, y, last_rot, kick };
+			}
+		}
+	};
+
+	if (spawn_seed) {
+		const Action start = spawn_action(map, piece);
+		push(start.rot, start.x, start.y, false, -1);
+	}
+	else if (max_h <= 15) {
+		const int sy = max_h + 2;
+		const int nr = (p == 1) ? 1 : 4;
+		for (int r = 0; r < nr; ++r) {
+			for (int x = -2; x < map.width; ++x) {
+				if (!fits(map, p, r, x, sy)) {
+					continue;
+				}
+				int yy = sy;
+				while (yy > -kYOffset && fits(map, p, r, x, yy - 1)) {
+					--yy;
+				}
+				push(r, x, yy, false, -1);
+				if (seed_above) {
+					for (int off = 1; off <= 3 && yy + off <= sy; ++off) {
+						push(r, x, yy + off, false, -1);
+					}
+					push(r, x, sy, false, -1);
+				}
+			}
+		}
+	}
+	else {
+		push(0, 3, 18, false, -1);
+	}
+
+	struct Unique {
+		std::uint32_t footprint;
+		Action action;
+	};
+	std::array<Unique, 96> unique{};
+	std::size_t unique_size = 0;
+
+	for (std::size_t head = 0; head < queue_size; ++head) {
+		const State st = queue[head];
+		if (fits(map, p, st.rot, st.x, st.y - 1)) {
+			push(st.rot, st.x, st.y - 1, false, -1);
+		}
+		else {
+			const int spin = (p == 2)
+				? detect_tspin(map, st.rot, st.x, st.y, st.last_rot, st.kick)
+				: 0;
+			const std::uint32_t fp = canonical_footprint(p, st.rot, st.x, st.y);
+			bool merged = false;
+			for (std::size_t ui = 0; ui < unique_size; ++ui) {
+				auto& u = unique[ui];
+				if (u.footprint == fp) {
+					if (spin > u.action.spin) {
+						u.action = Action{ st.rot, st.x, st.y, spin };
+					}
+					merged = true;
+					break;
+				}
+			}
+			if (!merged && unique_size < unique.size()) {
+				unique[unique_size++] = Unique{ fp, Action{ st.rot, st.x, st.y, spin } };
+			}
+		}
+		push(st.rot, st.x - 1, st.y, false, -1);
+		push(st.rot, st.x + 1, st.y, false, -1);
+		if (p != 1) {
+			for (int dir : { 1, 3 }) {
+				const int nr = (st.rot + dir) & 3;
+				const auto& kicks = (p == 0) ? kShapes.i_cw : kShapes.jlstz_cw;
+				const int krow = (dir == 1) ? st.rot : nr;
+				const int sgn = (dir == 1) ? 1 : -1;
+				for (int k = 0; k < 5; ++k) {
+					const int nx = st.x + sgn * kicks[krow][k].dx;
+					const int ny = st.y + sgn * kicks[krow][k].dy;
+					if (fits(map, p, nr, nx, ny)) {
+						push(nr, nx, ny, true, k);
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	for (std::size_t ui = 0; ui < unique_size; ++ui) {
+		out.push_back(unique[ui].action);
+	}
+	return out;
+}
+
+}  // namespace srs

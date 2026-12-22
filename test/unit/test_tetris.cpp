@@ -112,6 +112,129 @@ void test_delegator_config_properties() {
 	aver::verify(static_cast<double>(bot.n0_max) == 12.0, "n0_max 写入失败");
 }
 
+void test_column_clear_matches_row_algorithm() {
+	std::mt19937 rng(20261222u);
+	for (int iter = 0; iter < 200; ++iter) {
+		TetrisMap map(10, 40);
+		std::array<int, 40> rows{};
+		for (int y = 0; y < 20; ++y) {
+			int row = 0;
+			for (int x = 0; x < 10; ++x) {
+				if ((rng() % 100) < 55) row |= (1 << x);
+			}
+			if (y < 3 && (rng() % 100) < 35) row = 0x3FF;
+			rows[y] = row;
+			map.set_row(y, static_cast<std::uint64_t>(row));
+		}
+		map.update();
+
+		// 旧的行存储消行算法（作为期望值）。
+		std::vector<int> expected_cleared;
+		auto expected = rows;
+		int roof = 0;
+		for (int y = 0; y < 40; ++y) if (expected[y]) roof = y + 1;
+		for (int y = 0; y < roof; ++y) {
+			if (expected[y] == 0x3FF) {
+				expected_cleared.push_back(y);
+				expected[y] = 0;
+			}
+			else if (!expected_cleared.empty()) {
+				expected[y - static_cast<int>(expected_cleared.size())] = expected[y];
+				expected[y] = 0;
+			}
+		}
+
+		const auto cleared = map.clear();
+		aver::verify(cleared == expected_cleared, "竖板消行行号与行算法不一致");
+		for (int y = 0; y < 40; ++y) {
+			for (int x = 0; x < 10; ++x) {
+				const int want = (expected[y] >> x) & 1;
+				aver::verify(map(x, y) == want, "竖板消行结果与行算法不一致");
+			}
+		}
+	}
+}
+
+// ---- 竖板存储 / SRS BFS 落点 ----------------------------------------------
+void test_column_board_storage() {
+	TetrisMap map(10, 40);
+	map[0] = 0b0000000101;
+	map[1] = 0b0000000010;
+	map.update();
+	aver::verify(map(0, 0) == 1 && map(1, 0) == 0 && map(2, 0) == 1, "竖板行读取错误");
+	aver::verify(map(1, 1) == 1, "竖板第二行读取错误");
+	aver::verify(map.row(0) == 0b101 && map.row(1) == 0b010, "row() 拼行错误");
+	aver::verify(map.top[0] == 1 && map.top[1] == 2 && map.top[2] == 1, "列高度错误");
+	aver::verify(map.roof == 2 && map.count == 3, "roof / count 错误");
+
+	map.push_row(0b0000001000);
+	aver::verify(map.row(0) == 0b1000, "push_row 底部行错误");
+	aver::verify(map(2, 1) == 1 && map(1, 2) == 1, "push_row 上移错误");
+
+	TetrisMap delegated(10, 40);
+	delegated[{0, 2}] = { 0b11, 0b1100 };
+	aver::verify(delegated.row(0) == 0b11 && delegated.row(2) == 0b1100, "行代理/委托写入错误");
+
+	TetrisMap full(10, 40);
+	full[0] = 0x3FF;
+	full[1] = 0x3FF;
+	full[2] = 0b11;
+	full.update();
+	const auto cleared = full.clear();
+	aver::verify(cleared.size() == 2 && cleared[0] == 0 && cleared[1] == 1, "位图消行行号错误");
+	aver::verify(full.row(0) == 0b11 && full.count == 2 && full.roof == 1, "位图消行后棋盘错误");
+}
+
+std::uint64_t test_footprint(std::array<int, 4> cells) {
+	std::sort(cells.begin(), cells.end());
+	const auto field = [](int v) { return static_cast<std::uint64_t>(std::clamp(v, 0, 1023)) & 0x3FFULL; };
+	return field(cells[0]) | (field(cells[1]) << 10) | (field(cells[2]) << 20) | (field(cells[3]) << 30);
+}
+
+std::uint64_t test_search_fp(const TetrisNode& node) {
+	const auto& points = node.data(node.rs).points;
+	std::array<int, 4> cells{};
+	for (int i = 0; i < 4; ++i) cells[i] = (node.y + points[i].y) * 10 + (node.x + points[i].x);
+	return test_footprint(cells);
+}
+
+void test_srs_matches_search_simple_boards() {
+	std::vector<TetrisMap> maps;
+	maps.emplace_back(10, 40);
+	{
+		TetrisMap flat(10, 40);
+		for (int y = 0; y < 4; ++y) flat[y] = 0x3FF;
+		flat.update();
+		maps.push_back(std::move(flat));
+	}
+	{
+		TetrisMap jag(10, 40);
+		jag[0] = 0b0000000111;
+		jag[1] = 0b0000001111;
+		jag[2] = 0b0000000111;
+		jag.update();
+		maps.push_back(std::move(jag));
+	}
+
+	for (const auto& map : maps) {
+		for (int p = 0; p < 7; ++p) {
+			const Piece piece = static_cast<Piece>(p);
+			std::set<std::uint64_t> ours, bfs;
+			for (const auto& node : Search::search(TetrisNode::spawn(piece, &map, 0), map)) {
+				ours.insert(test_search_fp(node));
+			}
+			for (const auto& action : srs::enumerate(map, piece)) {
+				const auto cells = srs::cells(piece, action);
+				std::array<int, 4> list{};
+				for (int i = 0; i < 4; ++i) list[i] = cells[i].y * 10 + cells[i].x;
+				bfs.insert(test_footprint(list));
+			}
+			const std::string msg = std::format("简单盘面上 {} 的落点集合应与 SRS 一致", to_string(piece));
+			aver::verify(ours == bfs, msg);
+		}
+	}
+}
+
 // ---- PW-HBTS：棋盘转置 / 评估 / 环境 / 调度器 ----------------------------
 void test_pw_board_transpose() {
 	TetrisMap map(10, 40);
@@ -239,6 +362,36 @@ void test_pw_delegator_move() {
 	aver::verify(check.count >= 4, "落点必须能真正放到棋盘上");
 }
 
+void test_srs_shapes_match() {
+	auto normalize = [](std::array<Pos, 4> cells) {
+		std::array<std::pair<int, int>, 4> p{};
+		for (int i = 0; i < 4; ++i) p[i] = { cells[i].x, cells[i].y };
+		std::sort(p.begin(), p.end());
+		const int mx = p[0].first, my = std::min({ p[0].second, p[1].second, p[2].second, p[3].second });
+		std::string key;
+		for (auto& [x, y] : p) key += std::format("{},{};", x - mx, y - my);
+		return key;
+	};
+	for (int pi = 0; pi < 7; ++pi) {
+		const Piece piece = static_cast<Piece>(pi);
+		const int rid = srs::ref_id(piece);
+		for (int r = 0; r < 4; ++r) {
+			const auto srs_key = normalize(srs::cells(piece, srs::Action{ r, 0, 0, 0 }));
+			bool found = false;
+			for (int rs = 0; rs < 4 && !found; ++rs) {
+				TetrisNode node = TetrisNode::spawn(piece);
+				const auto& pts = node.data(rs).points;
+				std::array<Pos, 4> cells{};
+				for (int i = 0; i < 4; ++i) cells[i] = Pos{ pts[i].x, pts[i].y };
+				found = normalize(cells) == srs_key;
+			}
+			const std::string msg = std::format("srs shape mismatch piece={} rid={} rot={} key={}",
+				to_string(piece), rid, r, srs_key);
+			aver::verify(found, msg);
+		}
+	}
+}
+
 // ---- utils.console --------------------------------------------------------
 void test_console_file_stream_ansi() {
 	// 编译期可选项 utils::strip_ansi_for_file_stream 决定文件流是否保留 ANSI 转义码。
@@ -286,6 +439,10 @@ int main() {
 	test_game_restart_and_operate();
 	test_recorder_roundtrip();
 	test_delegator_config_properties();
+	test_column_board_storage();
+	test_column_clear_matches_row_algorithm();
+	test_srs_shapes_match();
+	test_srs_matches_search_simple_boards();
 	test_pw_board_transpose();
 	test_pw_eval_invariants();
 	test_pw_env_rules();
