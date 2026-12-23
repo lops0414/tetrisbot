@@ -113,6 +113,18 @@ py -3.12 test\unit\test_hall_of_fame.py
 
 ## 训练运维指南（开启 / 暂停关机 / 次日恢复）
 
+### 双击脚本一键操作（推荐）
+
+仓库 [`scripts/`](scripts/) 目录提供了双击即用的 Windows 脚本：
+
+| 脚本 | 作用 |
+|---|---|
+| [`scripts/start_train.bat`](scripts/start_train.bat) | **日常一键启动 / 次日续训**（默认 `--cpu-pct 50`，自带防重复启动检查，同时拉起看板与训练窗口） |
+| [`scripts/start_train_overnight.bat`](scripts/start_train_overnight.bat) | **夜间无人挂机高算力启动 / 续训**（`--cpu-pct 85`） |
+| [`scripts/pause_train.bat`](scripts/pause_train.bat) | **关机前一键安全暂停**（停止训练/看板/所有子 worker、清理 `.tmp_*` 残留临时分片、校验 `ORPHAN_ZZZ_WORKERS=0` 并打印当前已保存进度） |
+
+> 如果想手动用命令行执行，参考下方步骤。
+
 ### 1. 开启训练与实时看板
 
 打开**两个** PowerShell 终端（仓库根目录）：
