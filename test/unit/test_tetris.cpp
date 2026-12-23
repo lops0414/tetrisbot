@@ -576,6 +576,76 @@ void test_soft_drop_penalty_and_non_pruning() {
 	aver::verify(std::abs(sc_t_sd - sc_t_hd) < 1e-9, "T-Spin 消行 T 块必须完全豁免软降惩罚，绝不影响 T-Spin");
 }
 
+void test_h16_critical_clean_downstack_and_depth() {
+	// 0) 动态危急高度校验：绝不硬编码 16，严格等于 块出生底行(map.height - 2 + dy_spawn) - 4
+	aver::verify(pw::spawn_bottom_y(40, kDefaultDySpawn) == 20 && pw::compute_critical_height(40, kDefaultDySpawn) == 16,
+		"标准 10×40 + dySpawn=-18 时出生底行应为 20，危急线应为 16");
+	aver::verify(pw::compute_critical_height(40, -20) == 14, "dySpawn=-20 时危急线必须动态变为 14");
+	aver::verify(pw::compute_critical_height(24, 0) == 18, "24 行高 + dySpawn=0 时危急线必须动态变为 18");
+	{
+		TetrisMap custom_m(10, 40);
+		std::vector<Piece> b{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+		pw::TetrisEnv e_dyn(custom_m, Piece::I, Piece::None, true, b, 0, 0, 0, -20, 123u);
+		aver::verify(e_dyn.spawn_y() == 18 && e_dyn.critical_height() == 14,
+			"TetrisEnv::critical_height() 必须随 dy_spawn 动态联动为 spawn_y - 4");
+	}
+
+	auto make_map_rows = [](const std::vector<int>& rows) {
+		TetrisMap m(10, 40);
+		const int top = static_cast<int>(rows.size()) - 1;
+		for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+			m.set_row(top - i, static_cast<std::uint64_t>(rows[i]));
+		m.update();
+		return m;
+	};
+
+	// 1) H16+ 严禁为压 1 行高度而造洞：侧边干净叠高到 17 行(0 新洞)必须显著优于停在 16 行但封死 1 个真洞！
+	//    从下往上看: y0..y14 满留 x=9，方案 A 在侧边 x=0,1 干净叠高到 y16(0 洞)；
+	//    方案 B 在 y15 盖死内部 x=5 下方的空洞(y14 的 x=5 被两侧实墙围死形成真洞，总高仍为 16)
+	std::vector<int> clean_h17_rows;
+	clean_h17_rows.push_back(0b0000000011); // y16 顶（侧边 x=0,1 干净叠高 1 行，0 洞）
+	clean_h17_rows.push_back(0b0111111111); // y15（x=9 空）
+	for (int i = 0; i < 15; ++i) clean_h17_rows.push_back(0b0111111111); // y14..y0 底（x=9 空）
+
+	std::vector<int> hole_h16_rows;
+	hole_h16_rows.push_back(0b0111111111); // y15 顶（盖死内部 x=5 形成真封闭空洞！）
+	hole_h16_rows.push_back(0b0111011111); // y14（x=5 空，左右 x=4/x=6 均为 16 高实墙 -> 真洞！）
+	for (int i = 0; i < 14; ++i) hole_h16_rows.push_back(0b0111111111); // y13..y0 底（x=9 空）
+
+	const TetrisMap m_clean17 = make_map_rows(clean_h17_rows);
+	const TetrisMap m_hole16 = make_map_rows(hole_h16_rows);
+	const std::array<Piece, 5> nq{ Piece::I, Piece::O, Piece::L, Piece::J, Piece::T };
+	const double sc_clean17 = pw::evaluate_board(pw::Board::from(m_clean17), m_clean17.roof, false, 0, 0, Piece::None, Piece::S, nq, 0x7Fu);
+	const double sc_hole16 = pw::evaluate_board(pw::Board::from(m_hole16), m_hole16.roof, false, 0, 0, Piece::None, Piece::S, nq, 0x7Fu);
+	aver::verify(sc_clean17 > sc_hole16 + 200.0,
+		"H16 CRIT 区侧边干净叠高 1 行(0 洞)必须显著优于造洞保高度，杜绝高空造洞恶性循环");
+
+	// 2) H17 CRIT 实战脱困测试：在 17 行高错位垃圾地形上连走 20 步，验证高空搜索深度 >= 5 且能干净下挖回安全区(<=12 行)
+	//    从下往上看: 17 行高错位垃圾（顶部 y14..y16 x=1 空、中层 y10..y13 x=7 空、下层 y0..y9 x=2 空）
+	std::vector<int> tower_rows;
+	for (int i = 0; i < 3; ++i) tower_rows.push_back(0b1111111101); // y16..y14 顶（x=1 空）
+	for (int i = 0; i < 4; ++i) tower_rows.push_back(0b1101111111); // y13..y10（x=7 空）
+	for (int i = 0; i < 10; ++i) tower_rows.push_back(0b1111111011); // y9..y0 底（x=2 空）
+	const TetrisMap tower = make_map_rows(tower_rows);
+
+	std::vector<Piece> bag{ Piece::I, Piece::L, Piece::J, Piece::T, Piece::O, Piece::S, Piece::Z };
+	pw::TetrisEnv env(tower, Piece::I, Piece::T, true, bag, 0, 0, 0, kDefaultDySpawn, 202612u);
+	TreeContext tree;
+	StaticSearchContext sc{ 400, 0, 202612u, {} };
+	std::size_t peak_depth = 0;
+	for (int step = 0; step < 20 && !env.is_terminal(); ++step) {
+		sc.seed = 202612u + static_cast<std::uint64_t>(step) * 31u;
+		const auto res = tree.search(env, sc, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		aver::verify(res.found, "H17 脱困每步必须找到合法走法");
+		if (step == 0) peak_depth = (std::max)(peak_depth, res.max_depth);
+		env.step(res.best);
+	}
+	aver::verify(!env.is_terminal(), "H17 CRIT 脱困演练必须 100% 存活");
+	aver::verify(peak_depth >= 5, "H16+ 高空收窄搜索必须实现深度 >= 5 的前瞻下挖规划");
+	aver::verify(env.max_height() <= 12, "H17 CRIT 高空 20 步内必须干净下挖回 H12 以下安全区");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -608,6 +678,7 @@ int main() {
 	test_dual_score_and_depth_fairness();
 	test_death_pruning_and_upatt_defense();
 	test_soft_drop_penalty_and_non_pruning();
+	test_h16_critical_clean_downstack_and_depth();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

@@ -233,24 +233,69 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 			pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
 			pre_pc = env.pc_count(), pre_wt = env.waste_t(), pre_wi = env.waste_i(),
 			pre_cts = env.compound_tslots(), pre_atk = env.total_attack();
-		const int sent = env.step_and_get_sent(result.best);
+		const bool pre_b2b_on = env.b2b_active();
+		const int pre_holes = env.holes();
+		// 开局前 10 步按 Top-3 (visits^1.5) 轻度温度采样，显著提升棋盘多样性并防止 NNUE 陷入单一开局局部最优；
+		// 训练标签仍严格记录完整 MCTS 策略与价值，丝毫不降质量！
+		pw::TetrisEnv::Action exec_act = result.best;
+		if (env.pieces() < 10 && result.roots.size() >= 2) {
+			const std::size_t ek = (std::min)(std::size_t{ 3 }, result.roots.size());
+			double ew[3]{}, esum = 0.0;
+			for (std::size_t k = 0; k < ek; ++k) {
+				if (result.roots[k].defense.lethal_now || result.roots[k].all_dead) continue;
+				ew[k] = std::pow(static_cast<double>((std::max)(std::size_t{ 1 }, result.roots[k].visits)), 1.5);
+				esum += ew[k];
+			}
+			if (esum > 0.0) {
+				const double u = (static_cast<double>(TetrisMap::splitmix64(step_seed ^ 0x517CC1B727220A95ULL) >> 11)
+					* (1.0 / 9007199254740992.0)) * esum;
+				double acc_u = 0.0;
+				for (std::size_t k = 0; k < ek; ++k) {
+					acc_u += ew[k];
+					if (u <= acc_u && ew[k] > 0.0) { exec_act = result.roots[k].action; break; }
+				}
+			}
+		}
+		const int sent = env.step_and_get_sent(exec_act);
 		const float step_atk = static_cast<float>(env.total_attack() - pre_atk);
 		const int step_burned = env.last_burned();
+		const int post_holes = env.holes();
+		const bool broke_b2b_clean = pre_b2b_on && !env.b2b_active() && post_holes <= 2 && env.max_height() < env.critical_height() - 3;
 		const float burst_eff = (step_atk > 0.0f && step_burned > 0) ? (step_atk / static_cast<float>(step_burned)) : 0.0f;
+		// 全 12 项门禁精准对齐 RL 奖励：重赏 T3/复合T-Slot/PC/单发10+爆发/B2B，强惩罚造洞与洁净态断 B2B
 		rec.reward = static_cast<float>(env.total_sent() - pre_sent)
 			+ 0.90f * static_cast<float>(env.total_canceled() - pre_can)
-			+ (env.b2b_hits() > pre_b2b ? 0.85f : 0.0f)
-			+ (env.t1() > pre_t1 ? 0.45f : 0.0f)
-			+ (env.t2() > pre_t2 ? 2.80f : 0.0f)
-			+ (env.t3() > pre_t3 ? 5.00f : 0.0f)
-			+ (env.compound_tslots() > pre_cts ? 1.60f : 0.0f)
-			+ (env.tetrises() > pre_t4 ? 1.25f : 0.0f)
-			+ (env.pc_count() > pre_pc ? 3.00f : 0.0f)
+			+ (env.b2b_hits() > pre_b2b ? 1.40f : 0.0f)
+			- (broke_b2b_clean ? 1.20f : 0.0f)
+			+ (env.t1() > pre_t1 ? 0.35f : 0.0f)
+			+ (env.t2() > pre_t2 ? 3.20f : 0.0f)
+			+ (env.t3() > pre_t3 ? 8.50f : 0.0f)
+			+ (env.compound_tslots() > pre_cts ? 3.20f : 0.0f)
+			+ (env.tetrises() > pre_t4 ? 1.35f : 0.0f)
+			+ (env.pc_count() > pre_pc ? 7.50f : 0.0f)
+			+ (step_atk >= 10.0f ? 4.00f : 0.0f)
 			+ 0.25f * (std::min)(burst_eff, 6.0f)
-			- (env.waste_t() > pre_wt ? 0.65f : 0.0f)
-			- (env.waste_i() > pre_wi ? 0.20f : 0.0f);
+			- (post_holes > pre_holes ? 0.35f * static_cast<float>(post_holes - pre_holes) : 0.0f)
+			+ (post_holes < pre_holes ? 0.30f * static_cast<float>(pre_holes - post_holes) : 0.0f)
+			- (env.waste_t() > pre_wt ? 0.85f : 0.0f)
+			- (env.waste_i() > pre_wi ? 0.25f : 0.0f);
 		traj.push_back(std::move(rec));
 		return sent;
+	};
+
+	auto episode_gate_bonus = [](const pw::TetrisEnv& e) -> float {
+		if (e.is_terminal()) return -10.0f;
+		float b = 1.5f;
+		const double t2_100 = e.pieces() ? 100.0 * double(e.t2()) / double(e.pieces()) : 0.0;
+		if (e.b2b_pct() >= 58.0) b += 2.5f;
+		if (t2_100 >= 7.5) b += 2.5f;
+		if (e.t3() >= 1) b += 3.5f;
+		if (e.compound_tslots() >= 2) b += 2.5f;
+		if (e.pc_count() >= 1) b += 4.0f;
+		if (e.max_attack() >= 10) b += 2.5f;
+		if (e.holes() <= 3) b += 2.5f;
+		else b -= 0.55f * static_cast<float>(e.holes() - 3);
+		return std::clamp(b, -8.0f, 16.0f);
 	};
 
 	async::thread_pool pool(static_cast<std::size_t>(nw));
@@ -264,7 +309,7 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 				if (g >= o.games) break;
 				t1.reset(); t2.reset();
 				std::mt19937 rng(static_cast<unsigned>(o.seed + g * 7919u));
-				const int mode = g % 3; // 0=Sprint, 1=1v1, 2=Cheese
+				const int mode = g % 4; // 0=纯净PC/TST/DT攻坚, 1=1v1对战, 2=乱洞Cheese生存, 3=自攻垃圾评估镜像
 				if (mode == 1) {
 					auto k1 = make_bag(rng), k2 = k1;
 					const Piece c1 = k1.front(); k1.erase(k1.begin());
@@ -280,8 +325,8 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 						if (s1 > 0) p2.receive_garbage(s1);
 						if (s2 > 0) p1.receive_garbage(s2);
 					}
-					const float b1 = p1.is_terminal() ? -10.0f : (p2.is_terminal() ? 8.0f : (p1.net() >= p2.net() ? 2.0f : -2.0f));
-					const float b2 = p2.is_terminal() ? -10.0f : (p1.is_terminal() ? 8.0f : (p2.net() >= p1.net() ? 2.0f : -2.0f));
+					const float b1 = p1.is_terminal() ? -10.0f : (episode_gate_bonus(p1) + (p2.is_terminal() ? 5.0f : (p1.net() >= p2.net() ? 1.5f : -1.0f)));
+					const float b2 = p2.is_terminal() ? -10.0f : (episode_gate_bonus(p2) + (p1.is_terminal() ? 5.0f : (p2.net() >= p1.net() ? 1.5f : -1.0f)));
 					flush_episode(tr1, b1); flush_episode(tr2, b2);
 				}
 				else {
@@ -300,9 +345,9 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 					traj.reserve(o.pieces);
 					for (int s = 0; s < o.pieces && !env.is_terminal(); ++s) {
 						const int sent = record_step(t1, env, traj, o.seed + g * 10007ULL + s);
-						if (mode == 2 && sent > 0 && !env.is_terminal()) env.receive_garbage(sent);
+						if ((mode == 2 || mode == 3) && sent > 0 && !env.is_terminal()) env.receive_garbage(sent);
 					}
-					flush_episode(traj, env.is_terminal() ? -10.0f : 1.5f);
+					flush_episode(traj, episode_gate_bonus(env));
 				}
 			}
 		}));
@@ -384,6 +429,7 @@ int run_eval(const Options& o, const NNUEEngine* nn) {
 							<< ",\"pc\":" << env.pc_count()
 							<< ",\"burst\":" << env.max_attack() << ",\"combo\":" << env.max_combo()
 							<< ",\"holes\":" << env.holes() << ",\"mh\":" << env.max_height()
+							<< ",\"crit_h\":" << env.critical_height() << ",\"spawn_y\":" << env.spawn_y()
 							<< ",\"pend\":" << env.pending_garbage() << "}\n";
 						std::lock_guard lk(live_mtx);
 						live << js.str();

@@ -74,8 +74,10 @@ struct NNUEEngine::Impl {
 	std::vector<std::int16_t> row_emb, ctx_emb;
 	alignas(32) std::array<std::int16_t, kMaxH1> bias0{};
 	alignas(32) std::array<std::array<std::int8_t, kMaxH1>, kMaxH2> w1{};
+	alignas(32) std::array<std::array<std::int8_t, kMaxH2 * 4>, kMaxH1 / 4> w1_p{};
 	alignas(32) std::array<std::int32_t, kMaxH2> b1{};
 	alignas(32) std::array<std::array<std::int8_t, kMaxH2>, kMaxH3> w2{};
+	alignas(32) std::array<std::array<std::int8_t, kMaxH3 * 4>, kMaxH2 / 4> w2_p{};
 	alignas(32) std::array<std::int32_t, kMaxH3> b2{};
 	alignas(32) std::array<std::int8_t, kMaxH3> vw{}, pw{};
 	std::int32_t vb = 0, pb = 0;
@@ -138,7 +140,9 @@ inline bool NNUEEngine::load(std::string_view path) {
 	d.ctx_emb.resize(static_cast<std::size_t>(d.ctx_feats) * d.h1);
 	d.bias0.fill(0); d.b1.fill(0); d.b2.fill(0); d.vw.fill(0); d.pw.fill(0);
 	for (auto& r : d.w1) r.fill(0);
+	for (auto& r : d.w1_p) r.fill(0);
 	for (auto& r : d.w2) r.fill(0);
+	for (auto& r : d.w2_p) r.fill(0);
 
 	auto rd = [&](void* ptr, std::size_t sz) { f.read(static_cast<char*>(ptr), static_cast<std::streamsize>(sz)); };
 	rd(d.row_emb.data(), d.row_emb.size() * 2);
@@ -152,7 +156,19 @@ inline bool NNUEEngine::load(std::string_view path) {
 	rd(&d.vb, 4);
 	rd(d.pw.data(), static_cast<std::size_t>(d.h3));
 	rd(&d.pb, 4);
-	return d.ok = static_cast<bool>(f);
+	if (static_cast<bool>(f)) {
+		// 预打包为 4-byte 块转置布局 w_p[j][o*4 + k] = w[o][j*4 + k]，支持 AVX2 零水平归约 + 稀疏块跳过（100% 比特精确等价）
+		for (int j = 0; j < d.h1 / 4; ++j)
+			for (int o = 0; o < d.h2; ++o)
+				for (int k = 0; k < 4; ++k)
+					d.w1_p[j][o * 4 + k] = d.w1[o][j * 4 + k];
+		for (int j = 0; j < d.h2 / 4; ++j)
+			for (int o = 0; o < d.h3; ++o)
+				for (int k = 0; k < 4; ++k)
+					d.w2_p[j][o * 4 + k] = d.w2[o][j * 4 + k];
+		d.ok = true;
+	}
+	return d.ok;
 }
 
 namespace nnue_simd {
@@ -214,6 +230,66 @@ inline std::int32_t dot_u8_i8(const std::uint8_t* a, const std::int8_t* w, int n
 	}
 	return hsum_epi32(sum);
 }
+
+// 稀疏块跳过的 AVX2 线性层（4-byte 块广播 + 寄存器常驻 32/64 输出累加器，零水平归约，100% 比特精确等价）
+template <int Stride>
+inline void sparse_linear_crelu(const std::uint8_t* in_u8, int in_len,
+	const std::array<std::int8_t, Stride>* w_p, const std::int32_t* bias,
+	std::uint8_t* out_u8, int out_len) noexcept {
+	const __m256i ones = _mm256_set1_epi16(1);
+	const __m256i vzero = _mm256_setzero_si256();
+	const __m256i v127 = _mm256_set1_epi32(127);
+	const int groups = out_len >> 3; // 4 (h=32) 或 8 (h=64)
+	__m256i acc[8];
+	for (int g = 0; g < groups; ++g)
+		acc[g] = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + g * 8));
+
+	const auto* in32 = reinterpret_cast<const std::uint32_t*>(in_u8);
+	const int chunks = in_len >> 2;
+	if (groups == 8) {
+		__m256i a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+		__m256i a4 = acc[4], a5 = acc[5], a6 = acc[6], a7 = acc[7];
+		for (int j = 0; j < chunks; ++j) {
+			const std::uint32_t c = in32[j];
+			if (!c) continue;
+			const __m256i va = _mm256_set1_epi32(static_cast<int>(c));
+			const std::int8_t* wp = w_p[j].data();
+			a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0))), ones));
+			a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32))), ones));
+			a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 64))), ones));
+			a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 96))), ones));
+			a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 128))), ones));
+			a5 = _mm256_add_epi32(a5, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 160))), ones));
+			a6 = _mm256_add_epi32(a6, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 192))), ones));
+			a7 = _mm256_add_epi32(a7, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 224))), ones));
+		}
+		acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+		acc[4] = a4; acc[5] = a5; acc[6] = a6; acc[7] = a7;
+	}
+	else {
+		for (int j = 0; j < chunks; ++j) {
+			const std::uint32_t c = in32[j];
+			if (!c) continue;
+			const __m256i va = _mm256_set1_epi32(static_cast<int>(c));
+			const std::int8_t* wp = w_p[j].data();
+			for (int g = 0; g < groups; ++g) {
+				__m256i p = _mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + g * 32)));
+				acc[g] = _mm256_add_epi32(acc[g], _mm256_madd_epi16(p, ones));
+			}
+		}
+	}
+
+	for (int g = 0; g < groups; g += 4) {
+		__m256i c0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(acc[g + 0], 6), vzero), v127);
+		__m256i c1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(acc[g + 1], 6), vzero), v127);
+		__m256i c2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(acc[g + 2], 6), vzero), v127);
+		__m256i c3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(acc[g + 3], 6), vzero), v127);
+		__m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(c0, c1), _MM_SHUFFLE(3, 1, 2, 0));
+		__m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(c2, c3), _MM_SHUFFLE(3, 1, 2, 0));
+		__m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p01, p23), _MM_SHUFFLE(3, 1, 2, 0));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(out_u8 + g * 8), packed);
+	}
+}
 #endif
 }  // namespace nnue_simd
 
@@ -240,8 +316,6 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 	std::uint8_t b2b, std::uint8_t combo, std::uint8_t pending,
 	std::uint8_t max_h, std::uint8_t meta) const noexcept {
 	const auto& d = *p_;
-	alignas(32) std::int16_t acc[Impl::kMaxH1];
-	std::memcpy(acc, base.v.data(), static_cast<std::size_t>(d.h1) * 2);
 
 	int ctx[64]{}, n = 0;
 	ctx[n++] = cur % 7;
@@ -282,35 +356,51 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 		ctx[n++] = 410 + (std::min)(7, wdepth); // 410..417
 	}
 
-	for (int k = 0; k < n; ++k)
-		nnue_simd::add_i16(acc, d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1, d.h1);
-
 	alignas(32) std::uint8_t a1[Impl::kMaxH1]{};
 	alignas(32) std::uint8_t a2[Impl::kMaxH2]{};
 	alignas(32) std::uint8_t a3[Impl::kMaxH3]{};
 
 #if defined(__AVX2__)
+	// 寄存器融合：base + sum(ctx_emb) -> SCReLU -> a1（消除 46 轮 acc[512] L1 读写往返 + memcpy！）
+	const std::int16_t* ctx_ptrs[64];
+	for (int k = 0; k < n; ++k)
+		ctx_ptrs[k] = d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1;
 	const __m256i vzero = _mm256_setzero_si256();
 	const __m256i v127 = _mm256_set1_epi16(127);
-	for (int i = 0; i < d.h1; i += 32) {
-		__m256i lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i)), vzero), v127);
-		__m256i hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i + 16)), vzero), v127);
-		lo = _mm256_srli_epi16(_mm256_mullo_epi16(lo, lo), 7);
-		hi = _mm256_srli_epi16(_mm256_mullo_epi16(hi, hi), 7);
-		__m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(lo, hi), _MM_SHUFFLE(3, 1, 2, 0));
-		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i), packed);
+	for (int i = 0; i < d.h1; i += 64) {
+		__m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i));
+		__m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 16));
+		__m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 32));
+		__m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 48));
+		for (int k = 0; k < n; ++k) {
+			const auto* p = ctx_ptrs[k] + i;
+			v0 = _mm256_add_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+			v1 = _mm256_add_epi16(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16)));
+			v2 = _mm256_add_epi16(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32)));
+			v3 = _mm256_add_epi16(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 48)));
+		}
+		v0 = _mm256_min_epi16(_mm256_max_epi16(v0, vzero), v127);
+		v1 = _mm256_min_epi16(_mm256_max_epi16(v1, vzero), v127);
+		v2 = _mm256_min_epi16(_mm256_max_epi16(v2, vzero), v127);
+		v3 = _mm256_min_epi16(_mm256_max_epi16(v3, vzero), v127);
+		v0 = _mm256_srli_epi16(_mm256_mullo_epi16(v0, v0), 7);
+		v1 = _mm256_srli_epi16(_mm256_mullo_epi16(v1, v1), 7);
+		v2 = _mm256_srli_epi16(_mm256_mullo_epi16(v2, v2), 7);
+		v3 = _mm256_srli_epi16(_mm256_mullo_epi16(v3, v3), 7);
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i),
+			_mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), _MM_SHUFFLE(3, 1, 2, 0)));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i + 32),
+			_mm256_permute4x64_epi64(_mm256_packus_epi16(v2, v3), _MM_SHUFFLE(3, 1, 2, 0)));
 	}
-	for (int o = 0; o < d.h2; ++o) {
-		const std::int32_t s = d.b1[o] + nnue_simd::dot_u8_i8(a1, d.w1[o].data(), d.h1);
-		a2[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
-	}
-	for (int o = 0; o < d.h3; ++o) {
-		const std::int32_t s = d.b2[o] + nnue_simd::dot_u8_i8(a2, d.w2[o].data(), d.h2);
-		a3[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
-	}
+	nnue_simd::sparse_linear_crelu(a1, d.h1, d.w1_p.data(), d.b1.data(), a2, d.h2);
+	nnue_simd::sparse_linear_crelu(a2, d.h2, d.w2_p.data(), d.b2.data(), a3, d.h3);
 	const std::int32_t value = d.vb + nnue_simd::dot_u8_i8(a3, d.vw.data(), d.h3);
 	const std::int32_t policy = d.pb + nnue_simd::dot_u8_i8(a3, d.pw.data(), d.h3);
 #else
+	alignas(32) std::int16_t acc[Impl::kMaxH1];
+	std::memcpy(acc, base.v.data(), static_cast<std::size_t>(d.h1) * 2);
+	for (int k = 0; k < n; ++k)
+		nnue_simd::add_i16(acc, d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1, d.h1);
 	for (int i = 0; i < d.h1; ++i) {
 		const auto c = std::clamp<std::int32_t>(acc[i], 0, 127);
 		a1[i] = static_cast<std::uint8_t>((c * c) >> 7);

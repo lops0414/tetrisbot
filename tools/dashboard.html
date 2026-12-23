@@ -235,9 +235,16 @@ body {
 .ts-item .k { font-size: 10px; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .ts-item .v { font-size: 13px; font-weight: 600; margin-top: 2px; }
 
-/* Training Gates */
-.gates { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
-.gate { display: flex; flex-direction: column; gap: 5px; }
+/* Training Gates (Split Sprint + Combat) */
+.gates { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; gap: 6px; }
+.gate-group-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 3px 0 2px; margin-top: 2px; border-bottom: 1px dashed var(--border);
+  font-size: 10px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--fg-muted);
+}
+.gate-group-head:first-child { margin-top: 0; padding-top: 0; }
+.gate-group-cnt { font-family: var(--font-mono); font-size: 10px; color: var(--fg); }
+.gate { display: flex; flex-direction: column; gap: 4px; }
 .gate-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; }
 .gate-name { font-weight: 500; color: var(--fg); }
 .gate-vals { display: flex; align-items: center; gap: 8px; }
@@ -350,7 +357,7 @@ tbody tr:hover { background: var(--bg-muted); }
     </div>
     <div class="status-right mono">
       <span>GPU <b id="gpuInfo">-</b></span>
-      <span>Gate <b id="gateScore">0/12</b></span>
+      <span>Gate <b id="gateScore">0/13</b></span>
       <span>Pending <b id="pendVal">0</b></span>
       <span>Updated <b id="updatedAt">-</b></span>
     </div>
@@ -361,7 +368,7 @@ tbody tr:hover { background: var(--bg-muted); }
     <article class="card card-board">
       <div class="card-head">
         <h2 class="card-title">Battlefield</h2>
-        <span class="card-sub mono" id="boardMeta">10×20 Vis · 40 Buf · Spawn y=19</span>
+        <span class="card-sub mono" id="boardMeta">10×20 Vis · 40 Buf · Spawn y=20 · Crit H16</span>
       </div>
       <div class="board-layout">
         <div class="board-stage">
@@ -420,7 +427,7 @@ tbody tr:hover { background: var(--bg-muted); }
     <article class="card card-gates">
       <div class="card-head">
         <h2 class="card-title">Training Gates</h2>
-        <span class="card-sub">Promotion Targets</span>
+        <span class="card-sub" id="gatesSub">Sprint + Combat</span>
       </div>
       <div id="gatesList" class="gates"></div>
     </article>
@@ -434,12 +441,15 @@ tbody tr:hover { background: var(--bg-muted); }
       </div>
       <div class="tabs-shell">
         <div class="tabs scroll-fade" id="chartTabs" data-fade="none">
-          <button class="tab active" data-key="app">APP</button>
+          <button class="tab active" data-key="app">Sprint APP</button>
+          <button class="tab" data-key="combat_app">Combat APP</button>
           <button class="tab" data-key="apl">APL</button>
           <button class="tab" data-key="apbc">APBC</button>
           <button class="tab" data-key="b2b_pct">B2B%</button>
           <button class="tab" data-key="t2_100">T2/100</button>
+          <button class="tab" data-key="t3_100">T3/100</button>
           <button class="tab" data-key="ctslot">C-TSlot</button>
+          <button class="tab" data-key="pc">PC</button>
           <button class="tab" data-key="wt">Waste T</button>
           <button class="tab" data-key="survival">Survival</button>
           <button class="tab" data-key="holes">Holes</button>
@@ -451,8 +461,8 @@ tbody tr:hover { background: var(--bg-muted); }
       <table>
         <thead>
           <tr>
-            <th>Round</th><th>Gate</th><th>APP</th><th>APL</th><th>APBC</th><th>B2B%</th><th>T2/100</th>
-            <th>T3/100</th><th>C-TS</th><th>1L/2L/3L/4L</th><th>T0/T1/T2/T3</th><th>W-T / W-I</th><th>Inh</th><th>Holes</th><th>Surv</th>
+            <th>Round</th><th>Gate</th><th>S-APP</th><th>C-APP</th><th>APL</th><th>APBC</th><th>B2B%</th><th>T2/100</th>
+            <th>T3/100</th><th>C-TS</th><th>PC</th><th>1L/2L/3L/4L</th><th>T0/T1/T2/T3</th><th>W-T / W-I</th><th>Holes</th><th>Surv</th>
           </tr>
         </thead>
         <tbody id="roundsBody"></tbody>
@@ -488,20 +498,34 @@ tbody tr:hover { background: var(--bg-muted); }
     ['wt', 'W-T', 'warn'], ['wi', 'W-I', 'warn'], ['ctslot', 'C-TS', 'ok'], ['inh', 'Inh', ''],
   ];
 
-  const GATES = [
-    ['app', 'APP', '>=', 3, 'app'],
-    ['b2b_pct', 'B2B %', '>=', 1, 'b2b_pct'],
-    ['t2_100', 'T2 / 100', '>=', 2, 't2_100'],
-    ['t3_100', 'T3 / 100', '>=', 2, 't3_100'],
-    ['ctslot', 'Compound T-Slot', '>=', 1, 'ctslot'],
-    ['tetris', 'Tetris (4L)', '>=', 1, 'tetris'],
-    ['combo', 'Max Combo', '>=', 1, 'combo'],
-    ['pc', 'Perfect Clear', '>=', 2, 'pc'],
-    ['burst', 'Max Burst', '>=', 1, 'burst'],
-    ['cancel', 'Cancel Rate', '>=', 2, 'cancel'],
-    ['holes', 'Avg Holes', '<=', 2, 'holes_max'],
-    ['survival', 'Survival', '>=', 2, 'survival'],
+  const GATE_GROUPS = [
+    {
+      id: 'sprint',
+      title: '纯净火力 · Sprint',
+      items: [
+        ['app', 'Sprint APP', '>=', 3, 'app'],
+        ['b2b_pct', 'B2B %', '>=', 1, 'b2b_pct'],
+        ['t2_100', 'T2 / 100', '>=', 2, 't2_100'],
+        ['t3_100', 'T3 / 100', '>=', 2, 't3_100'],
+        ['ctslot', 'Compound T-Slot', '>=', 1, 'ctslot'],
+        ['pc', 'Perfect Clear', '>=', 2, 'pc'],
+        ['burst', 'Max Burst', '>=', 1, 'burst'],
+        ['holes', 'Avg Holes', '<=', 2, 'holes_max'],
+      ],
+    },
+    {
+      id: 'combat',
+      title: '抗压实战 · Combat',
+      items: [
+        ['combat_app', 'Combat APP', '>=', 3, 'combat_app'],
+        ['tetris', 'Tetris (4L)', '>=', 1, 'tetris'],
+        ['combo', 'Max Combo', '>=', 1, 'combo'],
+        ['cancel', 'Cancel Rate', '>=', 2, 'cancel'],
+        ['survival', 'Survival', '>=', 2, 'survival'],
+      ],
+    },
   ];
+  const TOTAL_GATES = GATE_GROUPS.reduce((n, g) => n + g.items.length, 0);
 
   const $ = id => document.getElementById(id);
   let state = null;
@@ -602,8 +626,12 @@ tbody tr:hover { background: var(--bg-muted); }
     }
     ctx.stroke();
 
-    // Critical AI heuristic warning line (row 16 of 20 visible rows; pieces spawn above row 20 in 40-row buffer)
-    const critY = Math.round(pad + 4 * ch) + 0.5;
+    // Dynamic critical line = spawn_y - 4 (never hardcoded to 16!)
+    const liveObj = (state && state.live) ? state.live : {};
+    const spawnY = Number(liveObj.spawn_y ?? 20);
+    const critH = Number(liveObj.crit_h ?? Math.max(4, spawnY - 4));
+    const critRowFromTop = Math.max(1, Math.min(19, 20 - critH));
+    const critY = Math.round(pad + critRowFromTop * ch) + 0.5;
     ctx.save();
     ctx.strokeStyle = errCol;
     ctx.globalAlpha = 0.28;
@@ -614,7 +642,7 @@ tbody tr:hover { background: var(--bg-muted); }
     ctx.globalAlpha = 0.55;
     ctx.fillStyle = errCol;
     ctx.font = '600 9px var(--font-mono)';
-    ctx.fillText('H16 CRIT', pad + 3, critY - 3);
+    ctx.fillText(`H${critH} CRIT`, pad + 3, critY - 3);
     ctx.restore();
 
     // Active blocks
@@ -642,7 +670,11 @@ tbody tr:hover { background: var(--bg-muted); }
       wrap.innerHTML = '<div style="height:100%;display:grid;place-items:center;color:var(--fg-muted);font-size:12px">暂无历史轮次数据</div>';
       return;
     }
-    const vals = rounds.map(r => Number(r.metrics?.[chartKey] ?? 0));
+    const vals = rounds.map(r => {
+      const rm = r.metrics || {};
+      const raw = chartKey === 'combat_app' ? (rm.combat_app ?? rm.app ?? 0) : (rm[chartKey] ?? 0);
+      return Number(raw);
+    });
     const tgtKey = chartKey === 'holes' ? 'holes_max' : chartKey;
     const tgt = targets[tgtKey];
     const all = tgt !== undefined ? vals.concat([tgt]) : vals;
@@ -716,6 +748,9 @@ tbody tr:hover { background: var(--bg-muted); }
     $('streamMode').textContent = isEval ? 'LIVE EVAL · Active' : 'AUTO-PLAY · Endless';
     $('streamModel').textContent = l.model || 'Expert';
     $('metricsSub').textContent = isEval ? 'Live Evaluation Game' : `Auto-Play · ${l.model || 'Live'}`;
+    const spawnY = Number(l.spawn_y ?? 20);
+    const critH = Number(l.crit_h ?? Math.max(4, spawnY - 4));
+    $('boardMeta').textContent = `10×20 Vis · 40 Buf · Spawn y=${spawnY} · Crit H${critH}`;
     drawBoard(l.rows || []);
 
     // Pieces
@@ -742,49 +777,63 @@ tbody tr:hover { background: var(--bg-muted); }
       ? `${Number(tr.pol_loss).toFixed(3)} / ${Number(tr.v_loss).toFixed(3)}` : '-';
     $('tSpeed').textContent = tr.boards_s ? `${(tr.boards_s / 1e6).toFixed(2)}M/s` : '-';
 
-    // Gates
+    // Gates (Split Sprint + Combat)
     let passedCnt = 0;
-    $('gatesList').innerHTML = GATES.map(([k, name, op, dec, tk]) => {
-      const v = m[k] !== undefined ? m[k] : (k === 'tetris' ? m.t4 : undefined);
-      const tv = t[tk], has = v !== undefined && tv !== undefined;
-      const ok = has && (op === '>=' ? v >= tv : v <= tv);
-      if (ok) passedCnt++;
-      let pct = 0;
-      if (has) {
-        pct = op === '>='
-          ? (tv > 0 ? Math.min(1, Math.max(0, v / tv)) : 1)
-          : (v <= 0 ? 1 : Math.min(1, tv / v));
-      }
-      return `
-        <div class="gate ${has ? (ok ? 'ok' : 'bad') : ''}">
-          <div class="gate-row">
-            <span class="gate-name">${name}</span>
-            <div class="gate-vals mono">
-              <span class="gate-tgt">${op} ${tv ?? '-'}</span>
-              <span class="gate-cur">${fmt(v, dec)}</span>
-              <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+    const isSplit = s.eval_mode === 'split';
+    $('gatesSub').textContent = isSplit
+      ? `Sprint ${m.sprint_games ?? 10}g + Combat ${m.combat_games ?? 10}g`
+      : 'Legacy Combat Eval · Pending Split';
+    $('gatesList').innerHTML = GATE_GROUPS.map(grp => {
+      let gOk = 0;
+      const rowsHtml = grp.items.map(([k, name, op, dec, tk]) => {
+        const v = m[k] !== undefined ? m[k]
+          : (k === 'tetris' ? m.t4 : (k === 'combat_app' ? m.app : undefined));
+        const tv = t[tk], has = v !== undefined && tv !== undefined;
+        const ok = has && (op === '>=' ? v >= tv : v <= tv);
+        if (ok) { passedCnt++; gOk++; }
+        let pct = 0;
+        if (has) {
+          pct = op === '>='
+            ? (tv > 0 ? Math.min(1, Math.max(0, v / tv)) : 1)
+            : (v <= 0 ? 1 : Math.min(1, tv / v));
+        }
+        return `
+          <div class="gate ${has ? (ok ? 'ok' : 'bad') : ''}">
+            <div class="gate-row">
+              <span class="gate-name">${name}</span>
+              <div class="gate-vals mono">
+                <span class="gate-tgt">${op} ${tv ?? '-'}</span>
+                <span class="gate-cur">${fmt(v, dec)}</span>
+                <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+              </div>
             </div>
-          </div>
-          <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
-        </div>`;
+            <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
+          </div>`;
+      }).join('');
+      return `
+        <div class="gate-group-head">
+          <span>${grp.title}</span>
+          <span class="gate-group-cnt">${gOk}/${grp.items.length}</span>
+        </div>${rowsHtml}`;
     }).join('');
-    $('gateScore').textContent = `${passedCnt}/${GATES.length}`;
+    $('gateScore').textContent = `${passedCnt}/${TOTAL_GATES}`;
 
     // History Chart & Table
     const rounds = s.rounds || [];
     renderChart(rounds, t);
     $('roundsBody').innerHTML = rounds.slice().reverse().slice(0, 12).map(r => {
       const rm = r.metrics || {};
+      const cApp = rm.combat_app !== undefined ? rm.combat_app : rm.app;
       const clStr = rm.s1 !== undefined ? `${fmt(rm.s1,0)}/${fmt(rm.s2,0)}/${fmt(rm.s3,0)}/${fmt(rm.t4,0)}` : '-';
       const tsStr = rm.t0 !== undefined ? `${fmt(rm.t0,0)}/${fmt(rm.t1,0)}/${fmt(rm.t2,0)}/${fmt(rm.t3,0)}` : '-';
       const wStr = rm.wt !== undefined ? `${fmt(rm.wt,1)} / ${fmt(rm.wi,1)}` : '-';
       return `
         <tr class="mono">
-          <td>R${r.round}${r.promoted ? ' ★' : ''}</td>
+          <td>R${r.round}${r.promoted ? ' ★' : ''}${r.eval_mode === 'split' ? ' ⚡' : ''}</td>
           <td><span class="badge ${r.pass ? 'ok' : 'err'}" style="height:20px;padding:0 7px;font-size:10px">${r.pass ? 'PASS' : 'FAIL'}</span></td>
-          <td>${fmt(rm.app, 3)}</td><td>${fmt(rm.apl, 2)}</td><td>${fmt(rm.apbc, 2)}</td><td>${fmt(rm.b2b_pct, 1)}%</td>
-          <td>${fmt(rm.t2_100, 2)}</td><td>${fmt(rm.t3_100, 2)}</td><td>${fmt(rm.ctslot, 1)}</td>
-          <td>${clStr}</td><td>${tsStr}</td><td>${wStr}</td><td>${fmt(rm.inh, 0)}</td>
+          <td>${fmt(rm.app, 3)}</td><td>${fmt(cApp, 3)}</td><td>${fmt(rm.apl, 2)}</td><td>${fmt(rm.apbc, 2)}</td><td>${fmt(rm.b2b_pct, 1)}%</td>
+          <td>${fmt(rm.t2_100, 2)}</td><td>${fmt(rm.t3_100, 2)}</td><td>${fmt(rm.ctslot, 1)}</td><td>${fmt(rm.pc, 2)}</td>
+          <td>${clStr}</td><td>${tsStr}</td><td>${wStr}</td>
           <td>${fmt(rm.holes, 1)}</td><td>${fmt(rm.survival, 2)}</td>
         </tr>`;
     }).join('');

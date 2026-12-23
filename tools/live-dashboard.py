@@ -242,7 +242,10 @@ def build_state(run_dir: Path, live_path: Path, targets_path: Path):
     return {
         "round": latest.get("round"),
         "pass": latest.get("pass"),
+        "eval_mode": latest.get("eval_mode"),
         "metrics": latest.get("metrics", {}),
+        "sprint": latest.get("sprint"),
+        "combat": latest.get("combat"),
         "rounds": rounds[-80:],
         "targets": read_json(targets_path) or {},
         "live": live_frame,
