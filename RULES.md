@@ -17,28 +17,23 @@ utils.timer           deps/cluster-utils/src/modules/timer.hpp        线程级�
 utils.lazy            deps/cluster-utils/src/modules/lazy.hpp         惰性并行求值
 utils.fatal_trap      deps/fatal_trap.hpp                             崩溃/断言钩子（Windows，模块私有区自动安装）
 
-traits               3rdparty/traits.h           只放编译期 / 模板元编程（traits helper）
-tool.bitwise         3rdparty/tool/bitwise.h     bitwise::min/max/abs
-tool.containers      3rdparty/tool/containers.h  trivail_vector / dynamic_bitset
-tool.sync            3rdparty/tool/sync.h        Spinlock / exclusive_lock / atomic_mutex / atomic_shared_mutex
-tool.stack           3rdparty/tool/stack.h       lock_free_stack
-tool.coro            3rdparty/tool/coro.h        coro::async_manual_reset_event / coro::task
-pdqsort              3rdparty/pdqsort.h          模式击败快排
+traits               3rdparty/traits.h           编译期 / 模板元编程精简工具集
 
-Tetris               src/tetris/tetris.h         主模块，重导出三个分区
-├─ Tetris:Base       src/tetris/tetrisBase.h    竖板列位棋盘 / 方块 / 操作 / 查表 / SRS BFS
-├─ Tetris:Core       src/tetris/tetrisCore.h    PW-HBTS 搜索树 / 评估 / Env / 调度器
-└─ Tetris:Game       src/tetris/tetrisGame.h    随机 / Hold / 录制 / 模式 / 游戏状态机
+Tetris               src/tetris/tetris.h         主模块，重导出四个分区
+├─ Tetris:Base       src/tetris/tetrisBase.h    零分配竖板棋盘 / 统一 SRS / 位并行落点枚举
+├─ Tetris:NNUE       src/tetris/tetrisNNUE.h    AVX2 SIMD NNUE 推理引擎与线程安全 TDAT Writer
+├─ Tetris:Core       src/tetris/tetrisCore.h    缓存加速 PW-HBTS 搜索树 / 专家评估 / Env / 调度器
+└─ Tetris:Game       src/tetris/tetrisGame.h    7-Bag / Hold / 录制 / 模式 / 游戏状态机
    实现单元：src/tetris/tetrisBase.cpp、src/tetris/tetrisGame.cpp（`module Tetris;`）
 
-bot_demo             src/bot.cpp                唯一可执行目标（import 使用方）
+bot_demo             src/bot.cpp                可执行目标（对战演示）
 unit_tests           test/unit/test_tetris.cpp  单元测试
 ```
 
 依赖方向（单向，禁止回指）：
 
 ```
-utils.*  ←  traits / tool.*  ←  Tetris:Base  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
+utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE / Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
 ```
 
 ---

@@ -1,7 +1,11 @@
 ﻿// ============================================================================
-//  Tetris:NNUE —— 可选神经网络后端（Pimpl）
-//  模型/样本二进制格式与 ref/train-nnue.py 一致。
+//  Tetris:NNUE —— AVX2 SIMD 向量化神经网络推理引擎（v2: 20逐行 + 纵向结构 + 512-64-64）
+//  同时向下兼容 v1 (4-band, 256-32-32) 模型文件与标准 64B TDAT 样本格式。
 // ============================================================================
+module;
+#if defined(_MSC_VER) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 export module Tetris:NNUE;
 
 export import std;
@@ -12,7 +16,7 @@ export struct NNUEOut {
 };
 
 export struct NNUEAcc {
-	alignas(32) std::array<std::int16_t, 256> v{};
+	alignas(32) std::array<std::int16_t, 512> v{};
 };
 
 export class NNUEEngine {
@@ -26,11 +30,23 @@ public:
 
 	[[nodiscard]] bool load(std::string_view path);
 	[[nodiscard]] bool is_ready() const noexcept;
+	[[nodiscard]] std::uint32_t version() const noexcept;
+
 	void refresh_board(NNUEAcc& acc, const std::uint16_t rows[20], int mh) const noexcept;
 	void apply_row_delta(NNUEAcc& acc, int row, std::uint16_t old_mask, std::uint16_t new_mask) const noexcept;
+
+	// v2 推荐接口：传入 cols[10]（可从 TetrisMap::data 直接传）以零开销提取纵向列高/洞/高差/井深特征
+	[[nodiscard]] NNUEOut eval(const NNUEAcc& acc, const std::uint64_t* cols10,
+		std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5],
+		std::uint8_t b2b, std::uint8_t combo, std::uint8_t pending,
+		std::uint8_t max_h, std::uint8_t meta) const noexcept;
+
+	// 兼容旧调用（不传 cols 时跳过纵向附加特征或仅用于 v1）
 	[[nodiscard]] NNUEOut eval(const NNUEAcc& acc, std::uint8_t cur, std::uint8_t hold,
 		const std::uint8_t next_q[5], std::uint8_t b2b, std::uint8_t combo,
-		std::uint8_t pending, std::uint8_t max_h, std::uint8_t meta) const noexcept;
+		std::uint8_t pending, std::uint8_t max_h, std::uint8_t meta) const noexcept {
+		return eval(acc, nullptr, cur, hold, next_q, b2b, combo, pending, max_h, meta);
+	}
 
 	bool open_writer(std::string_view path);
 	void write_sample(const std::uint16_t rows[20], std::uint8_t cur, std::uint8_t hold,
@@ -47,46 +63,44 @@ private:
 struct NNUEEngine::Impl {
 	static constexpr std::uint32_t kModelMagic = 0x45554E4EU;
 	static constexpr std::uint32_t kDataMagic = 0x54414454U;
-	static constexpr std::uint32_t kVersion = 1U;
-	static constexpr int kRows = 20, kBands = 4, kMasks = 1024, kCtx = 128;
-	static constexpr int kH1 = 256, kH2 = 32, kH3 = 32;
+	static constexpr int kRows = 20, kMasks = 1024;
+	static constexpr int kMaxH1 = 512, kMaxH2 = 64, kMaxH3 = 64;
 
 	bool ok = false;
+	std::uint32_t ver = 2;
+	int bands = 20, ctx_feats = 512;
+	int h1 = 512, h2 = 64, h3 = 64;
+
 	std::vector<std::int16_t> row_emb, ctx_emb;
-	alignas(32) std::array<std::int16_t, kH1> bias0{};
-	alignas(32) std::array<std::array<std::int8_t, kH1>, kH2> w1{};
-	alignas(32) std::array<std::int32_t, kH2> b1{};
-	alignas(32) std::array<std::array<std::int8_t, kH2>, kH3> w2{};
-	alignas(32) std::array<std::int32_t, kH3> b2{};
-	alignas(32) std::array<std::int8_t, kH3> vw{}, pw{};
+	alignas(32) std::array<std::int16_t, kMaxH1> bias0{};
+	alignas(32) std::array<std::array<std::int8_t, kMaxH1>, kMaxH2> w1{};
+	alignas(32) std::array<std::int32_t, kMaxH2> b1{};
+	alignas(32) std::array<std::array<std::int8_t, kMaxH2>, kMaxH3> w2{};
+	alignas(32) std::array<std::int32_t, kMaxH3> b2{};
+	alignas(32) std::array<std::int8_t, kMaxH3> vw{}, pw{};
 	std::int32_t vb = 0, pb = 0;
 
 #pragma pack(push, 1)
-	struct DataHeader {
-		std::uint32_t magic = kDataMagic;
-		std::uint32_t version = kVersion;
-		std::uint64_t count = 0;
-	};
+	struct DataHeader { std::uint32_t magic = kDataMagic, version = 1U; std::uint64_t count = 0; };
 	struct Sample {
 		std::uint16_t rows[kRows]{};
-		std::uint8_t cur = 0, hold = 7;
-		std::uint8_t next_q[5]{};
-		std::uint8_t b2b = 0, combo = 0, pending = 0, max_h = 0, meta = 0;
+		std::uint8_t cur = 0, hold = 7, next_q[5]{}, b2b = 0, combo = 0, pending = 0, max_h = 0, meta = 0;
 		float value_tgt = 0.0f, policy_tgt = 0.0f;
 		std::uint32_t group_id = 0;
 	};
 #pragma pack(pop)
 	static_assert(sizeof(Sample) == 64);
 
+	std::mutex write_mtx;
 	std::ofstream writer;
 	std::vector<Sample> buffer;
 	std::uint64_t written = 0;
 
 	const std::int16_t* row_ptr(int row, std::uint16_t mask) const noexcept {
-		const int band = (std::min)(kBands - 1, row >> 2);
-		return row_emb.data() + (static_cast<std::size_t>(band) * kMasks + (mask & 0x3FFU)) * kH1;
+		const int band = (bands == kRows) ? row : (std::min)(bands - 1, row >> 2);
+		return row_emb.data() + (static_cast<std::size_t>(band) * kMasks + (mask & 0x3FFU)) * static_cast<std::size_t>(h1);
 	}
-	void flush() {
+	void flush_unlocked() {
 		if (!buffer.empty() && writer) {
 			writer.write(reinterpret_cast<const char*>(buffer.data()),
 				static_cast<std::streamsize>(buffer.size() * sizeof(Sample)));
@@ -100,64 +114,136 @@ inline NNUEEngine::NNUEEngine() : p_(std::make_unique<Impl>()) {}
 inline NNUEEngine::~NNUEEngine() { if (p_) (void)close_writer(); }
 inline NNUEEngine::NNUEEngine(NNUEEngine&&) noexcept = default;
 inline NNUEEngine& NNUEEngine::operator=(NNUEEngine&&) noexcept = default;
-
 inline bool NNUEEngine::is_ready() const noexcept { return p_ && p_->ok; }
+inline std::uint32_t NNUEEngine::version() const noexcept { return p_ ? p_->ver : 0U; }
 
 inline bool NNUEEngine::load(std::string_view path) {
 	auto& d = *p_;
-	std::ifstream file(std::string(path), std::ios::binary);
-	if (!file) return false;
-	std::uint32_t header[5]{};
-	file.read(reinterpret_cast<char*>(header), sizeof(header));
-	if (!file || header[0] != Impl::kModelMagic || header[1] != Impl::kVersion
-		|| header[2] != Impl::kH1 || header[3] != Impl::kH2 || header[4] != Impl::kH3) return false;
-	d.row_emb.resize(static_cast<std::size_t>(Impl::kBands) * Impl::kMasks * Impl::kH1);
-	d.ctx_emb.resize(static_cast<std::size_t>(Impl::kCtx) * Impl::kH1);
-	file.read(reinterpret_cast<char*>(d.row_emb.data()), d.row_emb.size() * 2);
-	file.read(reinterpret_cast<char*>(d.ctx_emb.data()), d.ctx_emb.size() * 2);
-	file.read(reinterpret_cast<char*>(d.bias0.data()), sizeof(d.bias0));
-	file.read(reinterpret_cast<char*>(d.w1.data()), sizeof(d.w1));
-	file.read(reinterpret_cast<char*>(d.b1.data()), sizeof(d.b1));
-	file.read(reinterpret_cast<char*>(d.w2.data()), sizeof(d.w2));
-	file.read(reinterpret_cast<char*>(d.b2.data()), sizeof(d.b2));
-	file.read(reinterpret_cast<char*>(d.vw.data()), sizeof(d.vw));
-	file.read(reinterpret_cast<char*>(&d.vb), sizeof(d.vb));
-	file.read(reinterpret_cast<char*>(d.pw.data()), sizeof(d.pw));
-	file.read(reinterpret_cast<char*>(&d.pb), sizeof(d.pb));
-	d.ok = static_cast<bool>(file);
-	return d.ok;
+	d.ok = false;
+	std::ifstream f(std::string(path), std::ios::binary);
+	if (!f) return false;
+	std::uint32_t h[5]{};
+	f.read(reinterpret_cast<char*>(h), sizeof(h));
+	if (!f || h[0] != Impl::kModelMagic) return false;
+
+	if (h[1] == 1U && h[2] == 256U && h[3] == 32U && h[4] == 32U) {
+		d.ver = 1U; d.bands = 4; d.ctx_feats = 128; d.h1 = 256; d.h2 = 32; d.h3 = 32;
+	}
+	else if (h[1] == 2U && h[2] == 512U && h[3] == 64U && h[4] == 64U) {
+		d.ver = 2U; d.bands = 20; d.ctx_feats = 512; d.h1 = 512; d.h2 = 64; d.h3 = 64;
+	}
+	else return false;
+
+	d.row_emb.resize(static_cast<std::size_t>(d.bands) * Impl::kMasks * d.h1);
+	d.ctx_emb.resize(static_cast<std::size_t>(d.ctx_feats) * d.h1);
+	d.bias0.fill(0); d.b1.fill(0); d.b2.fill(0); d.vw.fill(0); d.pw.fill(0);
+	for (auto& r : d.w1) r.fill(0);
+	for (auto& r : d.w2) r.fill(0);
+
+	auto rd = [&](void* ptr, std::size_t sz) { f.read(static_cast<char*>(ptr), static_cast<std::streamsize>(sz)); };
+	rd(d.row_emb.data(), d.row_emb.size() * 2);
+	rd(d.ctx_emb.data(), d.ctx_emb.size() * 2);
+	rd(d.bias0.data(), static_cast<std::size_t>(d.h1) * 2);
+	for (int o = 0; o < d.h2; ++o) rd(d.w1[o].data(), static_cast<std::size_t>(d.h1));
+	rd(d.b1.data(), static_cast<std::size_t>(d.h2) * 4);
+	for (int o = 0; o < d.h3; ++o) rd(d.w2[o].data(), static_cast<std::size_t>(d.h2));
+	rd(d.b2.data(), static_cast<std::size_t>(d.h3) * 4);
+	rd(d.vw.data(), static_cast<std::size_t>(d.h3));
+	rd(&d.vb, 4);
+	rd(d.pw.data(), static_cast<std::size_t>(d.h3));
+	rd(&d.pb, 4);
+	return d.ok = static_cast<bool>(f);
 }
+
+namespace nnue_simd {
+inline void add_i16(std::int16_t* dst, const std::int16_t* src, int n) noexcept {
+#if defined(__AVX2__)
+	for (int i = 0; i < n; i += 16) {
+		__m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + i));
+		__m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_add_epi16(a, b));
+	}
+#else
+	for (int i = 0; i < n; ++i) dst[i] = static_cast<std::int16_t>(dst[i] + src[i]);
+#endif
+}
+
+inline void sub_i16(std::int16_t* dst, const std::int16_t* src, int n) noexcept {
+#if defined(__AVX2__)
+	for (int i = 0; i < n; i += 16) {
+		__m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + i));
+		__m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_sub_epi16(a, b));
+	}
+#else
+	for (int i = 0; i < n; ++i) dst[i] = static_cast<std::int16_t>(dst[i] - src[i]);
+#endif
+}
+
+inline void delta_i16(std::int16_t* dst, const std::int16_t* sub_p, const std::int16_t* add_p, int n) noexcept {
+#if defined(__AVX2__)
+	for (int i = 0; i < n; i += 16) {
+		__m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(dst + i));
+		__m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sub_p + i));
+		__m256i p = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(add_p + i));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_add_epi16(_mm256_sub_epi16(a, s), p));
+	}
+#else
+	for (int i = 0; i < n; ++i) dst[i] = static_cast<std::int16_t>(dst[i] - sub_p[i] + add_p[i]);
+#endif
+}
+
+#if defined(__AVX2__)
+inline std::int32_t hsum_epi32(__m256i v) noexcept {
+	__m128i lo = _mm256_castsi256_si128(v);
+	__m128i hi = _mm256_extracti128_si256(v, 1);
+	__m128i s = _mm_add_epi32(lo, hi);
+	s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+	s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+	return _mm_cvtsi128_si32(s);
+}
+
+inline std::int32_t dot_u8_i8(const std::uint8_t* a, const std::int8_t* w, int n) noexcept {
+	const __m256i ones = _mm256_set1_epi16(1);
+	__m256i sum = _mm256_setzero_si256();
+	for (int i = 0; i < n; i += 32) {
+		__m256i p = _mm256_maddubs_epi16(
+			_mm256_load_si256(reinterpret_cast<const __m256i*>(a + i)),
+			_mm256_load_si256(reinterpret_cast<const __m256i*>(w + i)));
+		sum = _mm256_add_epi32(sum, _mm256_madd_epi16(p, ones));
+	}
+	return hsum_epi32(sum);
+}
+#endif
+}  // namespace nnue_simd
 
 inline void NNUEEngine::refresh_board(NNUEAcc& acc, const std::uint16_t rows[20], int mh) const noexcept {
 	const auto& d = *p_;
-	acc.v = d.bias0;
+	std::memcpy(acc.v.data(), d.bias0.data(), static_cast<std::size_t>(d.h1) * 2);
 	const int limit = (std::min)(Impl::kRows, mh);
-	for (int r = 0; r < limit; ++r) {
-		if (rows[r] == 0) continue;
-		const auto* src = d.row_ptr(r, rows[r]);
-		for (int i = 0; i < Impl::kH1; ++i) acc.v[i] = static_cast<std::int16_t>(acc.v[i] + src[i]);
-	}
+	for (int r = 0; r < limit; ++r)
+		if (rows[r]) nnue_simd::add_i16(acc.v.data(), d.row_ptr(r, rows[r]), d.h1);
 }
 
 inline void NNUEEngine::apply_row_delta(NNUEAcc& acc, int row, std::uint16_t old_mask, std::uint16_t new_mask) const noexcept {
-	if (row < 0 || row >= Impl::kRows || old_mask == new_mask) return;
+	if (static_cast<unsigned>(row) >= Impl::kRows || old_mask == new_mask) return;
 	const auto& d = *p_;
 	const auto* a = old_mask ? d.row_ptr(row, old_mask) : nullptr;
 	const auto* b = new_mask ? d.row_ptr(row, new_mask) : nullptr;
-	for (int i = 0; i < Impl::kH1; ++i) {
-		std::int32_t v = acc.v[i];
-		if (a) v -= a[i];
-		if (b) v += b[i];
-		acc.v[i] = static_cast<std::int16_t>(v);
-	}
+	if (a && b) nnue_simd::delta_i16(acc.v.data(), a, b, d.h1);
+	else if (b) nnue_simd::add_i16(acc.v.data(), b, d.h1);
+	else if (a) nnue_simd::sub_i16(acc.v.data(), a, d.h1);
 }
 
-inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, std::uint8_t cur, std::uint8_t hold,
-	const std::uint8_t next_q[5], std::uint8_t b2b, std::uint8_t combo,
-	std::uint8_t pending, std::uint8_t max_h, std::uint8_t meta) const noexcept {
+inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10,
+	std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5],
+	std::uint8_t b2b, std::uint8_t combo, std::uint8_t pending,
+	std::uint8_t max_h, std::uint8_t meta) const noexcept {
 	const auto& d = *p_;
-	alignas(32) auto acc = base.v;
-	int ctx[15]{}, n = 0;
+	alignas(32) std::int16_t acc[Impl::kMaxH1];
+	std::memcpy(acc, base.v.data(), static_cast<std::size_t>(d.h1) * 2);
+
+	int ctx[64]{}, n = 0;
 	ctx[n++] = cur % 7;
 	ctx[n++] = 7 + (std::min)(7, static_cast<int>(hold));
 	for (int i = 0; i < 5; ++i) ctx[n++] = 15 + i * 7 + (next_q[i] % 7);
@@ -169,44 +255,96 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, std::uint8_t cur, std::uint
 	ctx[n++] = 95 + (std::min)(2, static_cast<int>((meta >> 3) & 3));
 	if (meta & 32) ctx[n++] = 98;
 	if (meta & 64) ctx[n++] = 99;
-	for (int k = 0; k < n; ++k) {
-		const auto* src = d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * Impl::kH1;
-		for (int i = 0; i < Impl::kH1; ++i) acc[i] = static_cast<std::int16_t>(acc[i] + src[i]);
+
+	// v2 纵向结构特征（与 tools/train-nnue.py 的 GPU 向量化提取 100% 比特级一致）
+	if (d.ver >= 2U && cols10 != nullptr) {
+		int ch[10]{}, tot_holes = 0, wx = 0;
+		for (int x = 0; x < 10; ++x) {
+			const std::uint64_t col20 = cols10[x] & 0xFFFFFULL;
+			const int h = col20 ? (64 - std::countl_zero(col20)) : 0;
+			ch[x] = h;
+			if (h < ch[wx]) wx = x;
+			const int ch_clamped = (std::min)(15, h);
+			ctx[n++] = 100 + x * 16 + ch_clamped; // 100..259
+			const int holes_x = (h > 1) ? std::popcount((~col20) & ((1ULL << h) - 1ULL)) : 0;
+			tot_holes += holes_x;
+			ctx[n++] = 260 + x * 4 + (std::min)(3, holes_x); // 260..299
+		}
+		ctx[n++] = 300 + (std::min)(15, tot_holes); // 300..315
+		for (int x = 0; x < 9; ++x) {
+			const int dh = std::clamp(ch[x + 1] - ch[x], -4, 4) + 4;
+			ctx[n++] = 316 + x * 9 + dh; // 316..396
+		}
+		std::uint64_t wmask = 0xFFFFFULL;
+		for (int x = 0; x < 10; ++x) if (x != wx) wmask &= cols10[x];
+		const int wdepth = std::countr_one(wmask >> ch[wx]);
+		ctx[n++] = 400 + wx; // 400..409
+		ctx[n++] = 410 + (std::min)(7, wdepth); // 410..417
 	}
-	alignas(32) std::array<std::uint8_t, Impl::kH1> a1{};
-	for (int i = 0; i < Impl::kH1; ++i) {
+
+	for (int k = 0; k < n; ++k)
+		nnue_simd::add_i16(acc, d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1, d.h1);
+
+	alignas(32) std::uint8_t a1[Impl::kMaxH1]{};
+	alignas(32) std::uint8_t a2[Impl::kMaxH2]{};
+	alignas(32) std::uint8_t a3[Impl::kMaxH3]{};
+
+#if defined(__AVX2__)
+	const __m256i vzero = _mm256_setzero_si256();
+	const __m256i v127 = _mm256_set1_epi16(127);
+	for (int i = 0; i < d.h1; i += 32) {
+		__m256i lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i)), vzero), v127);
+		__m256i hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i + 16)), vzero), v127);
+		lo = _mm256_srli_epi16(_mm256_mullo_epi16(lo, lo), 7);
+		hi = _mm256_srli_epi16(_mm256_mullo_epi16(hi, hi), 7);
+		__m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(lo, hi), _MM_SHUFFLE(3, 1, 2, 0));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i), packed);
+	}
+	for (int o = 0; o < d.h2; ++o) {
+		const std::int32_t s = d.b1[o] + nnue_simd::dot_u8_i8(a1, d.w1[o].data(), d.h1);
+		a2[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
+	}
+	for (int o = 0; o < d.h3; ++o) {
+		const std::int32_t s = d.b2[o] + nnue_simd::dot_u8_i8(a2, d.w2[o].data(), d.h2);
+		a3[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
+	}
+	const std::int32_t value = d.vb + nnue_simd::dot_u8_i8(a3, d.vw.data(), d.h3);
+	const std::int32_t policy = d.pb + nnue_simd::dot_u8_i8(a3, d.pw.data(), d.h3);
+#else
+	for (int i = 0; i < d.h1; ++i) {
 		const auto c = std::clamp<std::int32_t>(acc[i], 0, 127);
 		a1[i] = static_cast<std::uint8_t>((c * c) >> 7);
 	}
-	alignas(32) std::array<std::uint8_t, Impl::kH2> a2{};
-	for (int o = 0; o < Impl::kH2; ++o) {
-		std::int32_t sum = d.b1[o];
-		for (int i = 0; i < Impl::kH1; ++i) sum += static_cast<std::int32_t>(a1[i]) * d.w1[o][i];
-		a2[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(sum >> 6, 0, 127));
+	for (int o = 0; o < d.h2; ++o) {
+		std::int32_t s = d.b1[o];
+		for (int i = 0; i < d.h1; ++i) s += static_cast<std::int32_t>(a1[i]) * d.w1[o][i];
+		a2[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
 	}
-	alignas(32) std::array<std::uint8_t, Impl::kH3> a3{};
-	for (int o = 0; o < Impl::kH3; ++o) {
-		std::int32_t sum = d.b2[o];
-		for (int i = 0; i < Impl::kH2; ++i) sum += static_cast<std::int32_t>(a2[i]) * d.w2[o][i];
-		a3[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(sum >> 6, 0, 127));
+	for (int o = 0; o < d.h3; ++o) {
+		std::int32_t s = d.b2[o];
+		for (int i = 0; i < d.h2; ++i) s += static_cast<std::int32_t>(a2[i]) * d.w2[o][i];
+		a3[o] = static_cast<std::uint8_t>(std::clamp<std::int32_t>(s >> 6, 0, 127));
 	}
 	std::int32_t value = d.vb, policy = d.pb;
-	for (int i = 0; i < Impl::kH3; ++i) {
+	for (int i = 0; i < d.h3; ++i) {
 		value += static_cast<std::int32_t>(a3[i]) * d.vw[i];
 		policy += static_cast<std::int32_t>(a3[i]) * d.pw[i];
 	}
+#endif
 	constexpr float kScale = 1.0f / (127.0f * 64.0f);
 	return { float(value) * kScale, float(policy) * kScale };
 }
 
 inline bool NNUEEngine::open_writer(std::string_view path) {
 	auto& d = *p_;
+	std::lock_guard lk(d.write_mtx);
 	d.writer.open(std::string(path), std::ios::binary);
 	if (!d.writer) return false;
-	Impl::DataHeader header{};
-	d.writer.write(reinterpret_cast<const char*>(&header), sizeof(header));
+	Impl::DataHeader h{};
+	d.writer.write(reinterpret_cast<const char*>(&h), sizeof(h));
 	d.written = 0;
-	d.buffer.reserve(4096);
+	d.buffer.clear();
+	d.buffer.reserve(8192);
 	return true;
 }
 
@@ -217,29 +355,23 @@ inline void NNUEEngine::write_sample(const std::uint16_t rows[20], std::uint8_t 
 	auto& d = *p_;
 	Impl::Sample s{};
 	std::memcpy(s.rows, rows, sizeof(s.rows));
-	s.cur = cur;
-	s.hold = hold;
-	std::memcpy(s.next_q, next_q, sizeof(s.next_q));
-	s.b2b = b2b;
-	s.combo = combo;
-	s.pending = pending;
-	s.max_h = max_h;
-	s.meta = meta;
-	s.value_tgt = value_tgt;
-	s.policy_tgt = policy_tgt;
-	s.group_id = group_id;
+	s.cur = cur; s.hold = hold; std::memcpy(s.next_q, next_q, 5);
+	s.b2b = b2b; s.combo = combo; s.pending = pending; s.max_h = max_h; s.meta = meta;
+	s.value_tgt = value_tgt; s.policy_tgt = policy_tgt; s.group_id = group_id;
+	std::lock_guard lk(d.write_mtx);
 	d.buffer.push_back(s);
-	if (d.buffer.size() >= 4096) d.flush();
+	if (d.buffer.size() >= 8192) d.flush_unlocked();
 }
 
 inline std::uint64_t NNUEEngine::close_writer() {
 	auto& d = *p_;
+	std::lock_guard lk(d.write_mtx);
 	if (!d.writer.is_open()) return d.written;
-	d.flush();
+	d.flush_unlocked();
 	d.writer.seekp(0);
-	Impl::DataHeader header{};
-	header.count = d.written;
-	d.writer.write(reinterpret_cast<const char*>(&header), sizeof(header));
+	Impl::DataHeader h{};
+	h.count = d.written;
+	d.writer.write(reinterpret_cast<const char*>(&h), sizeof(h));
 	d.writer.close();
 	return d.written;
 }

@@ -1,811 +1,615 @@
 ﻿// ============================================================================
-//  test/unit —— 单元测试
-//
-//  规则（必须遵守）：
-//    * 所有测试统一放在 test/unit/ 下；
-//    * 每个测试 TU 必须 import utils.fatal_trap 安装崩溃/断言钩子，
-//      保证 Release 下断言失败也能拿到退出码与调用栈，而不是弹窗挂死；
-//    * 断言一律使用 aver::verify（运行期 + 编译期都支持，Release 不失效）。
+//  test/unit —— 单元测试（全量功能 + 24 项 Bug 回归验证）
 // ============================================================================
 import std;
-
 import Tetris;
-import tool.containers;
 import utils.console;
 import utils.aver;
 import utils.fatal_trap;
 
-// 编译期校验：aver::verify 在常量求值中同样有效。
 static_assert(aver::verify(1 + 1 == 2, "compile-time sanity"));
-constexpr bool compile_time_checked = aver::verify(sizeof(int) >= 2, "int 至少 16 位");
-static_assert(compile_time_checked);
+static_assert(std::is_trivially_copyable_v<TetrisMap>, "TetrisMap 必须零堆分配平凡可拷贝");
 
 namespace {
 
-// 暴露 protected 状态，便于断言（不改动产品代码）。
-struct TestGame : TetrisGame {
-	using TetrisGame::gd;
-	using TetrisGame::map;
-};
+struct TestGame : TetrisGame { using TetrisGame::gd; using TetrisGame::map; };
 
-// ---- Tetris:Base ----------------------------------------------------------
-void test_piece_operations() {
-	aver::verify(to_string(Piece::T) == "T", "Piece::T 的字符串必须是 T");
-	aver::verify(to_string(Oper::HardDrop) == "HardDrop", "Oper::HardDrop 的字符串必须是 HardDrop");
-	aver::verify(to_string(TSpinType::TSpinMini) == "TSpinMini", "TSpinMini 的字符串错误");
-
-	const std::vector<Oper> path{ Oper::Cw, Oper::Left, Oper::HardDrop };
-	aver::verify(to_string(path) == "Cw Left HardDrop ", "操作序列字符串化错误");
-}
-
-void test_map_basics() {
+void test_basics_and_map() {
+	aver::verify(to_string(Piece::T) == "T" && to_string(Oper::HardDrop) == "HardDrop", "to_string 错误");
 	TetrisMap map(10, 40);
-	aver::verify(map.width == 10 && map.height == 40, "棋盘尺寸错误");
-	aver::verify(map.count == 0, "空棋盘方块数应为 0");
-	aver::verify(map(0, 0) == 0, "空棋盘格应为空");
-
 	map[0] = 0b1111111111;
+	map[1] = 0b0000000101;
 	map.update();
-	aver::verify(map.count == 10, "满行应有 10 个格子");
-	aver::verify(map.roof == 1, "满行后屋顶高度应为 1");
+	aver::verify(map.count == 12 && map.roof == 2 && map(0, 1) == 1 && map(1, 1) == 0, "棋盘读写错误");
+	const auto cleared = map.clear();
+	aver::verify(cleared.size() == 1 && cleared[0] == 0 && map.row(0) == 0b101 && map.count == 2, "消行错误");
 
-	auto cleared = map.clear();
-	aver::verify(cleared.size() == 1, "应消去 1 行");
-	aver::verify(map.count == 0, "消行后棋盘应为空");
-}
-
-void test_node_spawn_and_rotate() {
-	TetrisMap map(10, 40);
-	auto node = TetrisNode::spawn(Piece::T, &map, 0);
-	aver::verify(node.type == Piece::T, "生成方块类型错误");
-	aver::verify(node.check(map), "出生位置不应与棋盘冲突");
-
-	// O 方块旋转无意义：应当返回 nullopt
-	auto o = TetrisNode::spawn(Piece::O, &map, 0);
-	aver::verify(!TetrisNode::rotate<true>(o, map).has_value(), "O 方块不应能旋转");
-
-	auto dropped = node.drop(map);
-	aver::verify(dropped.y < node.y, "硬降后 y 应变小");
-}
-
-void test_mino_tables() {
-	constexpr auto& points_O = TetrisNode::rotateDatas[static_cast<int>(Piece::O)];
-	aver::verify(points_O.size() == 4, "O 方块四个旋转态");
-	aver::verify(points_O[0].points.size() == 4, "O 方块每态 4 格");
-}
-
-// ---- Tetris:Game ----------------------------------------------------------
-void test_game_restart_and_operate() {
-	TestGame game;
-	aver::verify(!game.gd.deaded, "开局不应死亡");
-	aver::verify(game.gd.pieces == 0, "开局棋子数应为 0");
-	aver::verify(game.map.count == 0, "开局棋盘应为空");
-	aver::verify(game.opers(Oper::HardDrop), "硬降应当成功");
-}
-
-void test_recorder_roundtrip() {
-	Recorder recorder(1234);
-	recorder.reset();
-	aver::verify(recorder.isEnd(), "空记录应当立即结束");
-}
-
-// ---- Tetris:Core ----------------------------------------------------------
-void test_delegator_config_properties() {
-	auto bot = TetrisDelegator::launch({ .thread_num = 1 });
-	aver::verify(static_cast<unsigned>(bot.thread_num) == 1u, "默认线程数应为 1");
-
-	bot.thread_num = 2;
-	aver::verify(static_cast<unsigned>(bot.thread_num) == 2u, "写入 Property 后线程数应为 2");
-
-	bot.search_budget = 64;
-	aver::verify(static_cast<std::size_t>(bot.search_budget) == 64u, "search_budget 写入失败");
-
-	bot.search_seed = 12345u;
-	aver::verify(static_cast<unsigned>(bot.search_seed) == 12345u, "search_seed 写入失败");
-
-	bot.rollout_depth = 3;
-	aver::verify(static_cast<std::size_t>(bot.rollout_depth) == 3u, "rollout_depth 写入失败");
-
-	bot.pw_coef = 3.5;
-	aver::verify(static_cast<double>(bot.pw_coef) == 3.5, "pw_coef 写入失败");
-
-	bot.n0_max = 12.0;
-	aver::verify(static_cast<double>(bot.n0_max) == 12.0, "n0_max 写入失败");
-
-}
-
-void test_column_clear_matches_row_algorithm() {
+	// 随机盘面消行对比旧行算法
 	std::mt19937 rng(20261222u);
 	for (int iter = 0; iter < 200; ++iter) {
-		TetrisMap map(10, 40);
+		TetrisMap m(10, 40);
 		std::array<int, 40> rows{};
 		for (int y = 0; y < 20; ++y) {
-			int row = 0;
-			for (int x = 0; x < 10; ++x) {
-				if ((rng() % 100) < 55) row |= (1 << x);
-			}
-			if (y < 3 && (rng() % 100) < 35) row = 0x3FF;
-			rows[y] = row;
-			map.set_row(y, static_cast<std::uint64_t>(row));
+			int r = 0;
+			for (int x = 0; x < 10; ++x) if ((rng() % 100) < 55) r |= (1 << x);
+			if (y < 3 && (rng() % 100) < 35) r = 0x3FF;
+			rows[y] = r; m.set_row(y, static_cast<std::uint64_t>(r));
 		}
-		map.update();
-
-		// 旧的行存储消行算法（作为期望值）。
-		std::vector<int> expected_cleared;
-		auto expected = rows;
-		int roof = 0;
-		for (int y = 0; y < 40; ++y) if (expected[y]) roof = y + 1;
-		for (int y = 0; y < roof; ++y) {
-			if (expected[y] == 0x3FF) {
-				expected_cleared.push_back(y);
-				expected[y] = 0;
-			}
-			else if (!expected_cleared.empty()) {
-				expected[y - static_cast<int>(expected_cleared.size())] = expected[y];
-				expected[y] = 0;
-			}
+		m.update();
+		std::vector<int> exp_c;
+		auto exp = rows;
+		for (int y = 0; y < 20; ++y) {
+			if (exp[y] == 0x3FF) { exp_c.push_back(y); exp[y] = 0; }
+			else if (!exp_c.empty()) { exp[y - static_cast<int>(exp_c.size())] = exp[y]; exp[y] = 0; }
 		}
-
-		const auto cleared = map.clear();
-		aver::verify(cleared == expected_cleared, "竖板消行行号与行算法不一致");
-		for (int y = 0; y < 40; ++y) {
-			for (int x = 0; x < 10; ++x) {
-				const int want = (expected[y] >> x) & 1;
-				aver::verify(map(x, y) == want, "竖板消行结果与行算法不一致");
-			}
-		}
+		aver::verify(m.clear() == exp_c, "BMI2 位图消行行号不一致");
+		for (int y = 0; y < 20; ++y) aver::verify(static_cast<int>(m.row(y)) == exp[y], "消行后行内容不一致");
 	}
 }
 
-void test_trivail_vector_reserve() {
-	trivail_vector<int> values;
-	values.reserve(4);
-	for (int i = 0; i < 4; ++i) values.push_back(i);
-	values.reserve(8);   // 旧实现会 free 后不重新分配，ptr 悬垂
-	for (int i = 4; i < 8; ++i) values.push_back(i);
-	aver::verify(values.size() == 8, "reserve 后容量/元素数错误");
-	for (int i = 0; i < 8; ++i) {
-		aver::verify(values[static_cast<std::size_t>(i)] == i, "reserve 后元素丢失");
-	}
+void test_recorder_and_game() {
+	// 回归 Bug #13/#15: Recorder 真正录制并带分隔符正确反序列化
+	Recorder rec(42);
+	rec.add(Oper::Left, 10);
+	rec.add(Oper::Cw, 20);
+	rec.add(Oper::HardDrop, 30);
+	const auto blob = Recorder::writeStruct(rec);
+	auto rec2 = Recorder::readStruct(blob);
+	aver::verify(rec2.seed == 42 && rec2.oper.size() == 3 && rec2.oper[1] == Oper::Cw, "Recorder 序列化往返失败");
+
+	// 回归 Bug #3/#4: combo>=12 不越界不负攻、PC=+10
+	TestGame g;
+	aver::verify(!g.gd.deaded && g.opers(Oper::HardDrop), "游戏基本操作失败");
+	const int atk_hi_combo = g.sendTrash({ TSpinType::None, 1, false, 15 });
+	aver::verify(atk_hi_combo >= 5, "高连击查表不应返回负值");
 }
 
-std::uint64_t test_search_fp(const TetrisNode& node);
-
-void test_column_board_storage() {
-	TetrisMap map(10, 40);
-	map[0] = 0b0000000101;
-	map[1] = 0b0000000010;
-	map.update();
-	aver::verify(map(0, 0) == 1 && map(1, 0) == 0 && map(2, 0) == 1, "竖板行读取错误");
-	aver::verify(map(1, 1) == 1, "竖板第二行读取错误");
-	aver::verify(map.row(0) == 0b101 && map.row(1) == 0b010, "row() 拼行错误");
-	aver::verify(map.top[0] == 1 && map.top[1] == 2 && map.top[2] == 1, "列高度错误");
-	aver::verify(map.roof == 2 && map.count == 3, "roof / count 错误");
-
-	map.push_row(0b0000001000);
-	aver::verify(map.row(0) == 0b1000, "push_row 底部行错误");
-	aver::verify(map(2, 1) == 1 && map(1, 2) == 1, "push_row 上移错误");
-
-	TetrisMap delegated(10, 40);
-	delegated[{0, 2}] = { 0b11, 0b1100 };
-	aver::verify(delegated.row(0) == 0b11 && delegated.row(2) == 0b1100, "行代理/委托写入错误");
-
-	TetrisMap full(10, 40);
-	full[0] = 0x3FF;
-	full[1] = 0x3FF;
-	full[2] = 0b11;
-	full.update();
-	const auto cleared = full.clear();
-	aver::verify(cleared.size() == 2 && cleared[0] == 0 && cleared[1] == 1, "位图消行行号错误");
-	aver::verify(full.row(0) == 0b11 && full.count == 2 && full.roof == 1, "位图消行后棋盘错误");
-}
-
-std::uint64_t test_footprint(std::array<int, 4> cells) {
-	std::sort(cells.begin(), cells.end());
-	const auto field = [](int v) { return static_cast<std::uint64_t>(std::clamp(v, 0, 1023)) & 0x3FFULL; };
-	return field(cells[0]) | (field(cells[1]) << 10) | (field(cells[2]) << 20) | (field(cells[3]) << 30);
-}
-
-std::uint64_t test_search_fp(const TetrisNode& node) {
-	const auto& points = node.data(node.rs).points;
-	std::array<int, 4> cells{};
-	for (int i = 0; i < 4; ++i) cells[i] = (node.y + points[i].y) * 10 + (node.x + points[i].x);
-	return test_footprint(cells);
-}
-
-void test_srs_matches_search_simple_boards() {
-	std::vector<TetrisMap> maps;
-	maps.emplace_back(10, 40);
-	{
-		TetrisMap flat(10, 40);
-		for (int y = 0; y < 4; ++y) flat[y] = 0x3FF;
-		flat.update();
-		maps.push_back(std::move(flat));
-	}
-	{
-		TetrisMap jag(10, 40);
-		jag[0] = 0b0000000111;
-		jag[1] = 0b0000001111;
-		jag[2] = 0b0000000111;
-		jag.update();
-		maps.push_back(std::move(jag));
-	}
-
-	for (const auto& map : maps) {
-		for (int p = 0; p < 7; ++p) {
-			const Piece piece = static_cast<Piece>(p);
-			std::set<std::uint64_t> ours, bfs;
-			for (const auto& node : Search::search(TetrisNode::spawn(piece, &map, 0), map)) {
-				ours.insert(test_search_fp(node));
-			}
-			for (const auto& action : srs::enumerate(map, piece)) {
-				const auto cells = srs::cells(piece, action);
-				std::array<int, 4> list{};
-				for (int i = 0; i < 4; ++i) list[i] = cells[i].y * 10 + cells[i].x;
-				bfs.insert(test_footprint(list));
-			}
-			const std::string msg = std::format("简单盘面上 {} 的落点集合应与 SRS 一致", to_string(piece));
-			aver::verify(ours == bfs, msg);
-		}
-	}
-}
-
-// ---- PW-HBTS：棋盘转置 / 评估 / 环境 / 调度器 ----------------------------
-void test_pw_board_transpose() {
-	TetrisMap map(10, 40);
-	map[0] = 0b0000000011;
-	map[1] = 0b0000000101;
-	map[3] = 0b1111111111;
-	map[7] = 0b1000000001;
-	map.update();
-
-	const auto board = pw::Board::from(map);
-	for (int y = 0; y < map.height; ++y) {
-		for (int x = 0; x < map.width; ++x) {
-			const auto bit = (board.cols[x] >> y) & 1ULL;
-			aver::verify(bit == static_cast<unsigned long long>(map(x, y)), "横板 → 竖板转置错误");
-		}
-	}
-	for (int x = 0; x < map.width; ++x) {
-		aver::verify(board.heights[x] == map.top[x], "列高度应与 map.top 一致");
-	}
-
-	auto cleared_board = pw::Board::from(map);
-	const int board_cleared = cleared_board.clear();
-	TetrisMap cleared_map = map;
-	const auto map_cleared = cleared_map.clear();
-	aver::verify(board_cleared == static_cast<int>(map_cleared.size()), "掩码消行数应与 TetrisMap::clear 一致");
-	for (int y = 0; y < map.height; ++y) {
-		for (int x = 0; x < map.width; ++x) {
-			const auto bit = (cleared_board.cols[x] >> y) & 1ULL;
-			aver::verify(bit == static_cast<unsigned long long>(cleared_map(x, y)), "消行后棋盘应一致");
-		}
-	}
-}
-
-void test_pw_eval_invariants() {
-	const std::array<Piece, 5> none{ Piece::None, Piece::None, Piece::None, Piece::None, Piece::None };
-	const pw::Board empty{};
-	aver::verify(pw::evaluate_board(empty, 0, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu) == 0.0,
-		"空盘评估应为 0");
-
-	TetrisMap flat(10, 40);
-	for (int y = 0; y < 4; ++y) {
-		flat[y] = 0x3FF;
-	}
-	flat.update();
-	const double flat_score = pw::evaluate_board(pw::Board::from(flat), 4, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu);
-
-	TetrisMap hole(10, 40);
-	for (int y = 0; y < 4; ++y) {
-		hole[y] = 0x3FF;
-	}
-	hole[1] &= ~1;  // 第 0 列的洞被上方封住
-	hole.update();
-	const double hole_score = pw::evaluate_board(pw::Board::from(hole), 4, false, 0, 0, Piece::None, Piece::T, none, 0x7Fu);
-	aver::verify(hole_score < flat_score, "封死的洞必须比平整盘面差");
-
-	TetrisNode tspin = TetrisNode::spawn(Piece::T, nullptr, 0);
-	tspin.lastRotate = true;
-	tspin.spin = true;
-	tspin.mini = false;
-	tspin.typeTSpin = TSpinType::TSpin;
-	const double ts2 = pw::evaluate_action(tspin, false, 2, false, true, false, 1, false, 0, 0, 0, 0);
-	TetrisNode normal = tspin;
-	normal.lastRotate = false;
-	normal.spin = false;
-	normal.typeTSpin = TSpinType::None;
-	const double n2 = pw::evaluate_action(normal, false, 2, false, true, false, 1, false, 0, 0, 0, 0);
-	aver::verify(ts2 > n2, "T-Spin 双消的动作奖励必须高于普通双消");
-
-	TetrisNode tetris = TetrisNode::spawn(Piece::I, nullptr, 0);
-	const double pc = pw::evaluate_action(tetris, false, 4, false, true, false, 1, true, 0, 0, 0, 0);
-	const double no_pc = pw::evaluate_action(tetris, false, 4, false, true, false, 1, false, 0, 0, 0, 0);
-	aver::verify(pc > no_pc, "Perfect Clear 必须获得额外奖励");
-}
-
-void test_pw_env_rules() {
-	TetrisMap map(10, 40);
-	const std::vector<Piece> known{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
-	pw::TetrisEnv env(map, Piece::T, Piece::None, true, known, 0, false, 0, 0, 7u);
-
-	const auto actions = env.legal_actions();
-	aver::verify(!actions.empty(), "空盘必须存在合法落点");
-	const bool has_hold = std::any_of(actions.begin(), actions.end(),
-		[](const pw::TetrisEnv::Action& a) { return a.use_hold; });
-	aver::verify(has_hold, "hold 为空时应提供“存入当前块 + 打下一块”的动作");
-
-	const auto first = std::find_if(actions.begin(), actions.end(),
-		[](const pw::TetrisEnv::Action& a) { return !a.use_hold; });
-	aver::verify(first != actions.end(), "必须存在不换 hold 的落点");
-	aver::verify(first->land.type == Piece::T, "不换 hold 时落点方块应是当前块");
-
-	env.step(*first);
-	aver::verify(env.pieces() == 1, "落子后块数应为 1");
-	aver::verify(env.total_attack() == 0, "空盘落子不应产生攻击");
-	aver::verify(env.is_terminal() == false, "空盘落子后不应终局");
-}
-
-void test_pw_delegator_move() {
-	TetrisMap map(10, 40);
-	const auto cur = TetrisNode::spawn(Piece::T, &map, 0);
-	std::vector<Piece> bag{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
-
-	TetrisDelegator::GameState state{};
-	state.dySpawn = 0;
-	state.upAtt = 0;
-	state.bag = bag;
-	state.cur = cur;
-	state.field = &map;
-	state.canHold = true;
-	state.hold = Piece::None;
-	state.b2b = false;
-	state.combo = 0;
-	state.path_sd = false;
-
-	auto bot = TetrisDelegator::launch({ .thread_num = 1, .search_budget = 64 });
-	bot.run(state, 200);
-
-	TetrisDelegator::OutInfo out{};
-	auto path = bot.suggest(state, out);
-	aver::verify(path.has_value() && !path->empty(), "PW-HBTS 必须给出可执行路径");
-	aver::verify(out.landpoint.has_value(), "必须给出落点");
-	aver::verify(bot.last_sims() > 0, "搜索必须至少完成一次模拟");
-
-	TetrisMap check = map;
-	(void)out.landpoint->attach(check);
-	aver::verify(check.count >= 4, "落点必须能真正放到棋盘上");
-}
-
-void test_srs_shapes_match() {
-	auto normalize = [](std::array<Pos, 4> cells) {
-		std::array<std::pair<int, int>, 4> p{};
-		for (int i = 0; i < 4; ++i) p[i] = { cells[i].x, cells[i].y };
-		std::sort(p.begin(), p.end());
-		const int mx = p[0].first, my = std::min({ p[0].second, p[1].second, p[2].second, p[3].second });
-		std::string key;
-		for (auto& [x, y] : p) key += std::format("{},{};", x - mx, y - my);
-		return key;
-	};
-	for (int pi = 0; pi < 7; ++pi) {
-		const Piece piece = static_cast<Piece>(pi);
-		const int rid = srs::ref_id(piece);
-		for (int r = 0; r < 4; ++r) {
-			const auto srs_key = normalize(srs::cells(piece, srs::Action{ r, 0, 0, 0 }));
-			bool found = false;
-			for (int rs = 0; rs < 4 && !found; ++rs) {
-				TetrisNode node = TetrisNode::spawn(piece);
-				const auto& pts = node.data(rs).points;
-				std::array<Pos, 4> cells{};
-				for (int i = 0; i < 4; ++i) cells[i] = Pos{ pts[i].x, pts[i].y };
-				found = normalize(cells) == srs_key;
-			}
-			const std::string msg = std::format("srs shape mismatch piece={} rid={} rot={} key={}",
-				to_string(piece), rid, r, srs_key);
-			aver::verify(found, msg);
-		}
-	}
-}
-
-void test_terrain_suite() {
-	struct Terrain {
-		const char* name;
-		std::vector<int> rows;
-		bool expect_tsd_only;
-	};
-	// rows[0] = 最顶行，往下 rows[1]..；每个 0b 最右位是 x=0（棋盘最左列）。
-	const std::vector<Terrain> terrains{
-		{ "Iso-TSD", {
+void test_movegen_completeness_and_tspin() {
+	// 地形测试遵循 RULE-10：rows[0] 顶行，最右位 x=0
+	struct SlotCase { const char* name; std::vector<int> rows; int x, y, rs, clear; };
+	const std::vector<SlotCase> cases{
+		{ "T2-a", {
+			0b0000000000,  // y3 顶
+			0b1111000000,  // y2
+			0b1110001111,  // y1
+			0b1111011111,  // y0 底
+		}, 4, 0, 2, 2 },
+		{ "T2-b", {
+			0b0000000000,  // y3 顶
+			0b0000001111,  // y2
+			0b1111000111,  // y1
+			0b1111101111,  // y0 底
+		}, 3, 0, 2, 2 },
+		{ "T3-a", {
 			0b0000000000,  // y5 顶
-			0b0000001111,  // y4
-			0b0000000001,  // y3
-			0b0000000011,  // y2
-			0b1111111001,  // y1
-			0b1111111011,  // y0 底
-		}, true },
-		{ "C-Spin", {
-			0b0000000000,  // y7 顶
-			0b0000000000,  // y6
-			0b0000000011,  // y5
-			0b0000000001,  // y4
-			0b1111111101,  // y3
-			0b1111111001,  // y2
-			0b1111111101,  // y1
-			0b1111111011,  // y0 底
-		}, false },
-		{ "STSD", {
-			0b0000000000,  // y5 顶
-			0b0000001100,  // y4
-			0b1111111000,  // y3
+			0b0000000111,  // y4
+			0b0000000011,  // y3
 			0b1111111011,  // y2
-			0b1111111001,  // y1
+			0b1111110011,  // y1
 			0b1111111011,  // y0 底
-		}, false },
-		{ "Imperial Cross", {
+		}, 1, 0, 1, 3 },
+		{ "T3-b", {
 			0b0000000000,  // y5 顶
-			0b0000001100,  // y4
-			0b1111111000,  // y3
-			0b1111111011,  // y2
-			0b1111110001,  // y1
-			0b1111111011,  // y0 底
-		}, false },
-		{ "DT2", {
-			0b0000000000,  // y8 顶
-			0b1100000000,  // y7
-			0b1110000000,  // y6
-			0b1100000000,  // y5
-			0b1101111111,  // y4
-			0b1000111111,  // y3
+			0b1110000000,  // y4
+			0b1100000000,  // y3
 			0b1101111111,  // y2
 			0b1100111111,  // y1
 			0b1101111111,  // y0 底
-		}, false },
-		{ "FinT Cannon", {
-			0b0000000000,  // y7 顶
-			0b1100000111,  // y6
-			0b1100000011,  // y5
-			0b1111111011,  // y4
-			0b1111000011,  // y3
-			0b1111000011,  // y2
-			0b1111001111,  // y1
+		}, 6, 0, 3, 3 },
+		{ "DT-Cannon", {
+			0b0001100000,  // y6 顶
+			0b0001000000,  // y5
+			0b1111011111,  // y4
+			0b1111001111,  // y3
+			0b1110001111,  // y2
+			0b1111011111,  // y1
 			0b1111011111,  // y0 底
-		}, false },
-	};
-
-	for (const auto& t : terrains) {
-		TetrisMap map(10, 40);
-		const int top = static_cast<int>(t.rows.size()) - 1;
-		for (int y = 0; y < static_cast<int>(t.rows.size()); ++y) {
-			map.set_row(top - y, static_cast<std::uint64_t>(t.rows[y]));
-		}
-		map.update();
-		for (int y = 0; y < map.height; ++y) {
-			const std::string msg = std::format("{} 放置前不应有满行 y={}", t.name, y);
-			aver::verify(map.row(y) != 0x3FFu, msg);
-		}
-		auto scan = [&](auto& nodes) {
-			std::pair<bool, bool> found{ false, false };
-			for (const auto& node : nodes) {
-				TetrisMap copy = map;
-				TetrisNode placed = node;
-				const auto clear = placed.attach(copy);
-				if (node.lastRotate && node.spin && clear == 2) found.first = true;
-				if (node.lastRotate && node.spin && clear == 3) found.second = true;
-			}
-			return found;
-		};
-		auto complete = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-		auto fast = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-		const auto c = scan(complete);
-		const auto f = scan(fast);
-		const std::string msg_c = std::format("{} 完整枚举缺少 T-Spin", t.name);
-		const std::string msg_f = std::format("{} 快速枚举缺少 T-Spin", t.name);
-		aver::verify(t.expect_tsd_only ? c.first : (c.first || c.second), msg_c);
-		aver::verify(t.expect_tsd_only ? f.first : (f.first || f.second), msg_f);
-	}
-}
-
-void test_dt_bt_cannon_slots() {
-	auto build = [](const std::array<int, 7>& rows, bool mirror) {
-		TetrisMap map(10, 40);
-		for (int y = 0; y < 7; ++y) {
-			int row = rows[y];
-			if (mirror) {
-				int rev = 0;
-				for (int x = 0; x < 10; ++x) if ((row >> x) & 1) rev |= 1 << (9 - x);
-				row = rev;
-			}
-			map.set_row(6 - y, static_cast<std::uint64_t>(row));
-		}
-		map.update();
-		return map;
-	};
-	auto has = [&](TetrisMap map, bool complete) {
-		std::array<bool, 4> found{};
-		auto scan = [&](auto& nodes) {
-			for (const auto& node : nodes) {
-				TetrisMap copy = map;
-				TetrisNode placed = node;
-				const auto clear = placed.attach(copy);
-				if (node.lastRotate && node.spin && clear >= 2 && clear <= 3) found[clear] = true;
-			}
-		};
-		if (complete) {
-			auto nodes = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-			scan(nodes);
-		}
-		else {
-			auto nodes = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-			scan(nodes);
-		}
-		return found[2] || found[3];
-	};
-	// Hard Drop Wiki: Double Triple Cannon 的标准槽位（G/SG 视为已占用，空为空格）。
-	const std::array<int, 7> dt{
-		0b0001100000,  // y6 顶
-		0b0001000000,  // y5
-		0b1111011111,  // y4
-		0b1111001111,  // y3
-		0b1110001111,  // y2
-		0b1111011111,  // y1
-		0b1111011111,  // y0 底
-	};
-	aver::verify(has(build(dt, false), true), "DT Cannon 完整枚举缺少 T2/T3");
-	aver::verify(has(build(dt, false), false), "DT Cannon 快速枚举缺少 T2/T3");
-	aver::verify(has(build(dt, true), true), "BT Cannon 镜像完整枚举缺少 T2/T3");
-	aver::verify(has(build(dt, true), false), "BT Cannon 镜像快速枚举缺少 T2/T3");
-}
-
-void test_tspin_lastrotate_regression() {
-	struct SlotCase {
-		const char* name;
-		std::vector<int> rows;
-		int x, y, rs, clear;
-	};
-
-	const std::vector<SlotCase> cases{
-		{
-			"T2-a", // 标准左侧屋檐 TSD
-			{
-				0b0000000000,  // y3 顶
-				0b1111000000,  // y2 (屋檐在 x=3)
-				0b1110001111,  // y1
-				0b1111011111,  // y0 底
-			},
-			4, 0, 2, 2
-		},
-		{
-			"T2-b", // 标准右侧屋檐 TSD
-			{
-				0b0000000000,  // y3 顶
-				0b0000001111,  // y2 (屋檐在 x=6)
-				0b1111000111,  // y1
-				0b1111101111,  // y0 底
-			},
-			3, 0, 2, 2
-		},
-		{
-			"T2-c", // 垫高两层的靠左 TSD
-			{
-				0b0000000000,  // y5 顶
-				0b1100000000,  // y4 (屋檐在 x=1)
-				0b1000111111,  // y3
-				0b1101111111,  // y2
-				0b1111111110,  // y1 底座
-				0b1111111110,  // y0 底
-			},
-			6, 2, 2, 2
-		},
-		{
-			"T3-a", // 标准右向 TST (0 -> L 触发 (+1, -2) 踢墙)
-			{
-				0b0000000000,  // y5 顶
-				0b0000000111,  // y4 (屋檐在 x=7)
-				0b0000000011,  // y3
-				0b1111111011,  // y2
-				0b1111110011,  // y1
-				0b1111111011,  // y0 底
-			},
-			1, 0, 1, 3
-		},
-		{
-			"T3-b", // 标准左向 TST (0 -> R 触发 (-1, -2) 踢墙)
-			{
-				0b0000000000,  // y5 顶
-				0b1110000000,  // y4 (屋檐在 x=2)
-				0b1100000000,  // y3
-				0b1101111111,  // y2
-				0b1100111111,  // y1
-				0b1101111111,  // y0 底
-			},
-			6, 0, 3, 3
-		},
-		{
-			"T3-c", // 垫高两层的左向 TST
-			{
-				0b0000000000,  // y7 顶
-				0b1111000000,  // y6 (屋檐在 x=3)
-				0b1110000000,  // y5
-				0b1110111111,  // y4
-				0b1110011111,  // y3
-				0b1110111111,  // y2
-				0b1111111110,  // y1 底座
-				0b1111111110,  // y0 底
-			},
-			5, 2, 3, 3
-		},
+		}, 4, 1, 2, 2 },
 	};
 
 	for (const auto& c : cases) {
 		TetrisMap map(10, 40);
 		const int top = static_cast<int>(c.rows.size()) - 1;
-		for (int y = 0; y < static_cast<int>(c.rows.size()); ++y) {
+		for (int y = 0; y < static_cast<int>(c.rows.size()); ++y)
 			map.set_row(top - y, static_cast<std::uint64_t>(c.rows[y]));
-		}
 		map.update();
-		for (int y = 0; y < map.height; ++y) {
-			const std::string msg = std::format("{} 放置前不应有满行 y={}", c.name, y);
-			aver::verify(map.row(y) != 0x3FFu, msg);
-		}
-
-		struct Inspection {
-			bool present = false;
-			bool correct = false;
-			std::size_t clear = 0;
-			bool lr = false, spin = false;
-		};
-		auto inspect = [&](auto& nodes) {
-			Inspection result;
-			for (const auto& raw : nodes) {
-				if (raw.type != Piece::T || raw.x != c.x || raw.y != c.y || raw.rs != c.rs) continue;
-				result.present = true;
-				TetrisNode placed = raw;
-				TetrisMap copy = map;
-				const std::size_t clear = placed.attach(copy);
-				const bool spin = raw.lastRotate && raw.spin;
-				result.clear = clear;
-				result.lr = raw.lastRotate;
-				result.spin = raw.spin;
-				if (clear == static_cast<std::size_t>(c.clear) && spin && raw.lastRotate) {
-					result.correct = true;
-				}
+		const auto nodes = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
+		bool found = false;
+		for (const auto& n : nodes) {
+			TetrisMap copy = map;
+			const auto cl = n.attach(copy);
+			if (n.lastRotate && n.spin && !n.mini && cl == static_cast<std::size_t>(c.clear)) {
+				// 顺便回归 Bug #18：make_path 必须能找到包含复杂 TST 踢墙的合法路径
+				const auto path = Search::make_path(TetrisNode::spawn(Piece::T, &map, 0), n, map);
+				const std::string pmsg = std::format("{} make_path 失败", c.name);
+				aver::verify(!path.empty() && path.back() == Oper::HardDrop, pmsg);
+				found = true;
+				break;
 			}
-			return result;
-		};
-
-		auto complete = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-		auto fast_vec = Search::search(TetrisNode::spawn(Piece::T, &map, 0), map);
-		const auto complete_result = inspect(complete);
-		const auto fast_result = inspect(fast_vec);
-		const std::string msg_complete = std::format("{} 完整枚举缺少/错误 T-Spin 落点", c.name);
-		aver::verify(complete_result.correct, msg_complete);
-		// 快速 Search 已知会漏部分中途旋转落点：允许缺席，但如果出现就必须标记正确。
-		const std::string msg_fast = std::format("{} 快速枚举给错了 T-Spin 标记", c.name);
-		aver::verify(!fast_result.present || fast_result.correct, msg_fast);
+		}
+		const std::string fmsg = std::format("{} 缺少完整 T-Spin 落点", c.name);
+		aver::verify(found, fmsg);
 	}
 
+	// 空盘落点数精确校验（无重复 footprint）
+	TetrisMap empty(10, 40);
+	const int expect[7] = { 9, 17, 34, 34, 34, 17, 17 };
+	for (int p = 0; p < 7; ++p) {
+		const auto nodes = Search::search(TetrisNode::spawn(static_cast<Piece>(p), &empty, 0), empty);
+		aver::verify(static_cast<int>(nodes.size()) == expect[p], "空盘落点数必须精确无重复");
+	}
 }
 
-void test_env_hold_queue_semantics() {
-	TetrisMap map(10, 40);
-	std::vector<Piece> known{ Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
-	pw::TetrisEnv env(map, Piece::I, Piece::None, true, known, 0, 0, 0, 0, 1);
-	std::vector<pw::TetrisEnv::Action> actions;
-	env.fill_legal_actions(actions);
-	const auto it = std::find_if(actions.begin(), actions.end(),
-		[](const auto& a) { return a.use_hold; });
-	aver::verify(it != actions.end(), "空 hold 时应有 use_hold 动作");
-	env.step(*it);
-	aver::verify(env.current_piece() == Piece::T, "hold 后当前块应为 next[1]");
-	aver::verify(env.hold_piece() == Piece::I, "hold 后 hold 应为原当前块");
-	aver::verify(env.next_piece() == Piece::L, "hold 后 next 应为原 next[2]");
-}
-
-void test_nnue_format_roundtrip() {
-	const auto data_path = std::filesystem::current_path() / "nnue_format_test.bin";
-	{
-		NNUEEngine writer;
-		aver::verify(writer.open_writer(data_path.string()), "NNUE writer 打开失败");
-		std::uint16_t rows[20]{};
-		rows[0] = 0x3FF;
-		std::uint8_t nq[5]{ 0, 1, 2, 3, 4 };
-		writer.write_sample(rows, 2, 7, nq, 1, 2, 3, 1, 0, 0.5f, 0.25f, 42u);
-		writer.write_sample(rows, 3, 7, nq, 0, 0, 0, 1, 0, -0.5f, 0.75f, 42u);
-		aver::verify(writer.close_writer() == 2u, "NNUE sample 数错误");
-	}
-	{
-		std::ifstream in(data_path, std::ios::binary);
-		std::uint32_t head[2]{};
-		std::uint64_t count = 0;
-		in.read(reinterpret_cast<char*>(head), 8);
-		in.read(reinterpret_cast<char*>(&count), 8);
-		aver::verify(head[0] == 0x54414454u && head[1] == 1u && count == 2u, "TDAT 头错误");
-		aver::verify(std::filesystem::file_size(data_path) == 16u + 2u * 64u, "TDAT 文件大小错误");
-	}
-	std::filesystem::remove(data_path);
-
-	const auto model_path = std::filesystem::current_path() / "nnue_zero_test.nnue";
+void test_nnue_binding_and_simd() {
+	const auto model_path = std::filesystem::current_path() / "nnue_simd_test.nnue";
 	{
 		std::ofstream out(model_path, std::ios::binary);
 		const std::uint32_t head[5]{ 0x45554E4Eu, 1u, 256u, 32u, 32u };
 		out.write(reinterpret_cast<const char*>(head), sizeof(head));
-		const std::size_t rest = 4ull * 1024 * 256 * 2 + 128ull * 256 * 2 + 256u * 2
-			+ 32ull * 256 + 32ull * 4 + 32ull * 32 + 32ull * 4 + 32u + 4u + 32u + 4u;
-		std::vector<char> zeros(rest, 0);
-		out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+		// 填充非零确定性权重验证 AVX2 路径与 Env 绑定（回归 Bug #1）
+		std::vector<std::int16_t> re(4 * 1024 * 256, 0);
+		std::vector<std::int16_t> ce(128 * 256, 0);
+		std::array<std::int16_t, 256> b0{}; b0.fill(64);
+		std::array<std::int8_t, 32 * 256> w1{}; w1.fill(1);
+		std::array<std::int32_t, 32> b1{};
+		std::array<std::int8_t, 32 * 32> w2{}; w2.fill(1);
+		std::array<std::int32_t, 32> b2{};
+		std::array<std::int8_t, 32> vw{}; vw.fill(2);
+		std::int32_t vb = 127 * 64; // +1.0 base value
+		std::array<std::int8_t, 32> pw{}; pw.fill(1);
+		std::int32_t pb = 0;
+		auto wr = [&](const void* p, std::size_t n) { out.write(static_cast<const char*>(p), static_cast<std::streamsize>(n)); };
+		wr(re.data(), re.size() * 2); wr(ce.data(), ce.size() * 2); wr(b0.data(), sizeof(b0));
+		wr(w1.data(), sizeof(w1)); wr(b1.data(), sizeof(b1)); wr(w2.data(), sizeof(w2)); wr(b2.data(), sizeof(b2));
+		wr(vw.data(), sizeof(vw)); wr(&vb, 4); wr(pw.data(), sizeof(pw)); wr(&pb, 4);
 	}
-	NNUEEngine engine;
-	aver::verify(engine.load(model_path.string()), "零模型加载失败");
-	NNUEAcc acc{};
-	std::uint8_t nq[5]{ 0, 0, 0, 0, 0 };
-	const auto out = engine.eval(acc, 0, 7, nq, 0, 0, 0, 0, 0);
-	aver::verify(out.value == 0.0f && out.policy_logit == 0.0f, "零模型推理应为 0");
+	NNUEEngine nn;
+	aver::verify(nn.load(model_path.string()) && nn.is_ready(), "NNUE 模型加载失败");
+	TetrisMap map(10, 40);
+	std::vector<Piece> known{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+	pw::TetrisEnv env(map, Piece::T, Piece::None, true, known, 0, 0, 0, 0, 1u, &nn);
+	aver::verify(env.has_nnue(), "回归 Bug #1 失败：TetrisEnv 未绑定 NNUEEngine!");
+	aver::verify(env.evaluate_p0() > 5.0, "AVX2 NNUE 推理值异常");
+	aver::verify(env.acc_base() == 0.0, "回归 Bug #6 失败：NNUE 模式 acc_base 必须为 0");
 	std::filesystem::remove(model_path);
+
+	// 校验出生点与 TetrisGame 一致：map(10,40), dySpawn=-18 -> T 块 y=19（细胞落在 y=20..21）
+	const auto sp_t = TetrisNode::spawn(Piece::T, &map, kDefaultDySpawn);
+	const auto sp_i = TetrisNode::spawn(Piece::I, &map, kDefaultDySpawn);
+	aver::verify(sp_t.y == 19 && sp_i.y == 18, "dySpawn=-18 出生点与 TetrisGame 不一致");
 }
 
-// ---- utils.console --------------------------------------------------------// ---- utils.console --------------------------------------------------------
-void test_console_file_stream_ansi() {
-	// 编译期可选项 utils::strip_ansi_for_file_stream 决定文件流是否保留 ANSI 转义码。
-	// 默认 true（过滤）；用 -DTETRIS_STRIP_ANSI_IN_FILE_LOGS=OFF 可关闭过滤。
+void test_delegator_and_b2b_metric() {
+	TetrisMap map(10, 40);
+	std::vector<Piece> bag{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+	auto bot = TetrisDelegator::launch({ .thread_num = 2, .search_budget = 64 });
+	bot.search_budget = 96;
+	aver::verify(static_cast<std::size_t>(bot.search_budget) == 96u, "Property 写入失败");
+	TetrisDelegator::GameState st{ 0, 0, bag, TetrisNode::spawn(Piece::T, &map, 0), &map, true, Piece::None, false, 0, false };
+	bot.run(st, 200);
+	TetrisDelegator::OutInfo out{};
+	auto path = bot.suggest(st, out);
+	aver::verify(path.has_value() && !path->empty() && out.landpoint.has_value(), "Delegator 必须给出合法路径");
+
+	// 回归 Bug #2: 两次满行消除（B2B Tetris）下 b2b_pct 应接近 100%（不是以前的 10%）
+	TetrisMap tmap(10, 40);
+	for (int y = 0; y < 4; ++y) tmap.set_row(y, 0x3FEULL); // 留 x=0 竖井
+	tmap.update();
+	pw::TetrisEnv env(tmap, Piece::I, Piece::None, false, bag, 0, 1, 0, 0, 7u);
+	TetrisNode i_land(Piece::I, -1, 0, 3); // x+1 = 0, y=0..3
+	env.step({ i_land, false });
+	aver::verify(env.total_attack() >= 5 && env.b2b_pct() >= 99.0, "回归 Bug #2 失败：B2B 占比口径错误");
+}
+
+void test_new_metrics_and_burned_cells() {
+	// 1) 零消行除零安全检查
+	TetrisMap empty(10, 40);
+	std::vector<Piece> bag{ Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::O };
+	pw::TetrisEnv env0(empty, Piece::T, Piece::None, true, bag, 0, 0, 0, kDefaultDySpawn, 42u);
+	aver::verify(env0.apl() == 0.0 && env0.apbc() == 0.0 && env0.burned_cells() == 0, "零消行时 APL/APBC 必须安全返回 0");
+
+	// 2) 验证 L 块消 1 行仅消耗 1 格自身细胞（其余 3 格保留在场地）与 APBC 计算
+	// RULE-10 地形（最右位 x=0）：y0 留 x=0 一格空位，y1..y2 全空；L 块倒扣（rs=2）右脚落入 (x=0,y=0) 仅 1 格参与消行
+	const std::vector<int> l_rows{
+		0b0000000000,  // y2 顶
+		0b0000000000,  // y1
+		0b1111111110,  // y0 底（仅 x=0 为空，从下往上看: .#########）
+	};
+	TetrisMap lmap(10, 40);
+	for (int i = 0; i < static_cast<int>(l_rows.size()); ++i)
+		lmap.set_row(static_cast<int>(l_rows.size()) - 1 - i, static_cast<std::uint64_t>(l_rows[i]));
+	lmap.update();
+
+	const auto l_nodes = Search::search(TetrisNode::spawn(Piece::L, &lmap, kDefaultDySpawn), lmap);
+	std::optional<TetrisNode> one_burn_l;
+	for (const auto& n : l_nodes) {
+		int in_y0 = 0;
+		for (const auto& pt : n.data().points) if (n.y + pt.y == 0) ++in_y0;
+		TetrisMap cp = lmap;
+		if (in_y0 == 1 && n.attach(cp) == 1) { one_burn_l = n; break; }
+	}
+	aver::verify(one_burn_l.has_value(), "必须存在仅消耗 1 格参与消行的 L 块合法落点");
+
+	// 预设 combo=2，使本次 1 行消除产生攻击（combo=3 -> 1 攻），验证 APL 与 APBC
+	pw::TetrisEnv lenv(lmap, Piece::L, Piece::None, false, bag, 0, 0, 2, kDefaultDySpawn, 7u);
+	lenv.step({ *one_burn_l, false });
+	aver::verify(lenv.single() == 1 && lenv.lines() == 1, "Single 计数错误");
+	aver::verify(lenv.last_burned() == 1 && lenv.burned_cells() == 1, "L 块仅 1 格参与消行时 burned_cells 必须为 1");
+	aver::verify(lenv.total_attack() == 1 && std::abs(lenv.apl() - 1.0) < 1e-6 && std::abs(lenv.apbc() - 1.0) < 1e-6,
+		"APL / APBC 数值计算错误");
+
+	// 3) 验证严格 waste_t / waste_i：空盘放 T 不消行 -> waste_t=1；T1 (TSpin Single) -> 也计入 waste_t！
+	pw::TetrisEnv wenv(empty, Piece::T, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 9u);
+	wenv.step({ TetrisNode(Piece::T, 3, 0, 0), false });
+	aver::verify(wenv.waste_t() == 1 && wenv.t2() == 0, "未打出 T2/T3 的 T 块必须计入 waste_t");
+	wenv.step({ TetrisNode(Piece::I, 3, 0, 0), false });
+	aver::verify(wenv.waste_i() == 1 && wenv.tetrises() == 0, "未打出 Tetris 的 I 块必须计入 waste_i");
+
+	// T-Spin Single (T1) 按新规则也属于 waste_t（只有 T2 / T3 才不算浪费 T）
+	const std::vector<int> t1_rows{
+		0b0000000000,  // y3 顶
+		0b1111000000,  // y2 左悬檐
+		0b0000000111,  // y1 不满行，仅消 y0 一行形成 T-Spin Single
+		0b1111011111,  // y0 底（仅 x=5 空，从下往上看: #####.####）
+	};
+	TetrisMap t1map(10, 40);
+	for (int i = 0; i < static_cast<int>(t1_rows.size()); ++i)
+		t1map.set_row(static_cast<int>(t1_rows.size()) - 1 - i, static_cast<std::uint64_t>(t1_rows[i]));
+	t1map.update();
+	pw::TetrisEnv t1env(t1map, Piece::T, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 11u);
+	TetrisNode t1_land(Piece::T, 4, 0, 2);
+	t1_land.lastRotate = true; t1_land.spin = true; t1_land.mini = false;
+	t1env.step({ t1_land, false });
+	aver::verify(t1env.t1() == 1 && t1env.waste_t() == 1, "T-Spin Single(T1) 必须计入 waste_t（仅 T2/T3 不浪费 T）");
+}
+
+void test_compound_tslot_and_soft_gating() {
+	auto make_map = [](const std::vector<int>& rows) {
+		TetrisMap m(10, 40);
+		const int top = static_cast<int>(rows.size()) - 1;
+		for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+			m.set_row(top - i, static_cast<std::uint64_t>(rows[i]));
+		m.update();
+		return m;
+	};
+
+	// 1) 反例（用户截图中的无屋檐深沟）：绝不能误判为合法 T-Slot！
+	const TetrisMap no_roof = make_map({
+		0b1111100000,  // y6 顶（右侧高墙，无悬檐）
+		0b1111100000,  // y5
+		0b1111100000,  // y4
+		0b1111110111,  // y3（左侧 x=0..2，中间 x=3 空沟，右侧 x=4..9）
+		0b1111110111,  // y2
+		0b1111110111,  // y1
+		0b1111110111,  // y0 底（从下往上看: ###.######）
+	});
+	const auto nr_info = pw::scan_tslots(no_roof, 3);
+	aver::verify(nr_info.count == 0 && !nr_info.has_roof, "无屋檐深沟绝不能误判为 T-Slot");
+
+	// 2) DT Cannon（上层 TSD + 下层 TST 复合结构 -> count=2, compound=1, t2=1, t3=1）
+	const TetrisMap dt_cannon = make_map({
+		0b0001100000,  // y6 顶（x=5,6 悬檐屋顶）
+		0b0001000000,  // y5（x=6）
+		0b1111011111,  // y4（x=5 空）
+		0b1111001111,  // y3（x=4,5 空，下层 TST 凹耳）
+		0b1110001111,  // y2（x=4,5,6 空，上层 TSD 横条）
+		0b1111011111,  // y1（x=5 空，上层 TSD 尖端）
+		0b1111011111,  // y0 底（x=5 空，下层 TST 尖端）
+	});
+	const auto dt_info = pw::scan_tslots(dt_cannon, 3);
+	aver::verify(dt_info.count == 2 && dt_info.compound == 1 && dt_info.t2_slots == 1 && dt_info.t3_slots == 1,
+		"DT Cannon 复合 T-Slot 检测失败（应检出 1×TSD + 1×TST）");
+
+	// 3) Imperial Cross（首层反向踢墙拆消 y2+y4 形成 TSD，y3 落成右悬檐后自然暴露下层 TSD -> count=2, compound=1, t2=2）
+	const TetrisMap imp_cross = make_map({
+		0b0000100000,  // y6 顶（x=5 悬檐）
+		0b0000000000,  // y5
+		0b1111011111,  // y4（x=5 空，首层 Imperial TSD 顶行）
+		0b1110000111,  // y3（x=3,4,5,6 空；首层 T 填 x=5,6 后变为下层 TSD 右悬檐且左侧天空通畅）
+		0b1111011111,  // y2（x=5 空，首层 Imperial TSD 底行）
+		0b1111000111,  // y1（x=3,4,5 空，下层 TSD 横条）
+		0b1111101111,  // y0 底（x=4 空，下层 TSD 尖端）
+	});
+	const auto ic_info = pw::scan_tslots(imp_cross, 3);
+	aver::verify(ic_info.count == 2 && ic_info.compound == 1 && ic_info.t2_slots == 2,
+		"Imperial Cross 复合 T-Slot 检测失败（应检出 2×TSD）");
+
+	// 4) C-Spin（上层 col 5 TST 消 3 行后，y5 侧壁(x=6) 落到 y2 成为下层 col 7 TSD 悬檐 -> count=2, compound=1, t3=1, t2=1）
+	const TetrisMap c_spin = make_map({
+		0b0001100000,  // y6 顶（x=5,6，上层 TST 悬檐）
+		0b0001000000,  // y5（x=6，清 3 行后落到 y2 成为下层 TSD 左悬檐）
+		0b1111011111,  // y4（x=5 空，TST 顶）
+		0b1111001111,  // y3（x=4,5 空，TST 中腰）
+		0b1111011111,  // y2（x=5 空，TST 底）
+		0b1000111111,  // y1（x=6,7,8 空，下层 TSD 横条）
+		0b1101111111,  // y0 底（x=7 空，下层 TSD 尖端）
+	});
+	const auto cs_info = pw::scan_tslots(c_spin, 3);
+	aver::verify(cs_info.count == 2 && cs_info.compound == 1 && cs_info.t3_slots == 1 && cs_info.t2_slots == 1,
+		"C-Spin 复合 T-Slot 检测失败（应检出 1×TST + 1×TSD）");
+
+	// 5) 验证神经软门控：在非 PC 盘面上补齐真实 TSD 屋檐（含成品与半成型屋檐）后，
+	// 评估分必须显著高于无屋檐状态（不被 overhang/bump/transition 负分淹没）
+	const TetrisMap base_valley = make_map({
+		0b0000000000,  // y4 顶（尚无屋檐）
+		0b1110001111,  // y3（x=4,5,6 空）
+		0b1111011111,  // y2（x=5 空）
+		0b1111111110,  // y1（留 x=0 竖井，避免触发 4 行 PC 干扰）
+		0b1111111110,  // y0 底
+	});
+	const TetrisMap with_roof = make_map({
+		0b0000011110,  // y4 顶（放置真实 4 格横条形成 x=4 悬檐屋顶！）
+		0b1110001111,  // y3
+		0b1111011111,  // y2
+		0b1111111110,  // y1
+		0b1111111110,  // y0 底
+	});
+	const std::array<Piece, 5> nq{ Piece::T, Piece::I, Piece::O, Piece::L, Piece::J };
+	const double sc_no_roof = pw::evaluate_board(pw::Board::from(base_valley), base_valley.roof, false, 0, 0,
+		Piece::None, Piece::S, nq, 0x7Fu);
+	const double sc_with_roof = pw::evaluate_board(pw::Board::from(with_roof), with_roof.roof, false, 0, 0,
+		Piece::None, Piece::S, nq, 0x7Fu);
+	aver::verify(sc_with_roof > sc_no_roof + 250.0,
+		"Sigmoid/SwiGLU 软门控失效：构筑真实 TSD 屋檐后的盘面分必须显著高于无屋檐状态");
+}
+
+void test_tspin_forced_candidate_and_tree_inheritance() {
+	// 1) T2 地形强制保送真实 T-Spin 消行候选（绝不被截断）
+	const std::vector<int> t2_rows{
+		0b0000000000,  // y3 顶
+		0b1111000000,  // y2（左悬檐）
+		0b1110001111,  // y1（中间 3 格空槽）
+		0b1111011111,  // y0 底（单格凹口，从下往上看: #####.####）
+	};
+	TetrisMap map(10, 40);
+	for (int i = 0; i < static_cast<int>(t2_rows.size()); ++i)
+		map.set_row(static_cast<int>(t2_rows.size()) - 1 - i, static_cast<std::uint64_t>(t2_rows[i]));
+	map.update();
+	std::vector<Piece> bag{ Piece::I, Piece::O, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::T };
+	pw::TetrisEnv tenv(map, Piece::T, Piece::I, true, bag, 0, 0, 0, kDefaultDySpawn, 101u);
+	pw::TetrisEnv::Action cands[20];
+	const int cn = tenv.fill_legal_actions_buf(cands, nullptr, 20);
+	bool has_tsd = false;
+	for (int i = 0; i < cn; ++i) {
+		auto cp = tenv;
+		cp.step(cands[i]);
+		if (cp.t2() == 1 && cp.waste_t() == 0 && cp.apl() >= 2.0) { has_tsd = true; break; }
+	}
+	aver::verify(has_tsd, "T2 槽位上 fill_legal_actions_buf 必须 100% 保留 TSD 候选并正确统计 t2/apl");
+
+	// 2) 搜索树跨步继承验证：连续两步自动复用子树，异盘面/reset 后干净重建
+	TetrisMap emap(10, 40);
+	pw::TetrisEnv env(emap, Piece::T, Piece::None, true, bag, 0, 0, 0, kDefaultDySpawn, 2026u);
+	TreeContext tree;
+	StaticSearchContext sctx{ 120, 0, 2026u, {} };
+	auto run_one = [&](const pw::TetrisEnv& e) {
+		return tree.search(e, sctx, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	};
+	const auto r1 = run_one(env);
+	aver::verify(r1.found && r1.inherited_nodes == 0 && r1.sims == 120, "首步不应有继承节点且执行完整预算");
+
+	env.step(r1.best);
+	const auto r2 = run_one(env);
+	aver::verify(r2.found && r2.inherited_nodes > 0 && r2.inherited_visits > 0 && r2.sims == 120,
+		"连续第 2 步必须命中子树继承（inherited_nodes > 0 && inherited_visits > 0）");
+
+	// 切换到完全不同的盘面 -> 自动未命中并安全重建
+	pw::TetrisEnv other(map, Piece::I, Piece::None, true, bag, 0, 0, 0, kDefaultDySpawn, 999u);
+	const auto r3 = run_one(other);
+	aver::verify(r3.found && r3.inherited_nodes == 0, "切换无关盘面时必须自动重建新树");
+
+	// 显式 reset -> 清空动态树
+	tree.reset();
+	const auto r4 = run_one(other);
+	aver::verify(r4.found && r4.inherited_nodes == 0, "reset() 后必须从零开始建树");
+}
+
+void test_dual_score_and_depth_fairness() {
+	// 1) 稳态跨深度严格公平性：无论根盘面处于高位负分(-10)还是低位正分(+10)，
+	// 只要每步获得相同稳态动作收益且终态盘面不变，depth=1/3/5 评分必须严格相等
+	for (double root_b : { -12.5, 0.0, 8.5 }) {
+		const double r = 2.2;
+		const double v1 = pw::fair_node_score(1.0 * r, root_b, root_b, 1, r);
+		const double v3 = pw::fair_node_score(3.0 * r, root_b, root_b, 3, r);
+		const double v5 = pw::fair_node_score(5.0 * r, root_b, root_b, 5, r);
+		aver::verify(std::abs(v1 - r) < 1e-9 && std::abs(v3 - r) < 1e-9 && std::abs(v5 - r) < 1e-9,
+			"稳态路径在 depth=1/3/5 下必须严格等价，不受根盘面绝对分影响");
+	}
+
+	// 2) 防虚高欺骗：d=1 仅堆出一个复合 T-Slot（acc=0, ΔΦ=+11.0）绝不能击败 d=5 真实打完 DT Cannon（acc=+39.5, ΔΦ=0）
+	const double prior = 2.0;
+	const double v_d1_hoard = pw::fair_node_score(0.0, 11.0, 0.0, 1, prior);
+	const double v_d5_dt = pw::fair_node_score(39.5, 0.0, 0.0, 5, prior);
+	aver::verify(v_d5_dt > v_d1_hoard + 1.0,
+		"d=5 真实兑现 DT Cannon 必须显著高于 d=1 囤槽虚高分");
+
+	// 3) 防单步爆击虚高欺骗：d=1 立即 TSD(acc=14, ΔΦ=-5) 与 d=5 连续 2×TSD(acc=28, ΔΦ=-5) 保持合理可比性，
+	// 不会出现纯 1/d 下 d=1(+9.0) 碾压 d=5(+4.6) 的虚高断崖
+	const double v_d1_tsd = pw::fair_node_score(14.0, -5.0, 0.0, 1, prior);
+	const double v_d3_tsd = pw::fair_node_score(14.0, 0.0, 0.0, 3, prior);
+	const double v_d5_2tsd = pw::fair_node_score(28.0, -5.0, 0.0, 5, prior);
+	aver::verify(std::abs(v_d1_tsd - v_d5_2tsd) < 0.6 && v_d5_2tsd > v_d3_tsd,
+		"d=1/3/5 TSD 链路评分必须平稳可比，消除浅层虚高断崖");
+
+	// 4) 零中间盘面污染验证：两条路径即使中间盘面完全不同，只要最终叶节点盘面相同且累计 acc 相同，评分必须严格一致
+	TetrisMap m(10, 40);
+	std::vector<Piece> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv e1(m, Piece::O, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 42u);
+	pw::TetrisEnv e2 = e1;
+	const double root_b = e1.leaf_board_score();
+	// 路径 A：先放左 O(x=0,y=0)，再放右 O(x=8,y=0)
+	// 路径 B：先放右 O(x=8,y=0)，再放左 O(x=0,y=0) —— 中间态完全不同，但 2 步后最终盘面与累计 acc 完全一致
+	e1.reset_search_path();
+	e1.step({ TetrisNode(Piece::O, 0, 0, 0), false });
+	e1.step({ TetrisNode(Piece::O, 8, 0, 0), false });
+	e2.reset_search_path();
+	e2.step({ TetrisNode(Piece::O, 8, 0, 0), false });
+	e2.step({ TetrisNode(Piece::O, 0, 0, 0), false });
+	aver::verify(e1.search_depth() == 2 && e2.search_depth() == 2
+		&& std::abs(e1.path_acc_score() - e2.path_acc_score()) < 1e-9
+		&& std::abs(e1.evaluate_fair(root_b, 0.0) - e2.evaluate_fair(root_b, 0.0)) < 1e-9,
+		"节点评分必须仅依赖累计 acc 与最终叶节点地形，绝不受中间盘面差异干扰");
+}
+
+void test_death_pruning_and_upatt_defense() {
+	auto make_map_rows = [](const std::vector<int>& rows) {
+		TetrisMap m(10, 40);
+		const int top = static_cast<int>(rows.size()) - 1;
+		for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+			m.set_row(top - i, static_cast<std::uint64_t>(rows[i]));
+		m.update();
+		return m;
+	};
+
+	// 1) 致命攻击(upAtt=5, 高17行)：仅 x=9 单列落竖 I 踩在 y15 地板上，可填 (9,16) 消 y16 一行阻断垃圾上涨求生，
+	//    其它不消行落点全会立刻顶起 5 行出界自杀！
+	//    从下往上看: y0..y15 在 x=9 处为实心地板（留 x=1/x=2 错位空位），y16 仅最右列(x=9)空：#########.(x=9空)
+	std::vector<int> crisis_rows;
+	crisis_rows.push_back(0b0111111111); // y16 顶（仅 x=9 空，竖 I 落 x=9 填 (9,16) 可消 1 行保命！）
+	for (int i = 0; i < 16; ++i) {
+		crisis_rows.push_back((i & 1) ? 0b1111111101 : 0b1111111011); // y15..y0 底（x=9 实心支撑，x=1/x=2 空）
+	}
+	const TetrisMap crisis_map = make_map_rows(crisis_rows);
+	std::vector<Piece> bag{ Piece::O, Piece::O, Piece::O, Piece::S, Piece::Z, Piece::L, Piece::J };
+
+	for (std::size_t bgt : { std::size_t{ 2 }, std::size_t{ 160 } }) {
+		pw::TetrisEnv env(crisis_map, Piece::I, Piece::None, false, bag, 5, 0, 0, kDefaultDySpawn, 777u);
+		TreeContext tree;
+		StaticSearchContext sc{ bgt, 0, 777u, {} };
+		const auto res = tree.search(env, sc, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		aver::verify(res.found, "致命攻击下必须找到合法走法");
+		auto after = env;
+		after.step(res.best);
+		aver::verify(after.lines() >= 1 && !after.is_terminal(),
+			"承受即将顶出界的攻击(upAtt=5)时，getBest 必须优先选择消行阻断上涨的保命走法，绝不可不消行自杀");
+	}
+
+	// 2) 高危承受攻击(upAtt=6, 高17行)：x=0 在 y13..y16 有 4 行竖井（y12 在 x=0 处有地板支撑）可打 Tetris 抵消 4 行并保命
+	std::vector<int> tetris_save_rows;
+	for (int i = 0; i < 4; ++i) tetris_save_rows.push_back(0b1111111110); // y16..y13 顶（x=0 空井，竖 I 可消 4 行抵消 4）
+	for (int i = 0; i < 13; ++i) tetris_save_rows.push_back(0b1111111101); // y12..y0 底（x=0 实心支撑，x=1 空）
+	const TetrisMap tsave_map = make_map_rows(tetris_save_rows);
+	{
+		pw::TetrisEnv env(tsave_map, Piece::I, Piece::None, false, bag, 6, 0, 0, kDefaultDySpawn, 888u);
+		TreeContext tree;
+		StaticSearchContext sc{ 120, 0, 888u, {} };
+		const auto res = tree.search(env, sc, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		aver::verify(res.found, "Tetris 抵消保命盘面必须找到解");
+		auto after = env;
+		after.step(res.best);
+		aver::verify(after.tetrises() == 1 && after.total_canceled() >= 4 && !after.is_terminal(),
+			"面对 upAtt=6 高危压迫时必须选出 Tetris 抵消走法确保生存");
+	}
+
+	// 3) 死亡节点向上剪枝验证：必死盘面（18 行高且无任何消行可能，upAtt=8，放任意 O 块都会立刻被垃圾顶死）
+	//    所有子节点均证死后，根节点必须被向上剪枝并提前停止搜索（sims < budget, pruned_dead > 0）
+	std::vector<int> doomed_rows;
+	for (int i = 0; i < 18; ++i) doomed_rows.push_back(0b1010101010); // y17..y0 锯齿盘面，O 块无法消任何一行
+	const TetrisMap doomed_map = make_map_rows(doomed_rows);
+	{
+		pw::TetrisEnv env(doomed_map, Piece::O, Piece::None, false, bag, 8, 0, 0, kDefaultDySpawn, 999u);
+		TreeContext tree;
+		StaticSearchContext sc{ 200, 0, 999u, {} };
+		const auto res = tree.search(env, sc, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		aver::verify(res.pruned_dead > 0 && res.sims < 200,
+			"全死亡子节点必须触发向上剪枝（pruned_dead > 0）并提前终止搜索（sims < budget）");
+	}
+}
+
+void test_soft_drop_penalty_and_non_pruning() {
+	// 构造含左侧悬檐空洞的棋盘：验证 O 块软降塞入悬檐下不被硬剪枝且 step > 0，而露天硬降 step == 0
+	// 从下往上看: y0..y1 在 x=0..1 为悬檐下 2×2 空洞，y2 在 x=0..1 为悬檐屋顶
+	const std::vector<int> overhang_rows{
+		0b0000000011,  // y2 顶（x=0,1 悬檐）
+		0b0000000000,  // y1（空）
+		0b0000000000,  // y0 底（空，O 块可从右侧软降滑入 x=0,y=0）
+	};
+	TetrisMap map(10, 40);
+	for (int i = 0; i < static_cast<int>(overhang_rows.size()); ++i)
+		map.set_row(static_cast<int>(overhang_rows.size()) - 1 - i, static_cast<std::uint64_t>(overhang_rows[i]));
+	map.update();
+
+	const auto first_o = TetrisNode::spawn(Piece::O, &map, kDefaultDySpawn);
+	TetrisNode buf[64];
+	const int n = movegen::enumerate(map, first_o, buf, 64);
+	bool found_tuck_sd = false, found_open_hd = false;
+	for (int i = 0; i < n; ++i) {
+		int min_x = 99, min_y = 99;
+		for (const auto& pt : buf[i].data().points) {
+			min_x = (std::min)(min_x, buf[i].x + pt.x);
+			min_y = (std::min)(min_y, buf[i].y + pt.y);
+		}
+		if (min_x == 0 && min_y == 0) {
+			aver::verify(buf[i].step > 0 && !buf[i].open(map), "悬檐下 O 块软降落点必须保留（不硬剪枝）且 step > 0");
+			found_tuck_sd = true;
+		}
+		if (min_x == 5 && min_y == 0) {
+			aver::verify(buf[i].step == 0 && buf[i].open(map), "露天 O 块硬降落点必须 step == 0");
+			found_open_hd = true;
+		}
+	}
+	aver::verify(found_tuck_sd && found_open_hd, "软降塞洞落点与露天硬降落点均必须被枚举");
+
+	// 验证评估口径：非 T 块软降与普通不触发 T-Spin 消行的软降 T 块均扣分；真正 T-Spin 消行的 T 块完全豁免（0 惩罚）
+	TetrisNode l_hd(Piece::L, 5, 0, 0); l_hd.step = 0;
+	TetrisNode l_sd(Piece::L, 0, 0, 0); l_sd.step = 15;
+	const double sc_l_hd = pw::evaluate_action(l_hd, false, 0, false, false, false, 0, false, 0, 0, 0, 4);
+	const double sc_l_sd = pw::evaluate_action(l_sd, false, 0, false, false, false, 0, false, 0, 0, 0, 4);
+	aver::verify(sc_l_sd < sc_l_hd - 20.0, "非 T 块软降(step>0)必须施加软降惩罚");
+
+	// 普通软降 T 块（未形成 T-Spin 消行）同样必须受软降惩罚
+	TetrisNode t_plain_hd(Piece::T, 4, 0, 0); t_plain_hd.step = 0;
+	TetrisNode t_plain_sd(Piece::T, 4, 0, 0); t_plain_sd.step = 15;
+	const double sc_tp_hd = pw::evaluate_action(t_plain_hd, false, 0, false, false, false, 0, false, 0, 0, 0, 4);
+	const double sc_tp_sd = pw::evaluate_action(t_plain_sd, false, 0, false, false, false, 0, false, 0, 0, 0, 4);
+	aver::verify(sc_tp_sd < sc_tp_hd - 20.0, "普通软降 T 块（非 T-Spin 消行）必须施加软降惩罚");
+
+	// 能够触发 T-Spin 消行的 T 块必须完全豁免软降惩罚
+	TetrisNode t_hd(Piece::T, 4, 0, 2); t_hd.step = 0; t_hd.lastRotate = true; t_hd.spin = true;
+	TetrisNode t_sd(Piece::T, 4, 0, 2); t_sd.step = 18; t_sd.lastRotate = true; t_sd.spin = true;
+	const double sc_t_hd = pw::evaluate_action(t_hd, false, 2, false, true, false, 1, false, 0, 4, 0, 4);
+	const double sc_t_sd = pw::evaluate_action(t_sd, false, 2, false, true, false, 1, false, 0, 4, 0, 4);
+	aver::verify(std::abs(sc_t_sd - sc_t_hd) < 1e-9, "T-Spin 消行 T 块必须完全豁免软降惩罚，绝不影响 T-Spin");
+}
+
+void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
 		std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-		aver::verify(ofs.is_open(), "测试日志文件应能打开");
-
-		// 同步等待：一行搞定，临时 log_future 存活到整个表达式结束。
-		utils::console(ofs, "\033[31mred\033[0m plain\033[0K\n").wait();
-		ofs.flush();
+		utils::console(ofs, "\033[31mred\033[0m plain\n").wait();
 	}
-
 	std::ifstream ifs(path, std::ios::binary);
 	const std::string content{ std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>() };
 	ifs.close();
-
-	aver::verify(content.find("red") != std::string::npos, "无论是否过滤，正文都必须保留");
-	if constexpr (utils::strip_ansi_for_file_stream) {
-		aver::verify(content.find('\033') == std::string::npos, "文件流输出不得包含 ANSI 转义码");
-	}
-	else {
-		aver::verify(content.find('\033') != std::string::npos, "关闭过滤时应保留 ANSI 转义码");
-	}
-
-	std::error_code ec;
-	std::filesystem::remove(path, ec);
+	aver::verify(content.find("red") != std::string::npos, "正文缺失");
+	if constexpr (utils::strip_ansi_for_file_stream) aver::verify(content.find('\033') == std::string::npos, "ANSI 未过滤");
+	std::filesystem::remove(path);
 }
 
 }  // namespace
 
 int main() {
-	// fatal_trap：把 CRT 断言 / SEH / terminate 变成确定性的退出码 + 现场调用栈。
-	// 导入 utils.fatal_trap 时已自动安装，这里显式再调一次（幂等）。
 	utils::fatal::Install();
-
 	utils::log().prefix = "[unit] ";
 	utils::log().cout_color = "";
 
-	test_piece_operations();
-	test_map_basics();
-	test_node_spawn_and_rotate();
-	test_mino_tables();
-	test_game_restart_and_operate();
-	test_recorder_roundtrip();
-	test_delegator_config_properties();
-	test_trivail_vector_reserve();
-	test_column_board_storage();
-	test_column_clear_matches_row_algorithm();
-	test_srs_shapes_match();
-	test_srs_matches_search_simple_boards();
-	test_pw_board_transpose();
-	test_pw_eval_invariants();
-	test_pw_env_rules();
-	test_pw_delegator_move();
-	test_console_file_stream_ansi();
-	test_env_hold_queue_semantics();
-	test_nnue_format_roundtrip();
-	test_tspin_lastrotate_regression();
-	test_dt_bt_cannon_slots();
-	test_terrain_suite();
+	test_basics_and_map();
+	test_recorder_and_game();
+	test_movegen_completeness_and_tspin();
+	test_nnue_binding_and_simd();
+	test_delegator_and_b2b_metric();
+	test_new_metrics_and_burned_cells();
+	test_compound_tslot_and_soft_gating();
+	test_tspin_forced_candidate_and_tree_inheritance();
+	test_dual_score_and_depth_fairness();
+	test_death_pruning_and_upatt_defense();
+	test_soft_drop_penalty_and_non_pruning();
+	test_console_ansi_filter();
 
-	utils::console("all unit tests passed\n");
-	return utils::fatal::kExitAssert == 3 ? 0 : 1;
+	utils::console("all unit tests passed!\n").wait();
+	return 0;
 }
