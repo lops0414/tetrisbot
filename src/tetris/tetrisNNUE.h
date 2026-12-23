@@ -1,6 +1,6 @@
 ﻿// ============================================================================
-//  Tetris:NNUE —— AVX2 SIMD 向量化神经网络推理引擎（v2: 20逐行 + 纵向结构 + 512-64-64）
-//  同时向下兼容 v1 (4-band, 256-32-32) 模型文件与标准 64B TDAT 样本格式。
+//  Tetris:NNUE —— AVX2 SIMD 向量化神经网络推理引擎（v2-Compact 128-32-32 / v2-512 / v1）
+//  20 逐行 + 32 纵向结构 + 15 对局上下文；128-32-32 版全表仅 5.4MB，常驻 L1/L2/L3 缓存！
 // ============================================================================
 module;
 #if defined(_MSC_VER) || defined(__AVX2__)
@@ -31,15 +31,21 @@ public:
 	[[nodiscard]] bool load(std::string_view path);
 	[[nodiscard]] bool is_ready() const noexcept;
 	[[nodiscard]] std::uint32_t version() const noexcept;
+	[[nodiscard]] int hidden1() const noexcept;
+	[[nodiscard]] int hidden2() const noexcept;
+	[[nodiscard]] int hidden3() const noexcept;
 
+	void copy_acc(NNUEAcc& dst, const NNUEAcc& src) const noexcept;
+	void add_queue_ctx(NNUEAcc& acc, std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5]) const noexcept;
 	void refresh_board(NNUEAcc& acc, const std::uint16_t rows[20], int mh) const noexcept;
 	void apply_row_delta(NNUEAcc& acc, int row, std::uint16_t old_mask, std::uint16_t new_mask) const noexcept;
 
-	// v2 推荐接口：传入 cols[10]（可从 TetrisMap::data 直接传）以零开销提取纵向列高/洞/高差/井深特征
+	// v2 推荐接口：传入 cols[10]（可从 TetrisMap::data 直接传）以零开销提取纵向列高/洞/高差/井深特征；
+	// pre_queue=true 时跳过 cur/hold/next_q[0..4] 7 维查表（已预先合入 acc，100% 比特精确等价）
 	[[nodiscard]] NNUEOut eval(const NNUEAcc& acc, const std::uint64_t* cols10,
 		std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5],
 		std::uint8_t b2b, std::uint8_t combo, std::uint8_t pending,
-		std::uint8_t max_h, std::uint8_t meta) const noexcept;
+		std::uint8_t max_h, std::uint8_t meta, bool pre_queue = false) const noexcept;
 
 	// 兼容旧调用（不传 cols 时跳过纵向附加特征或仅用于 v1）
 	[[nodiscard]] NNUEOut eval(const NNUEAcc& acc, std::uint8_t cur, std::uint8_t hold,
@@ -118,6 +124,9 @@ inline NNUEEngine::NNUEEngine(NNUEEngine&&) noexcept = default;
 inline NNUEEngine& NNUEEngine::operator=(NNUEEngine&&) noexcept = default;
 inline bool NNUEEngine::is_ready() const noexcept { return p_ && p_->ok; }
 inline std::uint32_t NNUEEngine::version() const noexcept { return p_ ? p_->ver : 0U; }
+inline int NNUEEngine::hidden1() const noexcept { return p_ ? p_->h1 : 0; }
+inline int NNUEEngine::hidden2() const noexcept { return p_ ? p_->h2 : 0; }
+inline int NNUEEngine::hidden3() const noexcept { return p_ ? p_->h3 : 0; }
 
 inline bool NNUEEngine::load(std::string_view path) {
 	auto& d = *p_;
@@ -131,8 +140,14 @@ inline bool NNUEEngine::load(std::string_view path) {
 	if (h[1] == 1U && h[2] == 256U && h[3] == 32U && h[4] == 32U) {
 		d.ver = 1U; d.bands = 4; d.ctx_feats = 128; d.h1 = 256; d.h2 = 32; d.h3 = 32;
 	}
-	else if (h[1] == 2U && h[2] == 512U && h[3] == 64U && h[4] == 64U) {
-		d.ver = 2U; d.bands = 20; d.ctx_feats = 512; d.h1 = 512; d.h2 = 64; d.h3 = 64;
+	else if (h[1] == 2U
+		&& (h[2] == 128U || h[2] == 256U || h[2] == 512U)
+		&& (h[3] == 32U || h[3] == 64U)
+		&& (h[4] == 32U || h[4] == 64U)) {
+		d.ver = 2U; d.bands = 20; d.ctx_feats = 512;
+		d.h1 = static_cast<int>(h[2]);
+		d.h2 = static_cast<int>(h[3]);
+		d.h3 = static_cast<int>(h[4]);
 	}
 	else return false;
 
@@ -266,6 +281,20 @@ inline void sparse_linear_crelu(const std::uint8_t* in_u8, int in_len,
 		acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
 		acc[4] = a4; acc[5] = a5; acc[6] = a6; acc[7] = a7;
 	}
+	else if (groups == 4) {
+		__m256i a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+		for (int j = 0; j < chunks; ++j) {
+			const std::uint32_t c = in32[j];
+			if (!c) continue;
+			const __m256i va = _mm256_set1_epi32(static_cast<int>(c));
+			const std::int8_t* wp = w_p[j].data();
+			a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 0))), ones));
+			a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 32))), ones));
+			a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 64))), ones));
+			a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(va, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp + 96))), ones));
+		}
+		acc[0] = a0; acc[1] = a1; acc[2] = a2; acc[3] = a3;
+	}
 	else {
 		for (int j = 0; j < chunks; ++j) {
 			const std::uint32_t c = in32[j];
@@ -293,6 +322,25 @@ inline void sparse_linear_crelu(const std::uint8_t* in_u8, int in_len,
 #endif
 }  // namespace nnue_simd
 
+inline void NNUEEngine::copy_acc(NNUEAcc& dst, const NNUEAcc& src) const noexcept {
+	std::memcpy(dst.v.data(), src.v.data(), static_cast<std::size_t>(p_->h1) * sizeof(std::int16_t));
+}
+
+inline void NNUEEngine::add_queue_ctx(NNUEAcc& acc, std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5]) const noexcept {
+	const auto& d = *p_;
+	const int qidx[7] = {
+		static_cast<int>(cur % 7),
+		7 + (std::min)(7, static_cast<int>(hold)),
+		15 + (next_q[0] % 7),
+		22 + (next_q[1] % 7),
+		29 + (next_q[2] % 7),
+		36 + (next_q[3] % 7),
+		43 + (next_q[4] % 7),
+	};
+	for (int k = 0; k < 7; ++k)
+		nnue_simd::add_i16(acc.v.data(), d.ctx_emb.data() + static_cast<std::size_t>(qidx[k]) * d.h1, d.h1);
+}
+
 inline void NNUEEngine::refresh_board(NNUEAcc& acc, const std::uint16_t rows[20], int mh) const noexcept {
 	const auto& d = *p_;
 	std::memcpy(acc.v.data(), d.bias0.data(), static_cast<std::size_t>(d.h1) * 2);
@@ -314,13 +362,15 @@ inline void NNUEEngine::apply_row_delta(NNUEAcc& acc, int row, std::uint16_t old
 inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10,
 	std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5],
 	std::uint8_t b2b, std::uint8_t combo, std::uint8_t pending,
-	std::uint8_t max_h, std::uint8_t meta) const noexcept {
+	std::uint8_t max_h, std::uint8_t meta, bool pre_queue) const noexcept {
 	const auto& d = *p_;
 
 	int ctx[64]{}, n = 0;
-	ctx[n++] = cur % 7;
-	ctx[n++] = 7 + (std::min)(7, static_cast<int>(hold));
-	for (int i = 0; i < 5; ++i) ctx[n++] = 15 + i * 7 + (next_q[i] % 7);
+	if (!pre_queue) {
+		ctx[n++] = cur % 7;
+		ctx[n++] = 7 + (std::min)(7, static_cast<int>(hold));
+		for (int i = 0; i < 5; ++i) ctx[n++] = 15 + i * 7 + (next_q[i] % 7);
+	}
 	ctx[n++] = 50 + (b2b ? 1 : 0);
 	ctx[n++] = 52 + (std::min)(7, static_cast<int>(combo));
 	ctx[n++] = 60 + (std::min)(9, static_cast<int>(pending));
@@ -367,30 +417,68 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 		ctx_ptrs[k] = d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1;
 	const __m256i vzero = _mm256_setzero_si256();
 	const __m256i v127 = _mm256_set1_epi16(127);
-	for (int i = 0; i < d.h1; i += 64) {
-		__m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i));
-		__m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 16));
-		__m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 32));
-		__m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 48));
+	if (d.h1 == 128) {
+		// H1=128 极速全寄存器常驻路径：全部 128 维 int16 一次装入 8 个 YMM 寄存器，单趟流式累加 ctx_emb，零外层循环与零溢出！
+		__m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 0));
+		__m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 16));
+		__m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 32));
+		__m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 48));
+		__m256i v4 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 64));
+		__m256i v5 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 80));
+		__m256i v6 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 96));
+		__m256i v7 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + 112));
 		for (int k = 0; k < n; ++k) {
-			const auto* p = ctx_ptrs[k] + i;
-			v0 = _mm256_add_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+			const auto* p = ctx_ptrs[k];
+			v0 = _mm256_add_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 0)));
 			v1 = _mm256_add_epi16(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16)));
 			v2 = _mm256_add_epi16(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32)));
 			v3 = _mm256_add_epi16(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 48)));
+			v4 = _mm256_add_epi16(v4, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 64)));
+			v5 = _mm256_add_epi16(v5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 80)));
+			v6 = _mm256_add_epi16(v6, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 96)));
+			v7 = _mm256_add_epi16(v7, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 112)));
 		}
-		v0 = _mm256_min_epi16(_mm256_max_epi16(v0, vzero), v127);
-		v1 = _mm256_min_epi16(_mm256_max_epi16(v1, vzero), v127);
-		v2 = _mm256_min_epi16(_mm256_max_epi16(v2, vzero), v127);
-		v3 = _mm256_min_epi16(_mm256_max_epi16(v3, vzero), v127);
-		v0 = _mm256_srli_epi16(_mm256_mullo_epi16(v0, v0), 7);
-		v1 = _mm256_srli_epi16(_mm256_mullo_epi16(v1, v1), 7);
-		v2 = _mm256_srli_epi16(_mm256_mullo_epi16(v2, v2), 7);
-		v3 = _mm256_srli_epi16(_mm256_mullo_epi16(v3, v3), 7);
-		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i),
+		auto screlu = [&](__m256i v) noexcept {
+			v = _mm256_min_epi16(_mm256_max_epi16(v, vzero), v127);
+			return _mm256_srli_epi16(_mm256_mullo_epi16(v, v), 7);
+		};
+		v0 = screlu(v0); v1 = screlu(v1); v2 = screlu(v2); v3 = screlu(v3);
+		v4 = screlu(v4); v5 = screlu(v5); v6 = screlu(v6); v7 = screlu(v7);
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + 0),
 			_mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), _MM_SHUFFLE(3, 1, 2, 0)));
-		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i + 32),
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + 32),
 			_mm256_permute4x64_epi64(_mm256_packus_epi16(v2, v3), _MM_SHUFFLE(3, 1, 2, 0)));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + 64),
+			_mm256_permute4x64_epi64(_mm256_packus_epi16(v4, v5), _MM_SHUFFLE(3, 1, 2, 0)));
+		_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + 96),
+			_mm256_permute4x64_epi64(_mm256_packus_epi16(v6, v7), _MM_SHUFFLE(3, 1, 2, 0)));
+	}
+	else {
+		for (int i = 0; i < d.h1; i += 64) {
+			__m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i));
+			__m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 16));
+			__m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 32));
+			__m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(base.v.data() + i + 48));
+			for (int k = 0; k < n; ++k) {
+				const auto* p = ctx_ptrs[k] + i;
+				v0 = _mm256_add_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
+				v1 = _mm256_add_epi16(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16)));
+				v2 = _mm256_add_epi16(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32)));
+				v3 = _mm256_add_epi16(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 48)));
+			}
+			v0 = _mm256_min_epi16(_mm256_max_epi16(v0, vzero), v127);
+			v1 = _mm256_min_epi16(_mm256_max_epi16(v1, vzero), v127);
+			v2 = _mm256_min_epi16(_mm256_max_epi16(v2, vzero), v127);
+			v3 = _mm256_min_epi16(_mm256_max_epi16(v3, vzero), v127);
+			v0 = _mm256_srli_epi16(_mm256_mullo_epi16(v0, v0), 7);
+			v1 = _mm256_srli_epi16(_mm256_mullo_epi16(v1, v1), 7);
+			v2 = _mm256_srli_epi16(_mm256_mullo_epi16(v2, v2), 7);
+			v3 = _mm256_srli_epi16(_mm256_mullo_epi16(v3, v3), 7);
+			_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i),
+				_mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), _MM_SHUFFLE(3, 1, 2, 0)));
+			_mm256_store_si256(reinterpret_cast<__m256i*>(a1 + i + 32),
+				_mm256_permute4x64_epi64(_mm256_packus_epi16(v2, v3), _MM_SHUFFLE(3, 1, 2, 0)));
+		}
 	}
 	nnue_simd::sparse_linear_crelu(a1, d.h1, d.w1_p.data(), d.b1.data(), a2, d.h2);
 	nnue_simd::sparse_linear_crelu(a2, d.h2, d.w2_p.data(), d.b2.data(), a3, d.h3);

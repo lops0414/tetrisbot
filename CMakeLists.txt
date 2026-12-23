@@ -33,6 +33,25 @@ function(enable_perf_flags target)
     endif()
 endfunction()
 
+# 32 位 Win32 构建模式：构建 MisaMino 32 位桥接 DLL + 32 位无头对抗 Worker（托管 zzz_toj_v08.dll 等）
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(misamino_bridge_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/misamino_bridge_x86.cpp")
+    add_library(tetris_ai_x86 SHARED ${misamino_bridge_sources})
+    set_target_properties(tetris_ai_x86 PROPERTIES OUTPUT_NAME "tetris_ai")
+    target_compile_features(tetris_ai_x86 PRIVATE cxx_std_23)
+    enable_project_warnings(tetris_ai_x86)
+    enable_perf_flags(tetris_ai_x86)
+    source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} misamino_bridge_sources)
+
+    set(zzz_worker_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/zzz_worker_x86.cpp")
+    add_executable(zzz_worker_x86 ${zzz_worker_sources})
+    target_compile_features(zzz_worker_x86 PRIVATE cxx_std_23)
+    enable_project_warnings(zzz_worker_x86)
+    enable_perf_flags(zzz_worker_x86)
+    source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} zzz_worker_sources)
+    return()
+endif()
+
 # 1) deps/cluster-utils（只读依赖，不改动）
 include(${CLUSTER_UTILS_DIR}/src/utils.cmake)
 
@@ -102,7 +121,7 @@ enable_project_warnings(tetris_modules)
 enable_perf_flags(tetris_modules)
 source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} tetris_all_sources)
 
-# 4) bot_demo
+# 4) bot_demo & MisaMino AI 插件（x64 直连 DLL + x64 常驻引擎服务）
 set(bot_demo_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/bot.cpp")
 add_executable(bot_demo ${bot_demo_sources})
 target_compile_features(bot_demo PRIVATE cxx_std_23)
@@ -110,6 +129,22 @@ target_link_libraries(bot_demo PRIVATE tetris_modules)
 enable_project_warnings(bot_demo)
 enable_perf_flags(bot_demo)
 source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} bot_demo_sources)
+
+set(tetris_ai_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/dllmain.cpp")
+add_library(tetris_ai SHARED ${tetris_ai_sources})
+target_compile_features(tetris_ai PRIVATE cxx_std_23)
+target_link_libraries(tetris_ai PRIVATE tetris_modules)
+enable_project_warnings(tetris_ai)
+enable_perf_flags(tetris_ai)
+source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} tetris_ai_sources)
+
+set(misamino_server_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/misamino_server.cpp")
+add_executable(tetris_ai_server ${misamino_server_sources})
+target_compile_features(tetris_ai_server PRIVATE cxx_std_23)
+target_link_libraries(tetris_ai_server PRIVATE tetris_modules)
+enable_project_warnings(tetris_ai_server)
+enable_perf_flags(tetris_ai_server)
+source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} misamino_server_sources)
 
 # 5) test/exp
 option(TETRIS_BUILD_EXPERIMENTS "Build diagnostic experiment harness under test/exp" ON)

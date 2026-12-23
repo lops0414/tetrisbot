@@ -15,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BOT_EXE = ROOT / "bin" / "Release" / "bot_experiment.exe"
+ZZZ_WORKER = ROOT / "bin-x86" / "Release" / "zzz_worker_x86.exe"
+ZZZ_DLL = ROOT / "misamino_fix" / "zzz_toj_v08.dll"
 HTML_PATH = Path(__file__).with_name("dashboard.html")
 BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 GPU_STATE = {"util": None, "mem_used": None, "mem_total": None, "power": None, "temp": None}
@@ -70,11 +72,19 @@ class ContinuousBattlefield:
             seed += 17
             self.game_seq += 1
             game_file = self.run_dir / f".demo_{os.getpid()}_{self.game_seq}.jsonl"
-            cmd = [
-                str(BOT_EXE), "--eval-games", "1", "--pieces", "300",
-                "--eval-budget", "180", "--live-out", str(game_file),
-                "--seed", str(seed), "--threads", "1",
-            ]
+            if ZZZ_WORKER.exists() and ZZZ_DLL.exists():
+                cmd = [
+                    str(BOT_EXE), "--mode", "zzz-eval", "--eval-games", "1", "--pieces", "300",
+                    "--eval-budget", "220", "--zzz-level", "8",
+                    "--zzz-worker", str(ZZZ_WORKER), "--zzz-dll", str(ZZZ_DLL),
+                    "--live-out", str(game_file), "--seed", str(seed), "--threads", "1",
+                ]
+            else:
+                cmd = [
+                    str(BOT_EXE), "--eval-games", "1", "--pieces", "300",
+                    "--eval-budget", "180", "--live-out", str(game_file),
+                    "--seed", str(seed), "--threads", "1",
+                ]
             if model_path is not None:
                 cmd += ["--nnue", str(model_path)]
             try:
@@ -239,10 +249,15 @@ def build_state(run_dir: Path, live_path: Path, targets_path: Path):
     rounds = load_rounds(run_dir)
     latest = rounds[-1] if rounds else {}
     live_frame = BATTLEFIELD.get_frame() if BATTLEFIELD is not None else last_jsonl(live_path)
+    evo = read_json(run_dir / "evolution_state.json")
     return {
         "round": latest.get("round"),
         "pass": latest.get("pass"),
-        "eval_mode": latest.get("eval_mode"),
+        "eval_mode": latest.get("eval_mode") or (evo.get("arena_mode") == "zzz" and "zzz_arena" or None),
+        "stage": latest.get("stage") or (evo.get("stage") if evo else None),
+        "generation": latest.get("generation") if latest.get("generation") is not None else (evo.get("generation") if evo else 0),
+        "elo": latest.get("elo") if latest.get("elo") is not None else (evo.get("elo") if evo else None),
+        "evolution": evo,
         "metrics": latest.get("metrics", {}),
         "sprint": latest.get("sprint"),
         "combat": latest.get("combat"),

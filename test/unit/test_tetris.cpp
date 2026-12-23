@@ -424,13 +424,15 @@ void test_dual_score_and_depth_fairness() {
 	aver::verify(v_d5_dt > v_d1_hoard + 1.0,
 		"d=5 真实兑现 DT Cannon 必须显著高于 d=1 囤槽虚高分");
 
-	// 3) 防单步爆击虚高欺骗：d=1 立即 TSD(acc=14, ΔΦ=-5) 与 d=5 连续 2×TSD(acc=28, ΔΦ=-5) 保持合理可比性，
-	// 不会出现纯 1/d 下 d=1(+9.0) 碾压 d=5(+4.6) 的虚高断崖
+	// 3) 深层多连单调性 + 杜绝造洞稀释：d=5 连续 2×TSD 严格高于 d=3 / d=1 单发 TSD，
+	//    且 d=1 造洞(-10) 绝不会因深度增加到 d=5 而被 1/d 稀释美化
 	const double v_d1_tsd = pw::fair_node_score(14.0, -5.0, 0.0, 1, prior);
 	const double v_d3_tsd = pw::fair_node_score(14.0, 0.0, 0.0, 3, prior);
 	const double v_d5_2tsd = pw::fair_node_score(28.0, -5.0, 0.0, 5, prior);
-	aver::verify(std::abs(v_d1_tsd - v_d5_2tsd) < 0.6 && v_d5_2tsd > v_d3_tsd,
-		"d=1/3/5 TSD 链路评分必须平稳可比，消除浅层虚高断崖");
+	const double v_d1_hole = pw::fair_node_score(0.0, -10.0, 0.0, 1, prior);
+	const double v_d5_hole = pw::fair_node_score(0.0, -10.0, 0.0, 5, prior);
+	aver::verify(v_d5_2tsd > v_d3_tsd && v_d5_2tsd > v_d1_tsd && v_d5_hole <= v_d1_hole,
+		"Bellman 相对价值评分必须保持深层多连单调优势且绝不稀释浅层造洞失误");
 
 	// 4) 零中间盘面污染验证：两条路径即使中间盘面完全不同，只要最终叶节点盘面相同且累计 acc 相同，评分必须严格一致
 	TetrisMap m(10, 40);

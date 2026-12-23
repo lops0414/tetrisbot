@@ -169,6 +169,12 @@ Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
   不直接改 `ref/`。
 * 本规则优先级高于“顺手格式化/修复”。
 
+## RULE-12 必须保持纯 PW-HBTS 搜索架构（根基不可动摇）
+
+* 本项目的核心搜索架构**永远是纯 `PW-HBTS`（Progressive Widening Hierarchical Bayesian Thompson Sampling，即 `TreeContext` + `DynamicTree` + 贝叶斯汤普森采样 + 渐进加宽 + 搜索树继承 + AVX2 稀疏 NNUE）**，这是不可动摇的根基。
+* **严禁**引入、替换或绕道使用 Beam Search（束搜索）、Alpha-Beta、Minimax 或其它非 `PW-HBTS` 搜索引擎；无论是 MisaMino 实战服务、DLL 插件、训练数据采样、量化评估还是 1v1 对抗擂台赛，所有决策都必须 100% 经由 `PW-HBTS` 完成。
+* 所有算力与棋力突破必须立足于 `PW-HBTS` 自身演进：树结构与缓存加速、贝叶斯采样与 Bellman-Thompson 回传、视界求解、跨步树继承、NNUE 价值/策略表征学习，以及对抗课程与 AlphaZero 自我博弈螺旋进化。
+
 ## 构建
 
 ```powershell

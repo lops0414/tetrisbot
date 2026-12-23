@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 NNUE_MAGIC, TDAT_MAGIC, VERSION = 0x45554E4E, 0x54414454, 2
 ROWS, ROW_MASKS, CTX_FEATS = 20, 1024, 512
-H1, H2, H3 = 512, 64, 64
+H1, H2, H3 = 128, 32, 32
 
 SAMPLE_DTYPE = np.dtype([
     ("rows", "<u2", (20,)), ("cur", "u1"), ("hold", "u1"), ("next_q", "u1", (5,)),
@@ -66,18 +66,19 @@ def ste_quant(x: torch.Tensor, scale: float, lo: float, hi: float) -> torch.Tens
 
 
 class TetrisNNUEv2(nn.Module):
-    def __init__(self, dropout: float = 0.10):
+    def __init__(self, dropout: float = 0.10, h1: int = H1, h2: int = H2, h3: int = H3):
         super().__init__()
+        self.h1, self.h2, self.h3 = h1, h2, h3
         self.register_buffer("mask_basis", MASK_BASIS)  # (1024, 57)
         # 20 exact row bands -> completely resolves vertical row order!
-        self.row_proj = nn.Parameter(torch.randn(ROWS, MASK_BASIS.shape[1], H1) * 0.025)
-        self.row_res = nn.Parameter(torch.zeros(ROWS, ROW_MASKS, H1))
-        self.ctx_emb = nn.Embedding(CTX_FEATS + 1, H1, padding_idx=CTX_FEATS)
-        self.bias0 = nn.Parameter(torch.zeros(H1))
-        self.fc1 = nn.Linear(H1, H2)
-        self.fc2 = nn.Linear(H2, H3)
-        self.val_head = nn.Linear(H3, 1)
-        self.pol_head = nn.Linear(H3, 1)
+        self.row_proj = nn.Parameter(torch.randn(ROWS, MASK_BASIS.shape[1], h1) * 0.025)
+        self.row_res = nn.Parameter(torch.zeros(ROWS, ROW_MASKS, h1))
+        self.ctx_emb = nn.Embedding(CTX_FEATS + 1, h1, padding_idx=CTX_FEATS)
+        self.bias0 = nn.Parameter(torch.zeros(h1))
+        self.fc1 = nn.Linear(h1, h2)
+        self.fc2 = nn.Linear(h2, h3)
+        self.val_head = nn.Linear(h3, 1)
+        self.pol_head = nn.Linear(h3, 1)
         self.drop1 = nn.Dropout(dropout)
         self.drop2 = nn.Dropout(dropout)
         self._init_weights()
@@ -95,7 +96,7 @@ class TetrisNNUEv2(nn.Module):
         tbl = base + self.row_res
         zero_mask = torch.ones((1, ROW_MASKS, 1), device=tbl.device, dtype=tbl.dtype)
         zero_mask[:, 0, :] = 0.0
-        return torch.clamp(tbl * zero_mask, -1.95, 1.95).reshape(ROWS * ROW_MASKS, H1)
+        return torch.clamp(tbl * zero_mask, -1.95, 1.95).reshape(ROWS * ROW_MASKS, self.h1)
 
     @torch.no_grad()
     def clamp_quant_weights(self):
@@ -293,13 +294,13 @@ def export_nnue_v2(model: TetrisNNUEv2, out_path: str):
     pol_w, pol_b = ql(m.pol_head)
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "wb") as f:
-        f.write(struct.pack("<IIIII", NNUE_MAGIC, VERSION, H1, H2, H3))
+        f.write(struct.pack("<IIIII", NNUE_MAGIC, VERSION, m.h1, m.h2, m.h3))
         for arr in (row_q, ctx_q, b0_q, fc1_w, fc1_b, fc2_w, fc2_b, val_w, val_b, pol_w, pol_b):
             f.write(arr.tobytes())
     os.replace(tmp_path, out_path)
     pt_path = os.path.splitext(out_path)[0] + ".pt"
     torch.save(m.state_dict(), pt_path)
-    print(f"[Export] NNUE v2 -> {out_path} ({os.path.getsize(out_path)/1024/1024:.2f} MB) | {pt_path}", flush=True)
+    print(f"[Export] NNUE v2 ({m.h1}-{m.h2}-{m.h3}) -> {out_path} ({os.path.getsize(out_path)/1024/1024:.2f} MB) | {pt_path}", flush=True)
 
 
 def main():
@@ -314,7 +315,10 @@ def main():
     ap.add_argument("--max-k", type=int, default=16)
     ap.add_argument("--max-groups", type=int, default=360000)
     ap.add_argument("--lr", type=float, default=3.0e-3)
-    ap.add_argument("--dropout", type=float, default=0.12)
+    ap.add_argument("--h1", type=int, default=H1, choices=[128, 256, 512])
+    ap.add_argument("--h2", type=int, default=H2, choices=[32, 64])
+    ap.add_argument("--h3", type=int, default=H3, choices=[32, 64])
+    ap.add_argument("--dropout", type=float, default=0.10)
     ap.add_argument("--patience", type=int, default=6)
     ap.add_argument("--min-epochs", type=int, default=10)
     ap.add_argument("--escape-mode", choices=["none", "perturb", "fresh"], default="none")
@@ -355,7 +359,7 @@ def main():
     col_idx10 = torch.arange(10, device=device, dtype=torch.long).view(1, 10)
     diff_off9 = (316 + torch.arange(9, device=device, dtype=torch.long) * 9).view(1, 9)
 
-    model = TetrisNNUEv2(dropout=args.dropout).to(device)
+    model = TetrisNNUEv2(dropout=args.dropout, h1=args.h1, h2=args.h2, h3=args.h3).to(device)
     loaded = False
     if args.escape_mode != "fresh" and args.resume and os.path.exists(args.resume):
         try:

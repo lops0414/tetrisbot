@@ -341,6 +341,8 @@ tbody tr:hover { background: var(--bg-muted); }
     </div>
     <div class="toolbar">
       <span id="connBadge" class="badge"><span id="connDot" class="dot"></span><span id="connText">Stream</span></span>
+      <span id="stageBadge" class="badge info" style="display:none">-</span>
+      <span id="eloBadge" class="badge muted mono" style="display:none">Elo -</span>
       <span class="badge muted mono">R<span id="roundNo">-</span></span>
       <span id="phaseBadge" class="badge muted">IDLE</span>
       <span id="passBadge" class="badge muted">-</span>
@@ -441,17 +443,15 @@ tbody tr:hover { background: var(--bg-muted); }
       </div>
       <div class="tabs-shell">
         <div class="tabs scroll-fade" id="chartTabs" data-fade="none">
-          <button class="tab active" data-key="app">Sprint APP</button>
-          <button class="tab" data-key="combat_app">Combat APP</button>
+          <button class="tab active" data-key="surv_pcs">Surv Pcs</button>
+          <button class="tab" data-key="wr_pct">Win% ZZZ</button>
+          <button class="tab" data-key="elo">Elo</button>
+          <button class="tab" data-key="app">APP</button>
           <button class="tab" data-key="apl">APL</button>
-          <button class="tab" data-key="apbc">APBC</button>
           <button class="tab" data-key="b2b_pct">B2B%</button>
           <button class="tab" data-key="t2_100">T2/100</button>
           <button class="tab" data-key="t3_100">T3/100</button>
-          <button class="tab" data-key="ctslot">C-TSlot</button>
-          <button class="tab" data-key="pc">PC</button>
-          <button class="tab" data-key="wt">Waste T</button>
-          <button class="tab" data-key="survival">Survival</button>
+          <button class="tab" data-key="cancel">Cancel</button>
           <button class="tab" data-key="holes">Holes</button>
         </div>
       </div>
@@ -460,9 +460,8 @@ tbody tr:hover { background: var(--bg-muted); }
     <div class="table-wrap scroll-fade" id="tableWrap" data-fade="none">
       <table>
         <thead>
-          <tr>
-            <th>Round</th><th>Gate</th><th>S-APP</th><th>C-APP</th><th>APL</th><th>APBC</th><th>B2B%</th><th>T2/100</th>
-            <th>T3/100</th><th>C-TS</th><th>PC</th><th>1L/2L/3L/4L</th><th>T0/T1/T2/T3</th><th>W-T / W-I</th><th>Holes</th><th>Surv</th>
+          <tr id="roundsHead">
+            <th>Round</th><th>Stage</th><th>Surv</th><th>P25</th><th>Win% ZZZ</th><th>Elo</th><th>APP</th><th>Opp APP</th><th>APL</th><th>B2B%</th><th>T2/100</th><th>T3/100</th><th>Cancel</th><th>Holes</th>
           </tr>
         </thead>
         <tbody id="roundsBody"></tbody>
@@ -525,11 +524,46 @@ tbody tr:hover { background: var(--bg-muted); }
       ],
     },
   ];
+  const ZZZ_GATE_GROUPS = [
+    {
+      id: 'survival',
+      title: '阶段 1 · 抗压生存 (Survival)',
+      items: [
+        ['surv_pcs', 'Avg Surv Pcs', '>=', 1, 185],
+        ['p25_pcs', 'P25 Surv Pcs', '>=', 1, 115],
+        ['cancel', 'Cancel Rate', '>=', 2, 0.30],
+        ['holes', 'Avg Holes', '<=', 2, 3.8],
+      ],
+    },
+    {
+      id: 'boss',
+      title: '阶段 2 · 击败 ZZZ TOJ v0.8 (L8)',
+      items: [
+        ['wr_pct', 'Win Rate %', '>=', 1, 60.0],
+        ['app', 'APP vs ZZZ', '>=', 3, 0.95],
+        ['apl', 'APL Efficiency', '>=', 2, 1.35],
+        ['b2b_pct', 'B2B %', '>=', 1, 55.0],
+        ['t2_100', 'T2 / 100', '>=', 2, 5.5],
+        ['t3_100', 'T3 / 100', '>=', 2, 1.0],
+      ],
+    },
+    {
+      id: 'spiral',
+      title: '阶段 3 · AlphaZero 自我螺旋飞升',
+      items: [
+        ['wr_champ_pct', 'vs Champ WR%', '>=', 1, 55.0],
+        ['elo', 'Estimated Elo', '>=', 0, 2070],
+      ],
+    },
+  ];
+  const ZZZ_CHART_TARGETS = {
+    surv_pcs: 185, wr_pct: 60, elo: 2000, app: 0.95, apl: 1.35, b2b_pct: 55, t2_100: 5.5, t3_100: 1.0, cancel: 0.30, holes: 3.8,
+  };
   const TOTAL_GATES = GATE_GROUPS.reduce((n, g) => n + g.items.length, 0);
 
   const $ = id => document.getElementById(id);
   let state = null;
-  let chartKey = 'app';
+  let chartKey = 'surv_pcs';
 
   // Theme Toggle
   const SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -670,13 +704,17 @@ tbody tr:hover { background: var(--bg-muted); }
       wrap.innerHTML = '<div style="height:100%;display:grid;place-items:center;color:var(--fg-muted);font-size:12px">暂无历史轮次数据</div>';
       return;
     }
-    const vals = rounds.map(r => {
+    const zzzRounds = rounds.filter(r => r.eval_mode === 'zzz_arena');
+    const plotRounds = zzzRounds.length ? zzzRounds : rounds;
+    const vals = plotRounds.map(r => {
       const rm = r.metrics || {};
+      if (chartKey === 'elo') return Number(rm.elo ?? r.elo ?? 1600);
+      if (chartKey === 'wr_pct') return Number(rm.wr_pct ?? (rm.wr !== undefined ? rm.wr * 100 : 0));
       const raw = chartKey === 'combat_app' ? (rm.combat_app ?? rm.app ?? 0) : (rm[chartKey] ?? 0);
       return Number(raw);
     });
     const tgtKey = chartKey === 'holes' ? 'holes_max' : chartKey;
-    const tgt = targets[tgtKey];
+    const tgt = zzzRounds.length ? ZZZ_CHART_TARGETS[chartKey] : targets[tgtKey];
     const all = tgt !== undefined ? vals.concat([tgt]) : vals;
     let minV = Math.min(...all), maxV = Math.max(...all);
     if (maxV - minV < 1e-6) { minV = Math.max(0, minV - 1); maxV += 1; }
@@ -684,13 +722,13 @@ tbody tr:hover { background: var(--bg-muted); }
     minV = Math.max(0, minV - padV); maxV += padV;
 
     const W = 640, H = 156, L = 36, R = 12, T = 10, B = 24;
-    const xOf = i => rounds.length === 1 ? (L + W - R) / 2 : L + (i / (rounds.length - 1)) * (W - L - R);
+    const xOf = i => plotRounds.length === 1 ? (L + W - R) / 2 : L + (i / (plotRounds.length - 1)) * (W - L - R);
     const yOf = v => T + (1 - (v - minV) / (maxV - minV)) * (H - T - B);
 
     const pts = vals.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
     const area = `${xOf(0).toFixed(1)},${H - B} ${pts} ${xOf(vals.length - 1).toFixed(1)},${H - B}`;
     const tgtLine = tgt !== undefined ? `<line x1="${L}" x2="${W - R}" y1="${yOf(tgt).toFixed(1)}" y2="${yOf(tgt).toFixed(1)}" stroke="var(--ok)" stroke-dasharray="4 4" stroke-width="1.2" opacity="0.8"/>` : '';
-    const dots = vals.map((v, i) => `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(v).toFixed(1)}" r="3.2" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"><title>R${rounds[i].round}: ${v.toFixed(3)}</title></circle>`).join('');
+    const dots = vals.map((v, i) => `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(v).toFixed(1)}" r="3.2" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"><title>R${plotRounds[i].round}: ${v.toFixed(2)}</title></circle>`).join('');
 
     wrap.innerHTML = `
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
@@ -708,8 +746,8 @@ tbody tr:hover { background: var(--bg-muted); }
         ${dots}
         <text x="${L - 6}" y="${T + 4}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">${maxV.toFixed(1)}</text>
         <text x="${L - 6}" y="${H - B + 3}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">${minV.toFixed(1)}</text>
-        <text x="${L}" y="${H - 6}" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${rounds[0].round}</text>
-        <text x="${W - R}" y="${H - 6}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${rounds[rounds.length - 1].round}</text>
+        <text x="${L}" y="${H - 6}" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${plotRounds[0].round}</text>
+        <text x="${W - R}" y="${H - 6}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${plotRounds[plotRounds.length - 1].round}</text>
       </svg>`;
   }
 
@@ -720,6 +758,25 @@ tbody tr:hover { background: var(--bg-muted); }
     const tr = s.train || {};
     const m = s.metrics || {};
     const t = s.targets || {};
+
+    const evo = s.evolution || {};
+    const stageStr = s.stage || evo.stage || '';
+    const stageEl = $('stageBadge');
+    const eloEl = $('eloBadge');
+    if (stageStr) {
+      const gen = Number(s.generation ?? evo.generation ?? 0);
+      const label = stageStr === 'STAGE3_ALPHAZERO'
+        ? `STAGE 3 · ALPHAZERO G${gen}`
+        : (stageStr === 'STAGE2_BEAT_ZZZ' ? 'STAGE 2 · BEAT ZZZ' : 'STAGE 1 · SURVIVAL');
+      stageEl.textContent = label;
+      stageEl.className = 'badge ' + (stageStr === 'STAGE3_ALPHAZERO' ? 'ok' : (stageStr === 'STAGE2_BEAT_ZZZ' ? 'warn' : 'info'));
+      stageEl.style.display = '';
+      const eloVal = s.elo ?? evo.elo;
+      if (eloVal !== undefined && eloVal !== null) {
+        eloEl.textContent = `Elo ${Math.round(Number(eloVal))}`;
+        eloEl.style.display = '';
+      }
+    }
 
     $('roundNo').textContent = st.round ?? s.round ?? '-';
     const ph = (st.phase || 'idle').toUpperCase();
@@ -732,7 +789,8 @@ tbody tr:hover { background: var(--bg-muted); }
     else if (s.pass === false) { passEl.textContent = 'FAIL'; passEl.className = 'badge err'; }
     else { passEl.textContent = 'PENDING'; passEl.className = 'badge muted'; }
 
-    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'}`;
+    const oppBit = l.opp_name ? ` · vs ${l.opp_name} (H${l.opp_mh ?? '-'} · APP ${fmt(l.opp_app, 2)})` : '';
+    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'}${oppBit}`;
     $('statusNote').textContent = st.note || '就绪';
     $('pendVal').textContent = l.pend ?? 0;
     const g = s.gpu || {};
@@ -777,64 +835,109 @@ tbody tr:hover { background: var(--bg-muted); }
       ? `${Number(tr.pol_loss).toFixed(3)} / ${Number(tr.v_loss).toFixed(3)}` : '-';
     $('tSpeed').textContent = tr.boards_s ? `${(tr.boards_s / 1e6).toFixed(2)}M/s` : '-';
 
-    // Gates (Split Sprint + Combat)
+    // Gates (ZZZ Adversarial + AlphaZero Spiral OR legacy Split)
     let passedCnt = 0;
-    const isSplit = s.eval_mode === 'split';
-    $('gatesSub').textContent = isSplit
-      ? `Sprint ${m.sprint_games ?? 10}g + Combat ${m.combat_games ?? 10}g`
-      : 'Legacy Combat Eval · Pending Split';
-    $('gatesList').innerHTML = GATE_GROUPS.map(grp => {
-      let gOk = 0;
-      const rowsHtml = grp.items.map(([k, name, op, dec, tk]) => {
-        const v = m[k] !== undefined ? m[k]
-          : (k === 'tetris' ? m.t4 : (k === 'combat_app' ? m.app : undefined));
-        const tv = t[tk], has = v !== undefined && tv !== undefined;
-        const ok = has && (op === '>=' ? v >= tv : v <= tv);
-        if (ok) { passedCnt++; gOk++; }
-        let pct = 0;
-        if (has) {
-          pct = op === '>='
-            ? (tv > 0 ? Math.min(1, Math.max(0, v / tv)) : 1)
-            : (v <= 0 ? 1 : Math.min(1, tv / v));
-        }
-        return `
-          <div class="gate ${has ? (ok ? 'ok' : 'bad') : ''}">
-            <div class="gate-row">
-              <span class="gate-name">${name}</span>
-              <div class="gate-vals mono">
-                <span class="gate-tgt">${op} ${tv ?? '-'}</span>
-                <span class="gate-cur">${fmt(v, dec)}</span>
-                <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+    const isZzz = (s.eval_mode === 'zzz_arena') || !!stageStr;
+    if (isZzz) {
+      const zGroups = (stageStr === 'STAGE3_ALPHAZERO') ? ZZZ_GATE_GROUPS : ZZZ_GATE_GROUPS.slice(0, 2);
+      const totalZ = zGroups.reduce((n, g) => n + g.items.length, 0);
+      $('gatesSub').textContent = `Pure PW-HBTS vs ZZZ L${evo.zzz_level ?? 8} · Gen ${evo.generation ?? 0}`;
+      $('gatesList').innerHTML = zGroups.map(grp => {
+        let gOk = 0;
+        const rowsHtml = grp.items.map(([k, name, op, dec, tv]) => {
+          const v = (k === 'elo') ? (m.elo ?? s.elo) : (k === 'wr_pct' ? (m.wr_pct ?? (m.wr !== undefined ? m.wr * 100 : undefined)) : m[k]);
+          const has = v !== undefined && v !== null;
+          const ok = has && (op === '>=' ? v >= tv : v <= tv);
+          if (ok) { passedCnt++; gOk++; }
+          let pct = 0;
+          if (has) {
+            pct = op === '>='
+              ? (tv > 0 ? Math.min(1, Math.max(0, v / tv)) : 1)
+              : (v <= 0 ? 1 : Math.min(1, tv / v));
+          }
+          return `
+            <div class="gate ${has ? (ok ? 'ok' : 'bad') : ''}">
+              <div class="gate-row">
+                <span class="gate-name">${name}</span>
+                <div class="gate-vals mono">
+                  <span class="gate-tgt">${op} ${tv}</span>
+                  <span class="gate-cur">${fmt(v, dec)}</span>
+                  <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+                </div>
               </div>
-            </div>
-            <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
-          </div>`;
+              <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
+            </div>`;
+        }).join('');
+        return `
+          <div class="gate-group-head">
+            <span>${grp.title}</span>
+            <span class="gate-group-cnt">${gOk}/${grp.items.length}</span>
+          </div>${rowsHtml}`;
       }).join('');
-      return `
-        <div class="gate-group-head">
-          <span>${grp.title}</span>
-          <span class="gate-group-cnt">${gOk}/${grp.items.length}</span>
-        </div>${rowsHtml}`;
-    }).join('');
-    $('gateScore').textContent = `${passedCnt}/${TOTAL_GATES}`;
+      $('gateScore').textContent = `${passedCnt}/${totalZ}`;
+    } else {
+      const isSplit = s.eval_mode === 'split';
+      $('gatesSub').textContent = isSplit
+        ? `Sprint ${m.sprint_games ?? 10}g + Combat ${m.combat_games ?? 10}g`
+        : 'Legacy Combat Eval · Pending';
+      $('gatesList').innerHTML = GATE_GROUPS.map(grp => {
+        let gOk = 0;
+        const rowsHtml = grp.items.map(([k, name, op, dec, tk]) => {
+          const v = m[k] !== undefined ? m[k]
+            : (k === 'tetris' ? m.t4 : (k === 'combat_app' ? m.app : undefined));
+          const tv = t[tk], has = v !== undefined && tv !== undefined;
+          const ok = has && (op === '>=' ? v >= tv : v <= tv);
+          if (ok) { passedCnt++; gOk++; }
+          let pct = 0;
+          if (has) {
+            pct = op === '>='
+              ? (tv > 0 ? Math.min(1, Math.max(0, v / tv)) : 1)
+              : (v <= 0 ? 1 : Math.min(1, tv / v));
+          }
+          return `
+            <div class="gate ${has ? (ok ? 'ok' : 'bad') : ''}">
+              <div class="gate-row">
+                <span class="gate-name">${name}</span>
+                <div class="gate-vals mono">
+                  <span class="gate-tgt">${op} ${tv ?? '-'}</span>
+                  <span class="gate-cur">${fmt(v, dec)}</span>
+                  <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+                </div>
+              </div>
+              <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
+            </div>`;
+        }).join('');
+        return `
+          <div class="gate-group-head">
+            <span>${grp.title}</span>
+            <span class="gate-group-cnt">${gOk}/${grp.items.length}</span>
+          </div>${rowsHtml}`;
+      }).join('');
+      $('gateScore').textContent = `${passedCnt}/${TOTAL_GATES}`;
+    }
 
     // History Chart & Table
     const rounds = s.rounds || [];
     renderChart(rounds, t);
-    $('roundsBody').innerHTML = rounds.slice().reverse().slice(0, 12).map(r => {
+    const zRounds = rounds.filter(r => r.eval_mode === 'zzz_arena');
+    const showRows = (zRounds.length ? zRounds : rounds).slice().reverse().slice(0, 14);
+    $('roundsBody').innerHTML = showRows.map(r => {
       const rm = r.metrics || {};
-      const cApp = rm.combat_app !== undefined ? rm.combat_app : rm.app;
-      const clStr = rm.s1 !== undefined ? `${fmt(rm.s1,0)}/${fmt(rm.s2,0)}/${fmt(rm.s3,0)}/${fmt(rm.t4,0)}` : '-';
-      const tsStr = rm.t0 !== undefined ? `${fmt(rm.t0,0)}/${fmt(rm.t1,0)}/${fmt(rm.t2,0)}/${fmt(rm.t3,0)}` : '-';
-      const wStr = rm.wt !== undefined ? `${fmt(rm.wt,1)} / ${fmt(rm.wi,1)}` : '-';
+      const stTag = r.stage === 'STAGE3_ALPHAZERO' ? `S3·G${r.generation ?? 0}`
+        : (r.stage === 'STAGE2_BEAT_ZZZ' ? 'S2·BOSS' : (r.stage === 'STAGE1_SURVIVAL' ? 'S1·SURV' : (r.pass ? 'PASS' : 'FAIL')));
+      const stCls = r.stage === 'STAGE3_ALPHAZERO' ? 'ok' : (r.pass ? 'ok' : (r.stage === 'STAGE2_BEAT_ZZZ' ? 'warn' : 'info'));
+      const wrVal = rm.wr_pct !== undefined ? rm.wr_pct : (rm.wr !== undefined ? rm.wr * 100 : undefined);
       return `
         <tr class="mono">
-          <td>R${r.round}${r.promoted ? ' ★' : ''}${r.eval_mode === 'split' ? ' ⚡' : ''}</td>
-          <td><span class="badge ${r.pass ? 'ok' : 'err'}" style="height:20px;padding:0 7px;font-size:10px">${r.pass ? 'PASS' : 'FAIL'}</span></td>
-          <td>${fmt(rm.app, 3)}</td><td>${fmt(cApp, 3)}</td><td>${fmt(rm.apl, 2)}</td><td>${fmt(rm.apbc, 2)}</td><td>${fmt(rm.b2b_pct, 1)}%</td>
-          <td>${fmt(rm.t2_100, 2)}</td><td>${fmt(rm.t3_100, 2)}</td><td>${fmt(rm.ctslot, 1)}</td><td>${fmt(rm.pc, 2)}</td>
-          <td>${clStr}</td><td>${tsStr}</td><td>${wStr}</td>
-          <td>${fmt(rm.holes, 1)}</td><td>${fmt(rm.survival, 2)}</td>
+          <td>R${r.round}${r.promoted ? ' ★' : ''}${r.baseline ? ' [Base]' : ''}</td>
+          <td><span class="badge ${stCls}" style="height:20px;padding:0 7px;font-size:10px">${stTag}</span></td>
+          <td>${fmt(rm.surv_pcs, 1)}</td><td>${fmt(rm.p25_pcs, 1)}</td>
+          <td>${wrVal !== undefined ? fmt(wrVal, 1) + '%' : '-'}</td>
+          <td>${fmt(rm.elo ?? r.elo, 0)}</td>
+          <td>${fmt(rm.app, 3)}</td><td>${fmt(rm.opp_app, 3)}</td>
+          <td>${fmt(rm.apl, 2)}</td><td>${fmt(rm.b2b_pct, 1)}%</td>
+          <td>${fmt(rm.t2_100, 1)}</td><td>${fmt(rm.t3_100, 1)}</td>
+          <td>${fmt(rm.cancel, 2)}</td><td>${fmt(rm.holes, 1)}</td>
         </tr>`;
     }).join('');
     updateAllScrollFades();

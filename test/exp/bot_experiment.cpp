@@ -1,6 +1,11 @@
 ﻿// ============================================================================
-//  bot_experiment —— 全核并行数据采样 / 量化评估 / 对战实验台
+//  bot_experiment —— 全核并行数据采样 / 量化评估 / ZZZ 对抗 & AlphaZero 1v1 擂台
+//  严格遵循 RULE-12：100% 纯 PW-HBTS 搜索架构（零 Beam Search）
 // ============================================================================
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
 import std;
 import Tetris;
 import utils.concurrency;
@@ -15,14 +20,18 @@ extern "C" void ref_stage6c();
 namespace {
 
 struct Options {
-	std::string mode = "single", out, nnue_path, gen_data, stage, live_out;
-	int ms = 100, a_ms = 100, b_ms = 100, a_threads = 1, b_threads = 1;
+	std::string mode = "single", out, nnue_path, opp_nnue_path, gen_data, stage, live_out;
+	std::string zzz_dll = "misamino_fix\\zzz_toj_v08.dll";
+	std::string zzz_worker = "bin-x86\\Release\\zzz_worker_x86.exe";
+	int ms = 100, a_ms = 100, b_ms = 100, eval_ms = 0, a_threads = 1, b_threads = 1;
 	int threads = 0; // 0 = 自动全核并行
 	int budget = 1600, a_budget = 1600, b_budget = 1600;
 	int pieces = 300, matches = 20, games = 1, eval_games = 0, eval_budget = 400;
+	int zzz_level = 8;
 	int expand_depth = 0, expand_samples = 3;
 	unsigned seed = 12345u;
 	bool no_hold = false, eval_garbage = true, messy_eval = false;
+	bool imitate_zzz = true, can180 = true, leaf_only_nnue = false;
 	bool a_ms_set = false, b_ms_set = false, a_bgt_set = false, b_bgt_set = false;
 };
 
@@ -35,6 +44,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--ms") o.ms = std::stoi(next());
 		else if (k == "--a-ms") { o.a_ms = std::stoi(next()); o.a_ms_set = true; }
 		else if (k == "--b-ms") { o.b_ms = std::stoi(next()); o.b_ms_set = true; }
+		else if (k == "--eval-ms") o.eval_ms = std::stoi(next());
 		else if (k == "--a-threads") o.a_threads = std::stoi(next());
 		else if (k == "--b-threads") o.b_threads = std::stoi(next());
 		else if (k == "--threads") o.threads = std::stoi(next());
@@ -46,6 +56,10 @@ Options parse(int argc, char** argv) {
 		else if (k == "--seed") o.seed = static_cast<unsigned>(std::stoul(next()));
 		else if (k == "--out") o.out = next();
 		else if (k == "--nnue") o.nnue_path = next();
+		else if (k == "--opp-nnue") o.opp_nnue_path = next();
+		else if (k == "--zzz-dll") o.zzz_dll = next();
+		else if (k == "--zzz-worker") o.zzz_worker = next();
+		else if (k == "--zzz-level") o.zzz_level = std::stoi(next());
 		else if (k == "--gen-data") o.gen_data = next();
 		else if (k == "--games") o.games = std::stoi(next());
 		else if (k == "--stage6a") o.stage = "6a";
@@ -59,6 +73,10 @@ Options parse(int argc, char** argv) {
 		else if (k == "--live-out") o.live_out = next();
 		else if (k == "--eval-sprint") o.eval_garbage = false;
 		else if (k == "--eval-messy") o.messy_eval = true;
+		else if (k == "--imitate-zzz") o.imitate_zzz = true;
+		else if (k == "--no-imitate-zzz") o.imitate_zzz = false;
+		else if (k == "--no-180") o.can180 = false;
+		else if (k == "--leaf-only-nnue") o.leaf_only_nnue = true;
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
 	if (!o.b_ms_set) o.b_ms = o.ms;
@@ -205,8 +223,11 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 				auto copy = env;
 				copy.step(result.roots[k].action);
 				if (result.roots[k].action == result.best) rec.chosen = k;
-				// result.roots[k].ci.mean 已是跨深度公平归一化值（不再混入历史累计 acc_eval_）
-				const float mv = static_cast<float>(std::clamp(result.roots[k].ci.mean / 2.5, -5.0, 5.0));
+				// 1:1 尺度对齐：best_v / ci.mean 为 /100 尺度，/10.0 直接对齐 NNUE 推理 nn_v = value * 10.0！
+				const double root_v = result.roots[k].has_best
+					? (0.80 * result.roots[k].best_v + 0.20 * result.roots[k].ci.mean)
+					: result.roots[k].ci.mean;
+				const float mv = static_cast<float>(std::clamp(root_v / 10.0, -5.0, 5.0));
 				rec.cands.push_back(copy.make_snap(mv, static_cast<float>(sharp_w[k] / sharp_sum)));
 			}
 			// OOD 负样本注入：与搜索树采用完全相同的 evaluate_fair(root_board, root_prior_rate) 口径
@@ -224,7 +245,7 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 				copy.reset_search_path();
 				copy.step(neg);
 				const double neg_v = copy.evaluate_fair(result.root_board, result.root_prior_rate);
-				const float mv = static_cast<float>(std::clamp(neg_v / 2.5, -5.0, 5.0));
+				const float mv = static_cast<float>(std::clamp(neg_v / 10.0, -5.0, 5.0));
 				rec.cands.push_back(copy.make_snap(mv, 0.0f));
 				++added_neg;
 			}
@@ -514,9 +535,1044 @@ int run_expand(const Options& o) {
 			total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 			total_nodes += nodes;
 		}
-		utils::console("expand depth={} hold={} samples={} nodes={} ms/sample={:.2f}\n",
-			d, o.no_hold ? 0 : 1, o.expand_samples, total_nodes, total_ms / o.expand_samples);
+	utils::console("expand depth={} hold={} samples={} nodes={} ms/sample={:.2f}\n",
+		d, o.no_hold ? 0 : 1, o.expand_samples, total_nodes, total_ms / o.expand_samples);
 	}
+	return 0;
+}
+
+// ============================================================================
+//  32-bit MisaMino v2 DLL 无头对抗客户端（托管 zzz_toj_v08.dll 等）
+//  + 精确 TOJ 回合制 1v1 竞技场（zzz-gen / zzz-eval / sp-gen / sp-arena）
+// ============================================================================
+constexpr std::uint32_t kMisaRpcMagic = 0x4D495341U;
+
+#pragma pack(push, 1)
+struct MisaRpcReq {
+	std::uint32_t magic = kMisaRpcMagic;
+	std::int32_t cmd = 1; // 0=info, 1=think, 2=quit
+	std::int32_t overfield[8]{};
+	std::int32_t field[23]{};
+	std::int32_t field_w = 10;
+	std::int32_t field_h = 22;
+	std::int32_t b2b = 0;
+	std::int32_t combo = 0;
+	std::int32_t x = 3;
+	std::int32_t y = 1;
+	std::int32_t spin = 0;
+	std::int32_t upcomeAtt = 0;
+	std::int32_t maxDepth = 6;
+	std::int32_t level = 8;
+	std::int32_t player = 1;
+	char next[16]{};
+	char hold = ' ';
+	char active = ' ';
+	std::uint8_t curCanHold = 1;
+	std::uint8_t canhold = 1;
+	std::uint8_t can180spin = 1;
+	std::uint8_t pad[3]{};
+};
+
+struct MisaRpcResp {
+	std::uint32_t magic = kMisaRpcMagic;
+	std::uint32_t len = 0;
+	char data[256]{};
+};
+#pragma pack(pop)
+
+static_assert(sizeof(MisaRpcReq) == 200);
+static_assert(sizeof(MisaRpcResp) == 264);
+
+constexpr char piece_to_misa_char(Piece p) noexcept {
+	switch (p) {
+	case Piece::O: return 'O';
+	case Piece::I: return 'I';
+	case Piece::T: return 'T';
+	case Piece::L: return 'L';
+	case Piece::J: return 'J';
+	case Piece::S: return 'S';
+	case Piece::Z: return 'Z';
+	default: return ' ';
+	}
+}
+
+bool pipe_read_exact(HANDLE h, void* dst, std::size_t n) noexcept {
+	auto* p = static_cast<std::uint8_t*>(dst);
+	std::size_t got = 0;
+	while (got < n) {
+		DWORD chunk = 0;
+		if (!ReadFile(h, p + got, static_cast<DWORD>(n - got), &chunk, nullptr) || chunk == 0) return false;
+		got += chunk;
+	}
+	return true;
+}
+
+bool pipe_write_exact(HANDLE h, const void* src, std::size_t n) noexcept {
+	const auto* p = static_cast<const std::uint8_t*>(src);
+	std::size_t sent = 0;
+	while (sent < n) {
+		DWORD chunk = 0;
+		if (!WriteFile(h, p + sent, static_cast<DWORD>(n - sent), &chunk, nullptr) || chunk == 0) return false;
+		sent += chunk;
+	}
+	return true;
+}
+
+class ZzzDllClient {
+	std::string worker_exe_, dll_path_;
+	HANDLE h_write_ = nullptr, h_read_ = nullptr, h_proc_ = nullptr;
+
+	void close_handles(bool terminate = false) noexcept {
+		if (h_write_) { CloseHandle(h_write_); h_write_ = nullptr; }
+		if (h_read_) { CloseHandle(h_read_); h_read_ = nullptr; }
+		if (h_proc_) {
+			if (terminate && WaitForSingleObject(h_proc_, 150) == WAIT_TIMEOUT)
+				TerminateProcess(h_proc_, 0);
+			CloseHandle(h_proc_);
+			h_proc_ = nullptr;
+		}
+	}
+
+	bool ensure_started() noexcept {
+		if (h_proc_ && WaitForSingleObject(h_proc_, 0) == WAIT_TIMEOUT) return true;
+		close_handles(true);
+
+		SECURITY_ATTRIBUTES sa{};
+		sa.nLength = sizeof(sa);
+		sa.bInheritHandle = TRUE;
+
+		HANDLE c_in_rd = nullptr, c_in_wr = nullptr;
+		HANDLE c_out_rd = nullptr, c_out_wr = nullptr;
+		if (!CreatePipe(&c_in_rd, &c_in_wr, &sa, 0)) return false;
+		if (!CreatePipe(&c_out_rd, &c_out_wr, &sa, 0)) {
+			CloseHandle(c_in_rd); CloseHandle(c_in_wr);
+			return false;
+		}
+		SetHandleInformation(c_in_wr, HANDLE_FLAG_INHERIT, 0);
+		SetHandleInformation(c_out_rd, HANDLE_FLAG_INHERIT, 0);
+
+		STARTUPINFOA si{};
+		si.cb = sizeof(si);
+		si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+		si.wShowWindow = SW_HIDE;
+		si.hStdInput = c_in_rd;
+		si.hStdOutput = c_out_wr;
+		si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+		PROCESS_INFORMATION pi{};
+		std::string cmd = "\"" + worker_exe_ + "\" --dll \"" + dll_path_ + "\"";
+		const BOOL ok = CreateProcessA(
+			worker_exe_.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+			CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi);
+		CloseHandle(c_in_rd);
+		CloseHandle(c_out_wr);
+		if (!ok) {
+			CloseHandle(c_in_wr);
+			CloseHandle(c_out_rd);
+			return false;
+		}
+		CloseHandle(pi.hThread);
+		h_proc_ = pi.hProcess;
+		h_write_ = c_in_wr;
+		h_read_ = c_out_rd;
+		return true;
+	}
+
+public:
+	ZzzDllClient(std::string worker_exe, std::string dll_path)
+		: worker_exe_(std::move(worker_exe)), dll_path_(std::move(dll_path)) {}
+	~ZzzDllClient() { shutdown(); }
+	ZzzDllClient(const ZzzDllClient&) = delete;
+	ZzzDllClient& operator=(const ZzzDllClient&) = delete;
+
+	void shutdown() noexcept {
+		if (h_write_) {
+			MisaRpcReq q{};
+			q.cmd = 2;
+			(void)pipe_write_exact(h_write_, &q, sizeof(q));
+		}
+		close_handles(true);
+	}
+
+	std::string query_name(int level) {
+		MisaRpcReq req{};
+		req.cmd = 0;
+		req.level = level;
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if (!ensure_started()) return "ZZZ_ERR";
+			MisaRpcResp resp{};
+			if (pipe_write_exact(h_write_, &req, sizeof(req))
+				&& pipe_read_exact(h_read_, &resp, sizeof(resp))
+				&& resp.magic == kMisaRpcMagic) {
+				return std::string(resp.data, (std::min<std::size_t>)(resp.len, sizeof(resp.data) - 1));
+			}
+			close_handles(true);
+		}
+		return "ZZZ_ERR";
+	}
+
+	std::string think(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
+		std::span<const Piece> next6, int b2b, int combo, int up_att, int level, int player, bool can180) {
+		MisaRpcReq req{};
+		req.cmd = 1;
+		for (int d = 0, s = 22; d < 23; ++d, --s)
+			req.field[s] = static_cast<std::int32_t>(map.row(d) & 0x3FFULL);
+		for (int d = 23, s = 0; s < 8; ++d, ++s)
+			req.overfield[s] = static_cast<std::int32_t>(map.row(d) & 0x3FFULL);
+		req.field_w = 10;
+		req.field_h = 22;
+		req.b2b = b2b;
+		req.combo = combo;
+		req.x = 3;
+		req.y = 1;
+		req.spin = 0;
+		req.upcomeAtt = (std::max)(0, up_att);
+		req.maxDepth = static_cast<std::int32_t>((std::min<std::size_t>)(next6.size(), 6u));
+		req.level = level;
+		req.player = player;
+		for (int i = 0; i < req.maxDepth; ++i) req.next[i] = piece_to_misa_char(next6[static_cast<std::size_t>(i)]);
+		req.hold = piece_to_misa_char(hold);
+		req.active = piece_to_misa_char(cur);
+		req.curCanHold = can_hold ? 1 : 0;
+		req.canhold = 1;
+		req.can180spin = can180 ? 1 : 0;
+
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			if (!ensure_started()) return "V";
+			MisaRpcResp resp{};
+			if (pipe_write_exact(h_write_, &req, sizeof(req))
+				&& pipe_read_exact(h_read_, &resp, sizeof(resp))
+				&& resp.magic == kMisaRpcMagic) {
+				return std::string(resp.data, (std::min<std::size_t>)(resp.len, sizeof(resp.data) - 1));
+			}
+			close_handles(true);
+		}
+		return "V";
+	}
+};
+
+// 严格 SRS + MisaMino 180 踢墙物理执行器：把 zzz_toj_v08.dll 返回的动作串无损还原为 TetrisEnv::Action
+std::pair<pw::TetrisEnv::Action, bool> execute_misa_path(
+	const TetrisMap& map, Piece cur, Piece hold, bool can_hold, Piece next0,
+	int dy_spawn, std::string_view path) noexcept {
+	bool use_hold = false;
+	std::size_t idx = 0;
+	if (!path.empty() && path[0] == 'v' && can_hold) {
+		use_hold = true;
+		idx = 1;
+	}
+	const Piece active = use_hold ? (hold != Piece::None ? hold : next0) : cur;
+	if (active == Piece::None) return { {}, false };
+
+	TetrisNode tn = TetrisNode::spawn(active, &map, dy_spawn);
+	if (!tn.check(map)) return { { tn, use_hold }, false };
+
+	auto try_180 = [&](const TetrisNode& src) noexcept -> std::optional<TetrisNode> {
+		if (src.type == Piece::O) return std::nullopt;
+		const int nr = (src.rs + 2) & 3;
+		// 完整 4 朝向 MisaMino/TOJ/TETR.IO 标准 180° 旋转踢墙表（向上为 +y，rs: 0=N, 1=E, 2=S, 3=W）
+		static constexpr int k180[4][6][2] = {
+			{ {0,0}, {0,1},  {1,1},  {-1,1},  {1,0},  {-1,0} }, // 0 -> 2
+			{ {0,0}, {1,0},  {1,2},  {1,1},   {0,2},  {0,1}  }, // 1 -> 3
+			{ {0,0}, {0,-1}, {-1,-1},{1,-1},  {-1,0}, {1,0}  }, // 2 -> 0
+			{ {0,0}, {-1,0}, {-1,2}, {-1,1},  {0,2},  {0,1}  }, // 3 -> 1
+		};
+		for (const auto& k : k180[src.rs & 3]) {
+			if (src.check(map, src.x + k[0], src.y + k[1], nr)) {
+				TetrisNode out(src.type, src.x + k[0], src.y + k[1], nr);
+				out.lastRotate = true;
+				return out;
+			}
+		}
+		return std::nullopt;
+	};
+
+	bool ok = true;
+	for (; idx < path.size(); ++idx) {
+		const char ch = path[idx];
+		if (ch == 'l') {
+			if (auto n = TetrisNode::shift(tn, map, -1, 0)) { tn = *n; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'L') {
+			while (auto n = TetrisNode::shift(tn, map, -1, 0)) { tn = *n; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'r') {
+			if (auto n = TetrisNode::shift(tn, map, 1, 0)) { tn = *n; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'R') {
+			while (auto n = TetrisNode::shift(tn, map, 1, 0)) { tn = *n; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'd') {
+			if (auto n = TetrisNode::shift(tn, map, 0, -1)) { tn = *n; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'D') {
+			const int d = tn.getDrop(map);
+			if (d > 0) { tn.y -= d; tn.lastRotate = false; tn.kick4 = false; }
+		}
+		else if (ch == 'z') {
+			if (auto n = TetrisNode::rotate<true>(tn, map)) tn = *n;
+			else ok = false;
+		}
+		else if (ch == 'c') {
+			if (auto n = TetrisNode::rotate<false>(tn, map)) tn = *n;
+			else ok = false;
+		}
+		else if (ch == 'x' || ch == 'a' || ch == 'f') {
+			if (auto n = try_180(tn)) tn = *n;
+			else ok = false;
+		}
+		else if (ch == 'V') {
+			const int d = tn.getDrop(map);
+			if (d > 0) { tn.y -= d; tn.lastRotate = false; tn.kick4 = false; }
+			break;
+		}
+		else if (ch != ' ' && ch != '\r' && ch != '\n' && ch != '\t') {
+			ok = false;
+		}
+	}
+	const int d = tn.getDrop(map);
+	if (d > 0) { tn.y -= d; tn.lastRotate = false; tn.kick4 = false; }
+	tn.corner3<true>(map);
+	if (!tn.check(map)) ok = false;
+	return { pw::TetrisEnv::Action{ tn, use_hold }, ok };
+}
+
+struct BagStream {
+	std::vector<Piece> seq;
+	std::mt19937 rng;
+
+	explicit BagStream(unsigned seed) : rng(seed) { ensure(64); }
+
+	void ensure(std::size_t n) {
+		while (seq.size() < n) {
+			std::array<Piece, 7> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+			std::shuffle(bag.begin(), bag.end(), rng);
+			seq.insert(seq.end(), bag.begin(), bag.end());
+		}
+	}
+	std::array<Piece, 6> slice6(std::size_t pos) {
+		ensure(pos + 8);
+		std::array<Piece, 6> out{};
+		for (int i = 0; i < 6; ++i) out[static_cast<std::size_t>(i)] = seq[pos + static_cast<std::size_t>(i)];
+		return out;
+	}
+};
+
+struct AdvStepRec {
+	std::vector<pw::TetrisEnv::SampleSnap> cands;
+	std::size_t chosen = 0;
+	float reward = 0.0f;
+};
+
+float compute_adv_step_reward(const pw::TetrisEnv& env,
+	std::size_t pre_sent, std::size_t pre_can, std::size_t pre_b2b,
+	std::size_t pre_t1, std::size_t pre_t2, std::size_t pre_t3, std::size_t pre_t4,
+	std::size_t pre_pc, std::size_t pre_wt, std::size_t pre_wi, std::size_t pre_cts,
+	std::size_t pre_atk, bool pre_b2b_on, int pre_holes, bool kill_focus = false) noexcept {
+	const float step_atk = static_cast<float>(env.total_attack() - pre_atk);
+	const int step_burned = env.last_burned();
+	const int post_holes = env.holes();
+	const bool broke_b2b_clean = pre_b2b_on && !env.b2b_active() && post_holes <= 2 && env.max_height() < env.critical_height() - 3;
+	const float burst_eff = (step_atk > 0.0f && step_burned > 0) ? (step_atk / static_cast<float>(step_burned)) : 0.0f;
+	// Stage 3 AlphaZero 自博弈自动将中间过程分衰减至 0.25x，使终局击杀 (+32/-32) 压倒性高于单发 T3 (~+3.6)，杜绝贪分浪输！
+	const float scale = kill_focus ? 0.25f : 1.0f;
+	return scale * (0.25f
+		+ 1.00f * static_cast<float>(env.total_sent() - pre_sent)
+		+ 1.15f * static_cast<float>(env.total_canceled() - pre_can)
+		+ (env.b2b_hits() > pre_b2b ? 1.25f : 0.0f)
+		- (broke_b2b_clean ? 1.25f : 0.0f)
+		+ (env.t1() > pre_t1 ? 0.30f : 0.0f)
+		+ (env.t2() > pre_t2 ? 2.60f : 0.0f)
+		+ (env.t3() > pre_t3 ? 6.80f : 0.0f)
+		+ (env.compound_tslots() > pre_cts ? 2.40f : 0.0f)
+		+ (env.tetrises() > pre_t4 ? 1.45f : 0.0f)
+		+ (env.pc_count() > pre_pc ? 6.50f : 0.0f)
+		+ (step_atk >= 10.0f ? 3.50f : 0.0f)
+		+ 0.20f * (std::min)(burst_eff, 6.0f)
+		- (post_holes > pre_holes ? 0.45f * static_cast<float>(post_holes - pre_holes) : 0.0f)
+		+ (post_holes < pre_holes ? 0.35f * static_cast<float>(pre_holes - post_holes) : 0.0f)
+		- (env.waste_t() > pre_wt ? 0.70f : 0.0f)
+		- (env.waste_i() > pre_wi ? 0.20f : 0.0f));
+}
+
+// 生存优先 + 胜负塑形终局回报：
+//   - Stage 1/2 (kill_focus=false)：胜 +18 > 单发 T3 (+13.7)，负 -14 + 5*tanh 保留低方差平滑生存梯度
+//   - Stage 3   (kill_focus=true) ：胜 +32 / 负 -32（击杀权重 >9x 单发 T3），杜绝“贪大招不补刀”
+float compute_adv_terminal(bool self_dead, bool opp_dead, std::size_t self_pcs, std::size_t self_net, std::size_t opp_net, bool kill_focus = false) noexcept {
+	if (kill_focus) {
+		if (!self_dead && opp_dead) return 32.0f;
+		if (self_dead && !opp_dead) {
+			const float surv_tie = 3.0f * std::tanh((static_cast<float>(self_pcs) - 100.0f) / 100.0f);
+			return -32.0f + surv_tie;
+		}
+		const float diff = static_cast<float>(static_cast<std::int64_t>(self_net) - static_cast<std::int64_t>(opp_net));
+		return std::clamp(0.45f * diff, -10.0f, 10.0f);
+	}
+	if (!self_dead && opp_dead) return 18.0f;
+	if (self_dead && !opp_dead) {
+		const float surv_bonus = 5.0f * std::tanh((static_cast<float>(self_pcs) - 80.0f) / 90.0f);
+		return -14.0f + surv_bonus;
+	}
+	const float diff = static_cast<float>(static_cast<std::int64_t>(self_net) - static_cast<std::int64_t>(opp_net));
+	return std::clamp(4.0f + 0.40f * diff, -4.0f, 12.0f);
+}
+
+void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
+	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float g_div = 6.5f) {
+	float G = terminal;
+	for (int t = static_cast<int>(traj.size()) - 1; t >= 0; --t) {
+		G = traj[static_cast<std::size_t>(t)].reward + 0.94f * G;
+		const float real_v = std::clamp(G / g_div, -5.0f, 5.0f);
+		const auto& cs = traj[static_cast<std::size_t>(t)].cands;
+		if (cs.size() < 2) continue;
+		const float chosen_mv = cs[traj[static_cast<std::size_t>(t)].chosen].mcts_v;
+		const std::uint32_t my_gid = gid.fetch_add(1, std::memory_order_relaxed) + 1;
+		for (const auto& sn : cs) {
+			const float anchored = real_v + (sn.mcts_v - chosen_mv);
+			const float vt = std::clamp(anchor_blend * anchored + (1.0f - anchor_blend) * sn.mcts_v, -5.0f, 5.0f);
+			writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, sn.pol, my_gid);
+		}
+	}
+}
+
+void emit_live_1v1(std::ofstream& live, std::mutex& live_mtx, int game, const pw::TetrisEnv& self,
+	const pw::TetrisEnv& opp, std::size_t inh_nodes, std::string_view opp_name) {
+	if (!live) return;
+	const auto rows = self.rows20();
+	const auto nq = self.next_ids();
+	std::ostringstream js;
+	js << "{\"game\":" << game << ",\"move\":" << self.pieces() << ",\"rows\":[";
+	for (int y = 0; y < 20; ++y) js << (y ? "," : "") << rows[static_cast<std::size_t>(y)];
+	js << "],\"cur\":" << pw::piece_id(self.current_piece())
+		<< ",\"hold\":" << pw::piece_id(self.hold_piece())
+		<< ",\"nq\":[" << int(nq[0]) << "," << int(nq[1]) << "," << int(nq[2]) << "," << int(nq[3]) << "," << int(nq[4]) << "]"
+		<< ",\"atk\":" << self.total_attack() << ",\"sent\":" << self.total_sent()
+		<< ",\"cancel\":" << self.cancel_rate() << ",\"app\":" << self.app()
+		<< ",\"b2b\":" << self.b2b_pct()
+		<< ",\"s1\":" << self.single() << ",\"s2\":" << self.double_clear()
+		<< ",\"s3\":" << self.triple() << ",\"t4\":" << self.tetrises()
+		<< ",\"t0\":" << self.t0() << ",\"t1\":" << self.t1()
+		<< ",\"t2\":" << self.t2() << ",\"t3\":" << self.t3()
+		<< ",\"wt\":" << self.waste_t() << ",\"wi\":" << self.waste_i()
+		<< ",\"ctslot\":" << self.compound_tslots()
+		<< ",\"apl\":" << self.apl() << ",\"apbc\":" << self.apbc()
+		<< ",\"burned\":" << self.burned_cells() << ",\"inh\":" << inh_nodes
+		<< ",\"pc\":" << self.pc_count()
+		<< ",\"burst\":" << self.max_attack() << ",\"combo\":" << self.max_combo()
+		<< ",\"holes\":" << self.holes() << ",\"mh\":" << self.max_height()
+		<< ",\"crit_h\":" << self.critical_height() << ",\"spawn_y\":" << self.spawn_y()
+		<< ",\"pend\":" << self.pending_garbage()
+		<< ",\"opp_name\":\"" << opp_name << "\",\"opp_mh\":" << opp.max_height()
+		<< ",\"opp_app\":" << opp.app() << ",\"opp_apl\":" << opp.apl()
+		<< ",\"opp_atk\":" << opp.total_attack() << ",\"opp_sent\":" << opp.total_sent()
+		<< "}\n";
+	std::lock_guard lk(live_mtx);
+	live << js.str();
+	live.flush();
+}
+
+// 纯 PW-HBTS 一步执行 + 可选采样记录（严格 RULE-12：100% 纯 PW-HBTS）
+int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::size_t& qpos,
+	std::size_t budget, int limit_ms, std::uint64_t step_seed, bool open_explore,
+	std::vector<AdvStepRec>* traj, std::atomic<std::uint64_t>& total_sims, std::size_t* out_inh = nullptr,
+	bool kill_focus = false) {
+	const auto n6 = bag.slice6(qpos);
+	env.sync_preview(n6);
+	StaticSearchContext cfg{ budget, 0, step_seed, {} };
+	const auto deadline = (limit_ms > 0)
+		? (std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms))
+		: (std::chrono::steady_clock::now() + std::chrono::hours(1));
+	auto result = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1, deadline);
+	total_sims.fetch_add(result.sims, std::memory_order_relaxed);
+	if (out_inh) *out_inh = result.inherited_nodes;
+	if (!result.found || result.roots.empty()) {
+		env.step(pw::TetrisEnv::Action{ TetrisNode::spawn(env.current_piece(), &env.board_map(), kDefaultDySpawn).drop(env.board_map()), false });
+		return 0;
+	}
+
+	AdvStepRec rec{};
+	if (traj && result.roots.size() >= 2) {
+		const std::size_t K = (std::min)(std::size_t{ 12 }, result.roots.size());
+		rec.cands.reserve(K + 4);
+		double sharp_sum = 0.0, sharp_w[16]{};
+		for (std::size_t k = 0; k < K; ++k) {
+			sharp_w[k] = std::pow(static_cast<double>((std::max)(std::size_t{ 1 }, result.roots[k].visits)), 1.35);
+			sharp_sum += sharp_w[k];
+		}
+		for (std::size_t k = 0; k < K; ++k) {
+			auto copy = env;
+			copy.step(result.roots[k].action);
+			if (result.roots[k].action == result.best) rec.chosen = k;
+			const double rv = result.roots[k].has_best
+				? (0.80 * result.roots[k].best_v + 0.20 * result.roots[k].ci.mean)
+				: result.roots[k].ci.mean;
+			const double rv_abs = result.root_board + rv;
+			const float mv = static_cast<float>(std::clamp(rv_abs / 10.0, -5.0, 5.0));
+			rec.cands.push_back(copy.make_snap(mv, static_cast<float>(sharp_w[k] / sharp_sum)));
+		}
+		// OOD 负样本注入（统一绝对状态值 /10.0 尺度）
+		pw::TetrisEnv::Action raw[160];
+		const int rn = env.enumerate_raw_actions(raw, 160);
+		int added_neg = 0;
+		std::uint64_t h = step_seed * 0x9E3779B97F4A7C15ULL + 17ULL;
+		for (int tries = 0; tries < 16 && added_neg < 4 && rn > 0; ++tries) {
+			h = TetrisMap::splitmix64(h);
+			const auto& neg = raw[h % static_cast<unsigned>(rn)];
+			bool in_roots = false;
+			for (std::size_t k = 0; k < K; ++k) if (result.roots[k].action == neg) { in_roots = true; break; }
+			if (in_roots) continue;
+			auto copy = env;
+			copy.reset_search_path();
+			copy.step(neg);
+			const double neg_abs = result.root_board + copy.evaluate_fair(result.root_board, result.root_prior_rate);
+			rec.cands.push_back(copy.make_snap(static_cast<float>(std::clamp(neg_abs / 10.0, -5.0, 5.0)), 0.0f));
+			++added_neg;
+		}
+	}
+
+	pw::TetrisEnv::Action exec_act = result.best;
+	if (open_explore && env.pieces() < 10 && result.roots.size() >= 2) {
+		const std::size_t ek = (std::min)(std::size_t{ 3 }, result.roots.size());
+		double ew[3]{}, esum = 0.0;
+		for (std::size_t k = 0; k < ek; ++k) {
+			if (result.roots[k].defense.lethal_now || result.roots[k].all_dead) continue;
+			ew[k] = std::pow(static_cast<double>((std::max)(std::size_t{ 1 }, result.roots[k].visits)), 1.5);
+			esum += ew[k];
+		}
+		if (esum > 0.0) {
+			const double u = (static_cast<double>(TetrisMap::splitmix64(step_seed ^ 0x517CC1B727220A95ULL) >> 11)
+				* (1.0 / 9007199254740992.0)) * esum;
+			double acc_u = 0.0;
+			for (std::size_t k = 0; k < ek; ++k) {
+				acc_u += ew[k];
+				if (u <= acc_u && ew[k] > 0.0) { exec_act = result.roots[k].action; break; }
+			}
+		}
+	}
+
+	const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits(),
+		pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
+		pre_pc = env.pc_count(), pre_wt = env.waste_t(), pre_wi = env.waste_i(),
+		pre_cts = env.compound_tslots(), pre_atk = env.total_attack();
+	const bool pre_b2b_on = env.b2b_active();
+	const int pre_holes = env.holes();
+	const bool was_empty_hold = (env.hold_piece() == Piece::None);
+
+	const int sent = env.step_and_get_sent(exec_act, true);
+	qpos += (exec_act.use_hold && was_empty_hold) ? 2u : 1u;
+
+	if (traj) {
+		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
+			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes, kill_focus);
+		traj->push_back(std::move(rec));
+	}
+	return sent;
+}
+
+// 对手 zzz_toj_v08.dll 一步执行 + 可选公开棋步示范采样（仅在 ZZZ 胜局/高效率局写入，严禁篡改或读内存）
+int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std::size_t& qpos,
+	int level, int player, bool can180, std::vector<AdvStepRec>* imitate_traj, std::atomic<std::uint64_t>& zzz_err) {
+	const auto n6 = bag.slice6(qpos);
+	env.sync_preview(n6);
+	const std::string path = client.think(env.board_map(), env.current_piece(), env.hold_piece(),
+		env.can_hold_now(), n6, env.b2b_count(), env.combo_count(), env.pending_garbage(), level, player, can180);
+	auto [act, ok] = execute_misa_path(env.board_map(), env.current_piece(), env.hold_piece(),
+		env.can_hold_now(), n6[0], kDefaultDySpawn, path);
+	if (!ok) {
+		zzz_err.fetch_add(1, std::memory_order_relaxed);
+		pw::TetrisEnv::Action fb[16];
+		if (env.fill_legal_actions_buf(fb, nullptr, 16) > 0) act = fb[0];
+	}
+
+	AdvStepRec rec{};
+	if (imitate_traj && ok) {
+		pw::TetrisEnv::Action cands[16];
+		double scores[16]{};
+		const int nc = env.fill_legal_actions_buf(cands, scores, 12);
+		int match = -1;
+		for (int i = 0; i < nc; ++i) {
+			if (cands[i] == act) { match = i; break; }
+		}
+		int total_k = nc;
+		if (match < 0 && total_k < 13) {
+			match = total_k;
+			cands[total_k] = act;
+			scores[total_k] = (nc > 0) ? scores[0] : 0.0;
+			++total_k;
+		}
+		if (total_k >= 2 && match >= 0) {
+			rec.cands.reserve(static_cast<std::size_t>(total_k));
+			rec.chosen = static_cast<std::size_t>(match);
+			const double zsc_ref = (std::max)(scores[0], scores[match]) + 2.0;
+			const float other_pol = 0.15f / static_cast<float>(total_k - 1);
+			for (int i = 0; i < total_k; ++i) {
+				auto copy = env;
+				copy.step(cands[i]);
+				const double abs_s = (i == match) ? zsc_ref : (std::min)(scores[i], zsc_ref - 1.5);
+				const float mv = static_cast<float>(std::clamp(abs_s / 10.0, -5.0, 5.0));
+				rec.cands.push_back(copy.make_snap(mv, (i == match) ? 0.85f : other_pol));
+			}
+		}
+	}
+
+	const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits(),
+		pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
+		pre_pc = env.pc_count(), pre_wt = env.waste_t(), pre_wi = env.waste_i(),
+		pre_cts = env.compound_tslots(), pre_atk = env.total_attack();
+	const bool pre_b2b_on = env.b2b_active();
+	const int pre_holes = env.holes();
+	const bool was_empty_hold = (env.hold_piece() == Piece::None);
+
+	const int sent = env.step_and_get_sent(act, false);
+	qpos += (act.use_hold && was_empty_hold) ? 2u : 1u;
+
+	if (imitate_traj) {
+		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
+			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes);
+		imitate_traj->push_back(std::move(rec));
+	}
+	return sent;
+}
+
+// 模式 1：纯 PW-HBTS 对抗 zzz_toj_v08.dll 并行训练数据采样（--mode zzz-gen）
+int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
+	NNUEEngine writer;
+	if (!writer.open_writer(o.gen_data)) {
+		utils::console("zzz-gen open failed: {}\n", o.gen_data);
+		return 1;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	std::atomic<std::uint32_t> gid{ 0 }, zzz_groups{ 0 };
+	std::atomic<int> next_game{ 0 }, wins{ 0 }, losses{ 0 }, draws{ 0 };
+	std::atomic<std::uint64_t> total_sims{ 0 }, zzz_err{ 0 }, sum_pcs{ 0 };
+	const int nw = (std::min)(o.threads, (std::max)(1, o.games));
+
+	async::thread_pool pool(static_cast<std::size_t>(nw));
+	std::vector<std::future<void>> futs;
+	futs.reserve(static_cast<std::size_t>(nw));
+	for (int w = 0; w < nw; ++w) {
+		futs.push_back(pool.enqueue([&]() {
+			ZzzDllClient zzz(o.zzz_worker, o.zzz_dll);
+			TreeContext tree;
+			for (;;) {
+				const int g = next_game.fetch_add(1, std::memory_order_relaxed);
+				if (g >= o.games) break;
+				tree.reset();
+				const unsigned game_seed = o.seed + static_cast<unsigned>(g) * 7919u;
+				BagStream b_self(game_seed), b_opp(game_seed + 131u);
+				std::size_t q_self = 1, q_opp = 1;
+				const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
+				TetrisMap m_self(10, 40), m_opp(10, 40);
+				pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
+					std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
+					static_cast<std::uint64_t>(game_seed) + 17ULL, nn, false, o.leaf_only_nnue);
+				pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
+					std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
+					static_cast<std::uint64_t>(game_seed) + 29ULL, nullptr);
+
+				std::vector<AdvStepRec> tr_self, tr_opp;
+				tr_self.reserve(static_cast<std::size_t>(o.pieces));
+				if (o.imitate_zzz) tr_opp.reserve(static_cast<std::size_t>(o.pieces));
+				const bool self_first = ((g & 1) == 0);
+
+				for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
+					const std::uint64_t sseed = static_cast<std::uint64_t>(game_seed) * 10007ULL + static_cast<std::uint64_t>(turn) * 3ULL;
+					if (self_first) {
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self,
+							static_cast<std::size_t>(o.a_budget), o.eval_ms, sseed, true, &tr_self, total_sims);
+						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
+						if (env_self.is_terminal() || env_opp.is_terminal()) break;
+						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp,
+							o.zzz_level, 1, o.can180, o.imitate_zzz ? &tr_opp : nullptr, zzz_err);
+						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
+					}
+					else {
+						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp,
+							o.zzz_level, 0, o.can180, o.imitate_zzz ? &tr_opp : nullptr, zzz_err);
+						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
+						if (env_self.is_terminal() || env_opp.is_terminal()) break;
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self,
+							static_cast<std::size_t>(o.a_budget), o.eval_ms, sseed, true, &tr_self, total_sims);
+						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
+					}
+				}
+				const bool s_dead = env_self.is_terminal(), o_dead = env_opp.is_terminal();
+				if (!s_dead && o_dead) wins.fetch_add(1, std::memory_order_relaxed);
+				else if (s_dead && !o_dead) losses.fetch_add(1, std::memory_order_relaxed);
+				else draws.fetch_add(1, std::memory_order_relaxed);
+				sum_pcs.fetch_add(env_self.pieces(), std::memory_order_relaxed);
+
+				const float term_s = compute_adv_terminal(s_dead, o_dead, env_self.pieces(), env_self.net(), env_opp.net());
+				flush_adv_episode(writer, gid, tr_self, term_s, 0.55f);
+
+				// ZZZ 示范轨迹注入：仅在 ZZZ 获胜或高效率局采集，加速 NNUE 吸收顶级 TOJ 布局与 APL 直觉
+				if (o.imitate_zzz && !tr_opp.empty() && ((s_dead && !o_dead) || env_opp.app() >= 0.78)) {
+					const auto before = gid.load(std::memory_order_relaxed);
+					const float term_o = compute_adv_terminal(o_dead, s_dead, env_opp.pieces(), env_opp.net(), env_self.net());
+					flush_adv_episode(writer, gid, tr_opp, term_o, 0.75f);
+					zzz_groups.fetch_add(gid.load(std::memory_order_relaxed) - before, std::memory_order_relaxed);
+				}
+			}
+		}));
+	}
+	for (auto& f : futs) f.get();
+
+	const auto total = writer.close_writer();
+	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	const double ng = static_cast<double>((std::max)(1, o.games));
+	utils::console("ZZZ_GEN_SUMMARY games={} wins={} losses={} draws={} wr={:.3f} surv_pcs={:.1f} samples={} groups={} zzz_groups={} zzz_err={} sims={} time={:.2f}s path={}\n",
+		o.games, wins.load(), losses.load(), draws.load(),
+		double(wins.load()) / ng, double(sum_pcs.load()) / ng,
+		total, gid.load(), zzz_groups.load(), zzz_err.load(), total_sims.load(), sec, o.gen_data);
+	return 0;
+}
+
+// 模式 2：纯 PW-HBTS vs zzz_toj_v08.dll 对称种子并行 1v1 量化评测（--mode zzz-eval）
+int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
+	struct MatchRes {
+		std::size_t pcs = 0, opp_pcs = 0, atk = 0, sent = 0, opp_atk = 0;
+		std::size_t s1 = 0, s2 = 0, s3 = 0, t4 = 0, t0 = 0, t1 = 0, t2 = 0, t3 = 0, wt = 0, wi = 0, ctslot = 0, pc = 0, combo = 0, burst = 0;
+		double app = 0, opp_app = 0, apl = 0, opp_apl = 0, apbc = 0, b2b = 0, cancel = 0, holes = 0;
+		int mh = 0;
+		int outcome = 0; // +1 win, -1 loss, 0 draw
+	};
+	const int n_games = (o.eval_games > 0) ? o.eval_games : (std::max)(2, o.games);
+	const auto t0 = std::chrono::steady_clock::now();
+	std::vector<MatchRes> res(static_cast<std::size_t>(n_games));
+	std::atomic<int> next_g{ 0 };
+	std::atomic<std::uint64_t> total_sims{ 0 }, zzz_err{ 0 };
+	const int nw = (std::min)(o.threads, (std::max)(1, n_games));
+
+	std::ofstream live;
+	if (!o.live_out.empty()) live.open(o.live_out, std::ios::out | std::ios::trunc);
+	std::mutex live_mtx;
+
+	async::thread_pool pool(static_cast<std::size_t>(nw));
+	std::vector<std::future<void>> futs;
+	futs.reserve(static_cast<std::size_t>(nw));
+	for (int w = 0; w < nw; ++w) {
+		futs.push_back(pool.enqueue([&]() {
+			ZzzDllClient zzz(o.zzz_worker, o.zzz_dll);
+			const std::string opp_name = zzz.query_name(o.zzz_level);
+			TreeContext tree;
+			for (;;) {
+				const int g = next_g.fetch_add(1, std::memory_order_relaxed);
+				if (g >= n_games) break;
+				tree.reset();
+				// 对称配对种子：每组 pair = g/2 互换先手，严格消除先手偏差与随机队列噪声
+				const unsigned pair_seed = o.seed + static_cast<unsigned>(g / 2) * 1009u;
+				const bool self_first = ((g & 1) == 0);
+				BagStream b_self(self_first ? pair_seed : (pair_seed + 503u));
+				BagStream b_opp(self_first ? (pair_seed + 503u) : pair_seed);
+				std::size_t q_self = 1, q_opp = 1;
+				const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
+				TetrisMap m_self(10, 40), m_opp(10, 40);
+				pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
+					std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
+					static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), nn, false, o.leaf_only_nnue);
+				pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
+					std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
+					static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), nullptr);
+
+				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
+				double sum_step_holes = 0.0;
+				int step_cnt = 0;
+				for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
+					const std::uint64_t sseed = static_cast<std::uint64_t>(pair_seed) * 9973ULL + static_cast<std::uint64_t>(g) * 131ULL + static_cast<std::uint64_t>(turn);
+					std::size_t inh = 0;
+					if (self_first) {
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh);
+						sum_step_holes += static_cast<double>(env_self.holes());
+						++step_cnt;
+						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name);
+						if (env_self.is_terminal() || env_opp.is_terminal()) break;
+						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 1, o.can180, nullptr, zzz_err);
+						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
+					}
+					else {
+						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 0, o.can180, nullptr, zzz_err);
+						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
+						if (env_self.is_terminal() || env_opp.is_terminal()) break;
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh);
+						sum_step_holes += static_cast<double>(env_self.holes());
+						++step_cnt;
+						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name);
+					}
+				}
+				MatchRes mr{};
+				mr.pcs = env_self.pieces(); mr.opp_pcs = env_opp.pieces();
+				mr.atk = env_self.total_attack(); mr.sent = env_self.total_sent(); mr.opp_atk = env_opp.total_attack();
+				mr.app = env_self.app(); mr.opp_app = env_opp.app();
+				mr.apl = env_self.apl(); mr.opp_apl = env_opp.apl();
+				mr.apbc = env_self.apbc(); mr.b2b = env_self.b2b_pct(); mr.cancel = env_self.cancel_rate();
+				mr.s1 = env_self.single(); mr.s2 = env_self.double_clear(); mr.s3 = env_self.triple(); mr.t4 = env_self.tetrises();
+				mr.t0 = env_self.t0(); mr.t1 = env_self.t1(); mr.t2 = env_self.t2(); mr.t3 = env_self.t3();
+				mr.wt = env_self.waste_t(); mr.wi = env_self.waste_i(); mr.ctslot = env_self.compound_tslots();
+				mr.pc = env_self.pc_count(); mr.combo = env_self.max_combo(); mr.burst = env_self.max_attack();
+				mr.holes = (step_cnt > 0) ? (sum_step_holes / static_cast<double>(step_cnt)) : static_cast<double>(env_self.holes());
+				mr.mh = env_self.max_height();
+				if (!env_self.is_terminal() && env_opp.is_terminal()) mr.outcome = 1;
+				else if (env_self.is_terminal() && !env_opp.is_terminal()) mr.outcome = -1;
+				else mr.outcome = (env_self.total_sent() > env_opp.total_sent()) ? 1 : (env_self.total_sent() < env_opp.total_sent() ? -1 : 0);
+				res[static_cast<std::size_t>(g)] = mr;
+			}
+		}));
+	}
+	for (auto& f : futs) f.get();
+
+	int wins = 0, losses = 0, draws = 0;
+	std::vector<std::size_t> pcs_list;
+	pcs_list.reserve(static_cast<std::size_t>(n_games));
+	double sum_pcs = 0, sum_app = 0, sum_oapp = 0, sum_apl = 0, sum_oapl = 0, sum_apbc = 0, sum_b2b = 0;
+	double sum_t2_100 = 0, sum_t3_100 = 0, sum_t4 = 0, sum_can = 0, sum_holes = 0, sum_mh = 0;
+	double sum_s1 = 0, sum_s2 = 0, sum_s3 = 0, sum_t0 = 0, sum_t1 = 0, sum_t2r = 0, sum_t3r = 0, sum_wt = 0, sum_wi = 0, sum_cts = 0, sum_pc = 0, sum_cmb = 0, sum_burst = 0;
+	for (int g = 0; g < n_games; ++g) {
+		const auto& r = res[static_cast<std::size_t>(g)];
+		if (r.outcome > 0) ++wins;
+		else if (r.outcome < 0) ++losses;
+		else ++draws;
+		pcs_list.push_back(r.pcs);
+		sum_pcs += double(r.pcs); sum_app += r.app; sum_oapp += r.opp_app;
+		sum_apl += r.apl; sum_oapl += r.opp_apl; sum_apbc += r.apbc; sum_b2b += r.b2b;
+		sum_t2_100 += r.pcs ? 100.0 * double(r.t2) / double(r.pcs) : 0.0;
+		sum_t3_100 += r.pcs ? 100.0 * double(r.t3) / double(r.pcs) : 0.0;
+		sum_t4 += double(r.t4); sum_can += r.cancel; sum_holes += double(r.holes); sum_mh += double(r.mh);
+		sum_s1 += double(r.s1); sum_s2 += double(r.s2); sum_s3 += double(r.s3);
+		sum_t0 += double(r.t0); sum_t1 += double(r.t1); sum_t2r += double(r.t2); sum_t3r += double(r.t3);
+		sum_wt += double(r.wt); sum_wi += double(r.wi); sum_cts += double(r.ctslot);
+		sum_pc += double(r.pc); sum_cmb += double(r.combo); sum_burst += double(r.burst);
+		utils::console("ZZZ_GAME g={} res={} pcs={} app={:.3f}/opp={:.3f} apl={:.2f}/opp={:.2f} b2b={:.1f} t2={} t3={} t4={} s1={} cancel={:.2f} holes={:.2f}\n",
+			g, r.outcome > 0 ? "W" : (r.outcome < 0 ? "L" : "D"), r.pcs, r.app, r.opp_app, r.apl, r.opp_apl,
+			r.b2b, r.t2, r.t3, r.t4, r.s1, r.cancel, r.holes);
+	}
+	std::sort(pcs_list.begin(), pcs_list.end());
+	const double p25_pcs = static_cast<double>(pcs_list[pcs_list.size() / 4]);
+	const double med_pcs = static_cast<double>(pcs_list[pcs_list.size() / 2]);
+	const double n = static_cast<double>((std::max)(1, n_games));
+	const double wr = (double(wins) + 0.5 * double(draws)) / n;
+	const double wr_clamped = std::clamp(wr, 0.02, 0.98);
+	const double elo_est = 2000.0 + 400.0 * std::log10(wr_clamped / (1.0 - wr_clamped));
+	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	utils::console("ZZZ_EVAL_SUMMARY games={} wins={} losses={} draws={} wr={:.4f} surv_pcs={:.1f} p25_pcs={:.1f} med_pcs={:.1f} app={:.4f} opp_app={:.4f} apl={:.3f} opp_apl={:.3f} apbc={:.3f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} t4={:.2f} combo={:.2f} pc={:.2f} burst={:.2f} cancel={:.3f} holes={:.2f} mh={:.2f} s1={:.2f} s2={:.2f} s3={:.2f} t0={:.2f} t1={:.2f} t2={:.2f} t3={:.2f} wt={:.2f} wi={:.2f} ctslot={:.2f} elo_est={:.1f} zzz_err={} time={:.2f}s sims/s={:.0f}\n",
+		n_games, wins, losses, draws, wr, sum_pcs / n, p25_pcs, med_pcs,
+		sum_app / n, sum_oapp / n, sum_apl / n, sum_oapl / n, sum_apbc / n, sum_b2b / n,
+		sum_t2_100 / n, sum_t3_100 / n, sum_t4 / n, sum_cmb / n, sum_pc / n, sum_burst / n,
+		sum_can / n, sum_holes / n, sum_mh / n,
+		sum_s1 / n, sum_s2 / n, sum_s3 / n, sum_t0 / n, sum_t1 / n, sum_t2r / n, sum_t3r / n,
+		sum_wt / n, sum_wi / n, sum_cts / n, elo_est, zzz_err.load(), sec,
+		sec > 0 ? double(total_sims.load()) / sec : 0.0);
+	return 0;
+}
+
+// 模式 3：Stage 3 AlphaZero 纯 PW-HBTS 左右互搏 1v1 自我进化采样（--mode sp-gen）
+int run_sp_gen(const Options& o, const NNUEEngine* nn) {
+	NNUEEngine writer;
+	if (!writer.open_writer(o.gen_data)) {
+		utils::console("sp-gen open failed: {}\n", o.gen_data);
+		return 1;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	std::atomic<std::uint32_t> gid{ 0 };
+	std::atomic<int> next_game{ 0 };
+	std::atomic<std::uint64_t> total_sims{ 0 }, sum_pcs{ 0 };
+	const int nw = (std::min)(o.threads, (std::max)(1, o.games));
+
+	async::thread_pool pool(static_cast<std::size_t>(nw));
+	std::vector<std::future<void>> futs;
+	futs.reserve(static_cast<std::size_t>(nw));
+	for (int w = 0; w < nw; ++w) {
+		futs.push_back(pool.enqueue([&]() {
+			TreeContext t1, t2;
+			for (;;) {
+				const int g = next_game.fetch_add(1, std::memory_order_relaxed);
+				if (g >= o.games) break;
+				t1.reset(); t2.reset();
+				const unsigned game_seed = o.seed + static_cast<unsigned>(g) * 7919u;
+				BagStream b1(game_seed), b2(game_seed + 131u);
+				std::size_t q1 = 1, q2 = 1;
+				const auto i1 = b1.slice6(1), i2 = b2.slice6(1);
+				TetrisMap m1(10, 40), m2(10, 40);
+				pw::TetrisEnv p1(m1, b1.seq[0], Piece::None, true, std::vector<Piece>(i1.begin(), i1.end()),
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 1ULL, nn, false, o.leaf_only_nnue);
+				pw::TetrisEnv p2(m2, b2.seq[0], Piece::None, true, std::vector<Piece>(i2.begin(), i2.end()),
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 2ULL, nn, false, o.leaf_only_nnue);
+
+				std::vector<AdvStepRec> tr1, tr2;
+				tr1.reserve(static_cast<std::size_t>(o.pieces));
+				tr2.reserve(static_cast<std::size_t>(o.pieces));
+				for (int turn = 0; turn < o.pieces && !p1.is_terminal() && !p2.is_terminal(); ++turn) {
+					const std::uint64_t ss = static_cast<std::uint64_t>(game_seed) * 10007ULL + static_cast<std::uint64_t>(turn) * 2ULL;
+					const int s1 = hbts_arena_step(t1, p1, b1, q1, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss, true, &tr1, total_sims, nullptr, true);
+					if (s1 > 0 && !p2.is_terminal()) p2.receive_garbage(s1);
+					if (p1.is_terminal() || p2.is_terminal()) break;
+					const int s2 = hbts_arena_step(t2, p2, b2, q2, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss + 1ULL, true, &tr2, total_sims, nullptr, true);
+					if (s2 > 0 && !p1.is_terminal()) p1.receive_garbage(s2);
+				}
+				sum_pcs.fetch_add(p1.pieces() + p2.pieces(), std::memory_order_relaxed);
+				flush_adv_episode(writer, gid, tr1, compute_adv_terminal(p1.is_terminal(), p2.is_terminal(), p1.pieces(), p1.net(), p2.net(), true), 0.65f, 9.5f);
+				flush_adv_episode(writer, gid, tr2, compute_adv_terminal(p2.is_terminal(), p1.is_terminal(), p2.pieces(), p2.net(), p1.net(), true), 0.65f, 9.5f);
+			}
+		}));
+	}
+	for (auto& f : futs) f.get();
+	const auto total = writer.close_writer();
+	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	utils::console("SP_GEN_SUMMARY games={} avg_pcs={:.1f} samples={} groups={} sims={} time={:.2f}s path={}\n",
+		o.games, double(sum_pcs.load()) / double((std::max)(1, o.games * 2)), total, gid.load(), total_sims.load(), sec, o.gen_data);
+	return 0;
+}
+
+// 模式 4：Stage 3 AlphaZero 对称种子 1v1 冠军擂台赛（--mode sp-arena --nnue cand.nnue --opp-nnue champ.nnue）
+int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* opp_nn) {
+	struct MatchRes { std::size_t pcs = 0; double app = 0, opp_app = 0, apl = 0, opp_apl = 0, b2b = 0, cancel = 0; int holes = 0, outcome = 0; };
+	const int n_games = (o.eval_games > 0) ? o.eval_games : (std::max)(2, o.games);
+	const auto t0 = std::chrono::steady_clock::now();
+	std::vector<MatchRes> res(static_cast<std::size_t>(n_games));
+	std::atomic<int> next_g{ 0 };
+	std::atomic<std::uint64_t> total_sims{ 0 };
+	const int nw = (std::min)(o.threads, (std::max)(1, n_games));
+
+	std::ofstream live;
+	if (!o.live_out.empty()) live.open(o.live_out, std::ios::out | std::ios::trunc);
+	std::mutex live_mtx;
+
+	async::thread_pool pool(static_cast<std::size_t>(nw));
+	std::vector<std::future<void>> futs;
+	futs.reserve(static_cast<std::size_t>(nw));
+	for (int w = 0; w < nw; ++w) {
+		futs.push_back(pool.enqueue([&]() {
+			TreeContext t_cand, t_opp;
+			for (;;) {
+				const int g = next_g.fetch_add(1, std::memory_order_relaxed);
+				if (g >= n_games) break;
+				t_cand.reset(); t_opp.reset();
+				const unsigned pair_seed = o.seed + static_cast<unsigned>(g / 2) * 1009u;
+				const bool cand_first = ((g & 1) == 0);
+				BagStream b_c(cand_first ? pair_seed : (pair_seed + 503u));
+				BagStream b_o(cand_first ? (pair_seed + 503u) : pair_seed);
+				std::size_t q_c = 1, q_o = 1;
+				const auto ic = b_c.slice6(1), io = b_o.slice6(1);
+				TetrisMap mc(10, 40), mo(10, 40);
+				pw::TetrisEnv env_c(mc, b_c.seq[0], Piece::None, true, std::vector<Piece>(ic.begin(), ic.end()),
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), cand_nn, false, o.leaf_only_nnue);
+				pw::TetrisEnv env_o(mo, b_o.seq[0], Piece::None, true, std::vector<Piece>(io.begin(), io.end()),
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), opp_nn, false, o.leaf_only_nnue);
+
+				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
+				for (int turn = 0; turn < o.pieces && !env_c.is_terminal() && !env_o.is_terminal(); ++turn) {
+					const std::uint64_t ss = static_cast<std::uint64_t>(pair_seed) * 9973ULL + static_cast<std::uint64_t>(g) * 131ULL + static_cast<std::uint64_t>(turn) * 2ULL;
+					std::size_t inh = 0;
+					if (cand_first) {
+						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh);
+						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE");
+						if (env_c.is_terminal() || env_o.is_terminal()) break;
+						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
+						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
+					}
+					else {
+						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
+						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
+						if (env_c.is_terminal() || env_o.is_terminal()) break;
+						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh);
+						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE");
+					}
+				}
+				MatchRes mr{};
+				mr.pcs = env_c.pieces(); mr.app = env_c.app(); mr.opp_app = env_o.app();
+				mr.apl = env_c.apl(); mr.opp_apl = env_o.apl(); mr.b2b = env_c.b2b_pct();
+				mr.cancel = env_c.cancel_rate(); mr.holes = env_c.holes();
+				if (!env_c.is_terminal() && env_o.is_terminal()) mr.outcome = 1;
+				else if (env_c.is_terminal() && !env_o.is_terminal()) mr.outcome = -1;
+				else mr.outcome = (env_c.total_sent() > env_o.total_sent()) ? 1 : (env_c.total_sent() < env_o.total_sent() ? -1 : 0);
+				res[static_cast<std::size_t>(g)] = mr;
+			}
+		}));
+	}
+	for (auto& f : futs) f.get();
+
+	int wins = 0, losses = 0, draws = 0;
+	double sum_pcs = 0, sum_app = 0, sum_oapp = 0, sum_apl = 0, sum_oapl = 0;
+	for (int g = 0; g < n_games; ++g) {
+		const auto& r = res[static_cast<std::size_t>(g)];
+		if (r.outcome > 0) ++wins; else if (r.outcome < 0) ++losses; else ++draws;
+		sum_pcs += double(r.pcs); sum_app += r.app; sum_oapp += r.opp_app; sum_apl += r.apl; sum_oapl += r.opp_apl;
+	}
+	const double n = static_cast<double>((std::max)(1, n_games));
+	const double wr = (double(wins) + 0.5 * double(draws)) / n;
+	const double wr_c = std::clamp(wr, 0.02, 0.98);
+	const double elo_delta = 400.0 * std::log10(wr_c / (1.0 - wr_c));
+	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	utils::console("ARENA_SUMMARY games={} wins={} losses={} draws={} wr={:.4f} surv_pcs={:.1f} app={:.4f} opp_app={:.4f} apl={:.3f} opp_apl={:.3f} elo_delta={:.1f} time={:.2f}s\n",
+		n_games, wins, losses, draws, wr, sum_pcs / n, sum_app / n, sum_oapp / n, sum_apl / n, sum_oapl / n, elo_delta, sec);
+	return 0;
+}
+
+// 模式 5：单线程 100ms 纯 PW-HBTS 算力与 NNUE 吞吐实测基准（--mode bench100）
+int run_bench100(const Options& o, const NNUEEngine* nn) {
+	const int moves = (o.pieces > 0 && o.pieces < 200) ? o.pieces : 25;
+	const int ms = (o.eval_ms > 0) ? o.eval_ms : 100;
+	BagStream bag(o.seed);
+	std::size_t qpos = 1;
+	const auto init6 = bag.slice6(1);
+	TetrisMap map(10, 40);
+	pw::TetrisEnv env(map, bag.seq[0], Piece::None, true, std::vector<Piece>(init6.begin(), init6.end()),
+		0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(o.seed) + 1ULL, nn, false, o.leaf_only_nnue);
+
+	// 1) 微基准：纯 NNUEEngine::eval() 原始单次延迟（ns/eval）
+	double raw_eval_ns = 0.0;
+	if (nn) {
+		NNUEAcc acc{};
+		std::uint16_t r20[20]{ 0x3EF, 0x3DF, 0x3DF, 0x3BF, 0x1FF, 0x0FF, 0x07F, 0x03E };
+		nn->refresh_board(acc, r20, 8);
+		std::uint64_t cols[10]{ 0xFF, 0xFF, 0x7F, 0x3F, 0x1F, 0x0F, 0x3F, 0x7F, 0xFF, 0xFF };
+		const std::uint8_t nq[5]{ 1, 2, 3, 4, 5 };
+		constexpr int kIters = 200000;
+		volatile float sink = 0.0f;
+		const auto t0 = std::chrono::steady_clock::now();
+		for (int i = 0; i < kIters; ++i) {
+			const auto out = nn->eval(acc, cols, static_cast<std::uint8_t>(i & 7), 2, nq, 1, 2, 0, 8, 0, true);
+			sink += out.value;
+		}
+		const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		raw_eval_ns = ns / double(kIters);
+		(void)sink;
+	}
+
+	// 2) 真实 100ms 1T 纯 PW-HBTS 对局前瞻测速
+	TreeContext tree;
+	std::uint64_t sum_sims = 0, min_sims = ~0ULL, max_sims = 0, sum_inh = 0;
+	int done = 0;
+	const auto t_start = std::chrono::steady_clock::now();
+	for (int m = 0; m < moves && !env.is_terminal(); ++m) {
+		const auto n6 = bag.slice6(qpos);
+		env.sync_preview(n6);
+		StaticSearchContext cfg{ 60000u, 0, static_cast<std::uint64_t>(o.seed) * 131ULL + static_cast<std::uint64_t>(m), {} };
+		const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+		auto res = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1, dl);
+		sum_sims += res.sims;
+		sum_inh += res.inherited_nodes;
+		if (res.sims < min_sims) min_sims = res.sims;
+		if (res.sims > max_sims) max_sims = res.sims;
+		++done;
+		if (!res.found) break;
+		const bool was_empty = (env.hold_piece() == Piece::None);
+		env.step(res.best);
+		qpos += (res.best.use_hold && was_empty) ? 2u : 1u;
+		if ((m % 5) == 4 && !env.is_terminal()) env.receive_garbage(3);
+	}
+	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+	const double avg_sims = done ? double(sum_sims) / double(done) : 0.0;
+	const double nps = sec > 0 ? double(sum_sims) / sec : 0.0;
+	utils::console("BENCH100_SUMMARY mode={} arch={}-{}-{} ms={} moves={} avg_sims={} min_sims={} max_sims={} avg_inh={} nps={:.0f} raw_eval_ns={:.1f} evals_M_s={:.2f} app={:.3f} apl={:.2f}\n",
+		nn ? "full_nnue" : "heuristic",
+		nn ? nn->hidden1() : 0, nn ? nn->hidden2() : 0, nn ? nn->hidden3() : 0,
+		ms, done, static_cast<std::uint64_t>(avg_sims), (done ? min_sims : 0ULL), max_sims,
+		done ? (sum_inh / static_cast<std::uint64_t>(done)) : 0ULL,
+		nps, raw_eval_ns, raw_eval_ns > 0.0 ? (1000.0 / raw_eval_ns) : 0.0, env.app(), env.apl());
 	return 0;
 }
 
@@ -528,12 +1584,22 @@ int main(int argc, char** argv) {
 	utils::log().cout_color = "";
 
 	const Options o = parse(argc, argv);
-	NNUEEngine nnue;
+	NNUEEngine nnue, opp_nnue;
 	const NNUEEngine* nn = nullptr;
+	const NNUEEngine* opp_nn = nullptr;
 	if (!o.nnue_path.empty()) {
-		if (nnue.load(o.nnue_path)) { nn = &nnue; utils::console("nnue loaded: {}\n", o.nnue_path); }
+		if (nnue.load(o.nnue_path)) { nn = &nnue; utils::console("nnue loaded: {} ({}-{}-{})\n", o.nnue_path, nnue.hidden1(), nnue.hidden2(), nnue.hidden3()); }
 		else utils::console("nnue load failed: {}\n", o.nnue_path);
 	}
+	if (!o.opp_nnue_path.empty()) {
+		if (opp_nnue.load(o.opp_nnue_path)) { opp_nn = &opp_nnue; utils::console("opp_nnue loaded: {} ({}-{}-{})\n", o.opp_nnue_path, opp_nnue.hidden1(), opp_nnue.hidden2(), opp_nnue.hidden3()); }
+		else utils::console("opp_nnue load failed: {}\n", o.opp_nnue_path);
+	}
+	if (o.mode == "zzz-gen") return run_zzz_gen(o, nn);
+	if (o.mode == "zzz-eval") return run_zzz_eval(o, nn);
+	if (o.mode == "sp-gen") return run_sp_gen(o, nn);
+	if (o.mode == "sp-arena") return run_sp_arena(o, nn, opp_nn);
+	if (o.mode == "bench100") return run_bench100(o, nn);
 	if (o.eval_games > 0) return run_eval(o, nn);
 	if (o.expand_depth > 0) return run_expand(o);
 	if (o.stage == "6a") { ref_stage6a(); return 0; }
