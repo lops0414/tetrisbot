@@ -382,6 +382,70 @@ int run_gen_data(const Options& o, const NNUEEngine* nn) {
 	return 0;
 }
 
+// 仅用于 live.jsonl (g == 0) 的精确逐格落子颜色追踪器（零搜索开销，1..7=I/O/T/S/Z/J/L，8=垃圾行）
+struct LiveColorBoard {
+	std::array<std::array<std::uint8_t, 10>, 40> cells{};
+
+	void reset() noexcept { cells = {}; }
+
+	void apply_action(const pw::TetrisEnv::Action& act, const TetrisMap& pre_map,
+		const TetrisMap& post_map, int rise) noexcept {
+		TetrisMap tmp = pre_map;
+		(void)act.land.attach<false>(tmp);
+		const std::uint8_t cid = static_cast<std::uint8_t>(std::clamp(pw::piece_id(act.land.type) + 1, 1, 7));
+		for (const auto& pt : act.land.data().points) {
+			const int gx = act.land.x + pt.x, gy = act.land.y + pt.y;
+			if (static_cast<unsigned>(gx) < 10U && static_cast<unsigned>(gy) < 40U)
+				cells[static_cast<std::size_t>(gy)][static_cast<std::size_t>(gx)] = cid;
+		}
+		std::uint64_t cleared = 0;
+		const int ncl = tmp.clear_lines(&cleared);
+		if (ncl > 0) {
+			std::array<std::array<std::uint8_t, 10>, 40> nxt{};
+			int dst = 0;
+			for (int y = 0; y < 40; ++y) {
+				if ((cleared >> y) & 1ULL) continue;
+				nxt[static_cast<std::size_t>(dst++)] = cells[static_cast<std::size_t>(y)];
+			}
+			cells = nxt;
+		}
+		// 严格按 TetrisEnv 实际顶起行数推入灰阶垃圾行（8），绝不用 roof 高度差误判普通落子！
+		if (rise > 0) {
+			const int r = (std::min)(rise, 40);
+			for (int y = 39; y >= r; --y)
+				cells[static_cast<std::size_t>(y)] = cells[static_cast<std::size_t>(y - r)];
+			for (int y = 0; y < r; ++y) {
+				const std::uint64_t rm = post_map.row(y);
+				for (int x = 0; x < 10; ++x)
+					cells[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] = ((rm >> x) & 1ULL) ? 8U : 0U;
+			}
+		}
+		// 比特精确同步可视区占用状态（仅清理空位；绝不把当前块颜色串染到历史格）
+		std::uint16_t r20[20]{};
+		post_map.to_rows20(r20);
+		for (int y = 0; y < 20; ++y) {
+			for (int x = 0; x < 10; ++x) {
+				if ((r20[y] >> x) & 1U) {
+					if (cells[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] == 0U)
+						cells[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] = 8U;
+				}
+				else {
+					cells[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)] = 0U;
+				}
+			}
+		}
+	}
+
+	[[nodiscard]] std::string encode20() const {
+		std::string s;
+		s.reserve(200);
+		for (int y = 0; y < 20; ++y)
+			for (int x = 0; x < 10; ++x)
+				s.push_back(static_cast<char>('0' + cells[static_cast<std::size_t>(y)][static_cast<std::size_t>(x)]));
+		return s;
+	}
+};
+
 // 全核局级并行量化评估（game 0 同步输出实时盘面到 live_out 供前端观看）
 int run_eval(const Options& o, const NNUEEngine* nn) {
 	struct GameRes {
@@ -419,13 +483,17 @@ int run_eval(const Options& o, const NNUEEngine* nn) {
 				pw::TetrisEnv env(map, cur, Piece::None, true, bag, 0, 0, 0, kDefaultDySpawn, o.seed + g, nn, o.messy_eval);
 				StaticSearchContext cfg{ static_cast<std::size_t>(o.eval_budget), 0, static_cast<std::uint64_t>(o.seed + g), {} };
 				std::size_t g_inh_nodes = 0, g_inh_steps = 0;
+				LiveColorBoard lcb{};
 				while (!env.is_terminal() && env.pieces() < static_cast<std::size_t>(o.pieces)) {
 					auto r = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
 						std::chrono::steady_clock::now() + std::chrono::hours(1));
 					total_sims.fetch_add(r.sims, std::memory_order_relaxed);
 					if (r.inherited_nodes > 0) { g_inh_nodes += r.inherited_nodes; ++g_inh_steps; }
 					if (!r.found) break;
+					TetrisMap pre_m;
+					if (g == 0 && live) pre_m = env.board_map();
 					const int sent = env.step_and_get_sent(r.best);
+					if (g == 0 && live) lcb.apply_action(r.best, pre_m, env.board_map(), env.last_rise());
 					if (o.eval_garbage && sent > 0 && !env.is_terminal()) env.receive_garbage(sent);
 					if (g == 0 && live) {
 						const auto rows = env.rows20();
@@ -451,7 +519,8 @@ int run_eval(const Options& o, const NNUEEngine* nn) {
 							<< ",\"burst\":" << env.max_attack() << ",\"combo\":" << env.max_combo()
 							<< ",\"holes\":" << env.holes() << ",\"mh\":" << env.max_height()
 							<< ",\"crit_h\":" << env.critical_height() << ",\"spawn_y\":" << env.spawn_y()
-							<< ",\"pend\":" << env.pending_garbage() << "}\n";
+							<< ",\"pend\":" << env.pending_garbage()
+							<< ",\"cells\":\"" << lcb.encode20() << "\"}\n";
 						std::lock_guard lk(live_mtx);
 						live << js.str();
 						live.flush();
@@ -860,6 +929,7 @@ struct BagStream {
 
 struct AdvStepRec {
 	std::vector<pw::TetrisEnv::SampleSnap> cands;
+	std::vector<float> cand_heur; // post-move heuristic_board_score() aligned with cands for Residual NNUE targets
 	std::size_t chosen = 0;
 	float reward = 0.0f;
 };
@@ -918,25 +988,28 @@ float compute_adv_terminal(bool self_dead, bool opp_dead, std::size_t self_pcs, 
 }
 
 void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
-	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float g_div = 6.5f) {
+	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float g_div = 6.5f,
+	int start_step = 0) {
+	const int begin_t = (std::max)(0, start_step);
 	float G = terminal;
 	for (int t = static_cast<int>(traj.size()) - 1; t >= 0; --t) {
 		G = traj[static_cast<std::size_t>(t)].reward + 0.94f * G;
-		const float real_v = std::clamp(G / g_div, -5.0f, 5.0f);
+		if (t < begin_t) continue;
+		const float ep_res = std::clamp(G / (g_div * 2.0f), -1.8f, 1.8f);
+		const float outcome_w = 0.45f * anchor_blend;
 		const auto& cs = traj[static_cast<std::size_t>(t)].cands;
 		if (cs.size() < 2) continue;
-		const float chosen_mv = cs[traj[static_cast<std::size_t>(t)].chosen].mcts_v;
 		const std::uint32_t my_gid = gid.fetch_add(1, std::memory_order_relaxed) + 1;
 		for (const auto& sn : cs) {
-			const float anchored = real_v + (sn.mcts_v - chosen_mv);
-			const float vt = std::clamp(anchor_blend * anchored + (1.0f - anchor_blend) * sn.mcts_v, -5.0f, 5.0f);
+			const float vt = std::clamp(sn.mcts_v + outcome_w * ep_res, -2.5f, 2.5f);
 			writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, sn.pol, my_gid);
 		}
 	}
 }
 
 void emit_live_1v1(std::ofstream& live, std::mutex& live_mtx, int game, const pw::TetrisEnv& self,
-	const pw::TetrisEnv& opp, std::size_t inh_nodes, std::string_view opp_name) {
+	const pw::TetrisEnv& opp, std::size_t inh_nodes, std::string_view opp_name,
+	const LiveColorBoard* lcb = nullptr) {
 	if (!live) return;
 	const auto rows = self.rows20();
 	const auto nq = self.next_ids();
@@ -964,8 +1037,9 @@ void emit_live_1v1(std::ofstream& live, std::mutex& live_mtx, int game, const pw
 		<< ",\"pend\":" << self.pending_garbage()
 		<< ",\"opp_name\":\"" << opp_name << "\",\"opp_mh\":" << opp.max_height()
 		<< ",\"opp_app\":" << opp.app() << ",\"opp_apl\":" << opp.apl()
-		<< ",\"opp_atk\":" << opp.total_attack() << ",\"opp_sent\":" << opp.total_sent()
-		<< "}\n";
+		<< ",\"opp_atk\":" << opp.total_attack() << ",\"opp_sent\":" << opp.total_sent();
+	if (lcb) js << ",\"cells\":\"" << lcb->encode20() << "\"";
+	js << "}\n";
 	std::lock_guard lk(live_mtx);
 	live << js.str();
 	live.flush();
@@ -975,7 +1049,7 @@ void emit_live_1v1(std::ofstream& live, std::mutex& live_mtx, int game, const pw
 int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::size_t& qpos,
 	std::size_t budget, int limit_ms, std::uint64_t step_seed, bool open_explore,
 	std::vector<AdvStepRec>* traj, std::atomic<std::uint64_t>& total_sims, std::size_t* out_inh = nullptr,
-	bool kill_focus = false) {
+	bool kill_focus = false, pw::TetrisEnv::Action* out_act = nullptr) {
 	const auto n6 = bag.slice6(qpos);
 	env.sync_preview(n6);
 	StaticSearchContext cfg{ budget, 0, step_seed, {} };
@@ -986,7 +1060,9 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 	total_sims.fetch_add(result.sims, std::memory_order_relaxed);
 	if (out_inh) *out_inh = result.inherited_nodes;
 	if (!result.found || result.roots.empty()) {
-		env.step(pw::TetrisEnv::Action{ TetrisNode::spawn(env.current_piece(), &env.board_map(), kDefaultDySpawn).drop(env.board_map()), false });
+		const pw::TetrisEnv::Action fb{ TetrisNode::spawn(env.current_piece(), &env.board_map(), kDefaultDySpawn).drop(env.board_map()), false };
+		if (out_act) *out_act = fb;
+		env.step(fb);
 		return 0;
 	}
 
@@ -994,6 +1070,7 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 	if (traj && result.roots.size() >= 2) {
 		const std::size_t K = (std::min)(std::size_t{ 12 }, result.roots.size());
 		rec.cands.reserve(K + 4);
+		rec.cand_heur.reserve(K + 4);
 		double sharp_sum = 0.0, sharp_w[16]{};
 		for (std::size_t k = 0; k < K; ++k) {
 			sharp_w[k] = std::pow(static_cast<double>((std::max)(std::size_t{ 1 }, result.roots[k].visits)), 1.35);
@@ -1006,11 +1083,13 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 			const double rv = result.roots[k].has_best
 				? (0.80 * result.roots[k].best_v + 0.20 * result.roots[k].ci.mean)
 				: result.roots[k].ci.mean;
-			const double rv_abs = result.root_board + rv;
-			const float mv = static_cast<float>(std::clamp(rv_abs / 10.0, -5.0, 5.0));
+			const double hb = copy.heuristic_board_score();
+			// Residual NNUE 目标：搜索绝对总分减去 post-move 2D 启发式基座，专攻“搜索看到但静态启发漏掉的残差”！
+			const float mv = static_cast<float>(std::clamp(((result.root_board + rv) - hb) / 10.0, -5.0, 5.0));
 			rec.cands.push_back(copy.make_snap(mv, static_cast<float>(sharp_w[k] / sharp_sum)));
+			rec.cand_heur.push_back(static_cast<float>(hb));
 		}
-		// OOD 负样本注入（统一绝对状态值 /10.0 尺度）
+		// OOD 负样本注入（统一残差 /10.0 尺度）
 		pw::TetrisEnv::Action raw[160];
 		const int rn = env.enumerate_raw_actions(raw, 160);
 		int added_neg = 0;
@@ -1024,8 +1103,11 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 			auto copy = env;
 			copy.reset_search_path();
 			copy.step(neg);
-			const double neg_abs = result.root_board + copy.evaluate_fair(result.root_board, result.root_prior_rate);
-			rec.cands.push_back(copy.make_snap(static_cast<float>(std::clamp(neg_abs / 10.0, -5.0, 5.0)), 0.0f));
+			const double neg_v = copy.evaluate_fair(result.root_board, result.root_prior_rate);
+			const double hb = copy.heuristic_board_score();
+			const float mv = static_cast<float>(std::clamp(((result.root_board + neg_v) - hb) / 10.0, -5.0, 5.0));
+			rec.cands.push_back(copy.make_snap(mv, 0.0f));
+			rec.cand_heur.push_back(static_cast<float>(hb));
 			++added_neg;
 		}
 	}
@@ -1049,6 +1131,7 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 			}
 		}
 	}
+	if (out_act) *out_act = exec_act;
 
 	const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits(),
 		pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
@@ -1102,15 +1185,18 @@ int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std
 		}
 		if (total_k >= 2 && match >= 0) {
 			rec.cands.reserve(static_cast<std::size_t>(total_k));
+			rec.cand_heur.reserve(static_cast<std::size_t>(total_k));
 			rec.chosen = static_cast<std::size_t>(match);
-			const double zsc_ref = (std::max)(scores[0], scores[match]) + 2.0;
+			const double zsc_ref = (std::max)(scores[0], scores[match]) + 4.0;
 			const float other_pol = 0.15f / static_cast<float>(total_k - 1);
 			for (int i = 0; i < total_k; ++i) {
 				auto copy = env;
 				copy.step(cands[i]);
-				const double abs_s = (i == match) ? zsc_ref : (std::min)(scores[i], zsc_ref - 1.5);
-				const float mv = static_cast<float>(std::clamp(abs_s / 10.0, -5.0, 5.0));
+				const double hb = copy.heuristic_board_score();
+				const double abs_s = (i == match) ? zsc_ref : (std::min)(scores[i], zsc_ref - 2.5);
+				const float mv = static_cast<float>(std::clamp((abs_s - hb) / 10.0, -5.0, 5.0));
 				rec.cands.push_back(copy.make_snap(mv, (i == match) ? 0.85f : other_pol));
+				rec.cand_heur.push_back(static_cast<float>(hb));
 			}
 		}
 	}
@@ -1203,13 +1289,18 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				sum_pcs.fetch_add(env_self.pieces(), std::memory_order_relaxed);
 
 				const float term_s = compute_adv_terminal(s_dead, o_dead, env_self.pieces(), env_self.net(), env_opp.net());
-				flush_adv_episode(writer, gid, tr_self, term_s, 0.55f);
+				const bool self_high_quality = (!s_dead && o_dead) || (env_self.pieces() >= 140 && env_self.app() >= 0.82);
+				// 消除策略标签自相矛盾：模仿 ZZZ 阶段，早死/低效负局仅保留最后 24 步防暴毙样本，避免用弱着法稀释政策头！
+				const int self_start = (o.imitate_zzz && !self_high_quality)
+					? (std::max)(0, static_cast<int>(tr_self.size()) - 24)
+					: 0;
+				flush_adv_episode(writer, gid, tr_self, term_s, 0.55f, 6.5f, self_start);
 
 				// ZZZ 示范轨迹注入：仅在 ZZZ 获胜或高效率局采集，加速 NNUE 吸收顶级 TOJ 布局与 APL 直觉
-				if (o.imitate_zzz && !tr_opp.empty() && ((s_dead && !o_dead) || env_opp.app() >= 0.78)) {
+				if (o.imitate_zzz && !tr_opp.empty() && ((s_dead && !o_dead) || env_opp.app() >= 0.80)) {
 					const auto before = gid.load(std::memory_order_relaxed);
 					const float term_o = compute_adv_terminal(o_dead, s_dead, env_opp.pieces(), env_opp.net(), env_self.net());
-					flush_adv_episode(writer, gid, tr_opp, term_o, 0.75f);
+					flush_adv_episode(writer, gid, tr_opp, term_o, 0.65f, 6.5f, 0);
 					zzz_groups.fetch_add(gid.load(std::memory_order_relaxed) - before, std::memory_order_relaxed);
 				}
 			}
@@ -1277,15 +1368,20 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
 				double sum_step_holes = 0.0;
 				int step_cnt = 0;
+				LiveColorBoard lcb{};
 				for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
 					const std::uint64_t sseed = static_cast<std::uint64_t>(pair_seed) * 9973ULL + static_cast<std::uint64_t>(g) * 131ULL + static_cast<std::uint64_t>(turn);
 					std::size_t inh = 0;
 					if (self_first) {
-						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh);
+						TetrisMap pre_m;
+						pw::TetrisEnv::Action act{};
+						if (g == 0 && live) pre_m = env_self.board_map();
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
+						if (g == 0 && live) lcb.apply_action(act, pre_m, env_self.board_map(), env_self.last_rise());
 						sum_step_holes += static_cast<double>(env_self.holes());
 						++step_cnt;
 						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
-						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name, &lcb);
 						if (env_self.is_terminal() || env_opp.is_terminal()) break;
 						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 1, o.can180, nullptr, zzz_err);
 						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
@@ -1294,11 +1390,15 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 0, o.can180, nullptr, zzz_err);
 						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
 						if (env_self.is_terminal() || env_opp.is_terminal()) break;
-						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh);
+						TetrisMap pre_m;
+						pw::TetrisEnv::Action act{};
+						if (g == 0 && live) pre_m = env_self.board_map();
+						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
+						if (g == 0 && live) lcb.apply_action(act, pre_m, env_self.board_map(), env_self.last_rise());
 						sum_step_holes += static_cast<double>(env_self.holes());
 						++step_cnt;
 						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
-						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name);
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name, &lcb);
 					}
 				}
 				MatchRes mr{};
@@ -1353,7 +1453,8 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	const double n = static_cast<double>((std::max)(1, n_games));
 	const double wr = (double(wins) + 0.5 * double(draws)) / n;
 	const double wr_clamped = std::clamp(wr, 0.02, 0.98);
-	const double elo_est = 2000.0 + 400.0 * std::log10(wr_clamped / (1.0 - wr_clamped));
+	// ZZZ L8 绝对基准标尺锚定为 1500.0 Elo（对齐 Stage 3 PFSP 名人堂联赛规格）
+	const double elo_est = 1500.0 + 400.0 * std::log10(wr_clamped / (1.0 - wr_clamped));
 	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	utils::console("ZZZ_EVAL_SUMMARY games={} wins={} losses={} draws={} wr={:.4f} surv_pcs={:.1f} p25_pcs={:.1f} med_pcs={:.1f} app={:.4f} opp_app={:.4f} apl={:.3f} opp_apl={:.3f} apbc={:.3f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} t4={:.2f} combo={:.2f} pc={:.2f} burst={:.2f} cancel={:.3f} holes={:.2f} mh={:.2f} s1={:.2f} s2={:.2f} s3={:.2f} t0={:.2f} t1={:.2f} t2={:.2f} t3={:.2f} wt={:.2f} wi={:.2f} ctslot={:.2f} elo_est={:.1f} zzz_err={} time={:.2f}s sims/s={:.0f}\n",
 		n_games, wins, losses, draws, wr, sum_pcs / n, p25_pcs, med_pcs,
@@ -1366,16 +1467,18 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	return 0;
 }
 
-// 模式 3：Stage 3 AlphaZero 纯 PW-HBTS 左右互搏 1v1 自我进化采样（--mode sp-gen）
-int run_sp_gen(const Options& o, const NNUEEngine* nn) {
+// 模式 3：Stage 3 AlphaZero 纯 PW-HBTS 1v1 自我进化 / 异构名人堂采样（--mode sp-gen [--opp-nnue ...]）
+int run_sp_gen(const Options& o, const NNUEEngine* nn, const NNUEEngine* opp_nn) {
 	NNUEEngine writer;
 	if (!writer.open_writer(o.gen_data)) {
 		utils::console("sp-gen open failed: {}\n", o.gen_data);
 		return 1;
 	}
+	const bool hetero = (opp_nn != nullptr);
+	const NNUEEngine* p2_nn = hetero ? opp_nn : nn;
 	const auto t0 = std::chrono::steady_clock::now();
 	std::atomic<std::uint32_t> gid{ 0 };
-	std::atomic<int> next_game{ 0 };
+	std::atomic<int> next_game{ 0 }, wins{ 0 }, losses{ 0 }, draws{ 0 };
 	std::atomic<std::uint64_t> total_sims{ 0 }, sum_pcs{ 0 };
 	const int nw = (std::min)(o.threads, (std::max)(1, o.games));
 
@@ -1390,6 +1493,7 @@ int run_sp_gen(const Options& o, const NNUEEngine* nn) {
 				if (g >= o.games) break;
 				t1.reset(); t2.reset();
 				const unsigned game_seed = o.seed + static_cast<unsigned>(g) * 7919u;
+				const bool p1_first = ((g & 1) == 0);
 				BagStream b1(game_seed), b2(game_seed + 131u);
 				std::size_t q1 = 1, q2 = 1;
 				const auto i1 = b1.slice6(1), i2 = b2.slice6(1);
@@ -1397,30 +1501,49 @@ int run_sp_gen(const Options& o, const NNUEEngine* nn) {
 				pw::TetrisEnv p1(m1, b1.seq[0], Piece::None, true, std::vector<Piece>(i1.begin(), i1.end()),
 					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 1ULL, nn, false, o.leaf_only_nnue);
 				pw::TetrisEnv p2(m2, b2.seq[0], Piece::None, true, std::vector<Piece>(i2.begin(), i2.end()),
-					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 2ULL, nn, false, o.leaf_only_nnue);
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 2ULL, p2_nn, false, o.leaf_only_nnue);
 
 				std::vector<AdvStepRec> tr1, tr2;
 				tr1.reserve(static_cast<std::size_t>(o.pieces));
 				tr2.reserve(static_cast<std::size_t>(o.pieces));
 				for (int turn = 0; turn < o.pieces && !p1.is_terminal() && !p2.is_terminal(); ++turn) {
 					const std::uint64_t ss = static_cast<std::uint64_t>(game_seed) * 10007ULL + static_cast<std::uint64_t>(turn) * 2ULL;
-					const int s1 = hbts_arena_step(t1, p1, b1, q1, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss, true, &tr1, total_sims, nullptr, true);
-					if (s1 > 0 && !p2.is_terminal()) p2.receive_garbage(s1);
-					if (p1.is_terminal() || p2.is_terminal()) break;
-					const int s2 = hbts_arena_step(t2, p2, b2, q2, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss + 1ULL, true, &tr2, total_sims, nullptr, true);
-					if (s2 > 0 && !p1.is_terminal()) p1.receive_garbage(s2);
+					if (p1_first) {
+						const int s1 = hbts_arena_step(t1, p1, b1, q1, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss, true, &tr1, total_sims, nullptr, true);
+						if (s1 > 0 && !p2.is_terminal()) p2.receive_garbage(s1);
+						if (p1.is_terminal() || p2.is_terminal()) break;
+						const int s2 = hbts_arena_step(t2, p2, b2, q2, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss + 1ULL, true, &tr2, total_sims, nullptr, true);
+						if (s2 > 0 && !p1.is_terminal()) p1.receive_garbage(s2);
+					}
+					else {
+						const int s2 = hbts_arena_step(t2, p2, b2, q2, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss + 1ULL, true, &tr2, total_sims, nullptr, true);
+						if (s2 > 0 && !p1.is_terminal()) p1.receive_garbage(s2);
+						if (p1.is_terminal() || p2.is_terminal()) break;
+						const int s1 = hbts_arena_step(t1, p1, b1, q1, static_cast<std::size_t>(o.a_budget), o.eval_ms, ss, true, &tr1, total_sims, nullptr, true);
+						if (s1 > 0 && !p2.is_terminal()) p2.receive_garbage(s1);
+					}
 				}
-				sum_pcs.fetch_add(p1.pieces() + p2.pieces(), std::memory_order_relaxed);
-				flush_adv_episode(writer, gid, tr1, compute_adv_terminal(p1.is_terminal(), p2.is_terminal(), p1.pieces(), p1.net(), p2.net(), true), 0.65f, 9.5f);
-				flush_adv_episode(writer, gid, tr2, compute_adv_terminal(p2.is_terminal(), p1.is_terminal(), p2.pieces(), p2.net(), p1.net(), true), 0.65f, 9.5f);
+				const bool d1 = p1.is_terminal(), d2 = p2.is_terminal();
+				if (!d1 && d2) wins.fetch_add(1, std::memory_order_relaxed);
+				else if (d1 && !d2) losses.fetch_add(1, std::memory_order_relaxed);
+				else draws.fetch_add(1, std::memory_order_relaxed);
+				sum_pcs.fetch_add(p1.pieces() + (hetero ? 0 : p2.pieces()), std::memory_order_relaxed);
+
+				flush_adv_episode(writer, gid, tr1, compute_adv_terminal(d1, d2, p1.pieces(), p1.net(), p2.net(), true), 0.65f, 9.5f);
+				// 同构互搏双方全入池；异构名人堂/踢馆战中，仅在对手获胜时吸收其克制策略！
+				if (!hetero || (d1 && !d2)) {
+					flush_adv_episode(writer, gid, tr2, compute_adv_terminal(d2, d1, p2.pieces(), p2.net(), p1.net(), true), 0.65f, 9.5f);
+				}
 			}
 		}));
 	}
 	for (auto& f : futs) f.get();
 	const auto total = writer.close_writer();
 	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-	utils::console("SP_GEN_SUMMARY games={} avg_pcs={:.1f} samples={} groups={} sims={} time={:.2f}s path={}\n",
-		o.games, double(sum_pcs.load()) / double((std::max)(1, o.games * 2)), total, gid.load(), total_sims.load(), sec, o.gen_data);
+	const double denom = double((std::max)(1, hetero ? o.games : (o.games * 2)));
+	utils::console("SP_GEN_SUMMARY games={} hetero={} wins={} losses={} draws={} avg_pcs={:.1f} samples={} groups={} sims={} time={:.2f}s path={}\n",
+		o.games, hetero ? 1 : 0, wins.load(), losses.load(), draws.load(),
+		double(sum_pcs.load()) / denom, total, gid.load(), total_sims.load(), sec, o.gen_data);
 	return 0;
 }
 
@@ -1461,13 +1584,18 @@ int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* 
 					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), opp_nn, false, o.leaf_only_nnue);
 
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
+				LiveColorBoard lcb{};
 				for (int turn = 0; turn < o.pieces && !env_c.is_terminal() && !env_o.is_terminal(); ++turn) {
 					const std::uint64_t ss = static_cast<std::uint64_t>(pair_seed) * 9973ULL + static_cast<std::uint64_t>(g) * 131ULL + static_cast<std::uint64_t>(turn) * 2ULL;
 					std::size_t inh = 0;
 					if (cand_first) {
-						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh);
+						TetrisMap pre_m;
+						pw::TetrisEnv::Action act{};
+						if (g == 0 && live) pre_m = env_c.board_map();
+						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
+						if (g == 0 && live) lcb.apply_action(act, pre_m, env_c.board_map(), env_c.last_rise());
 						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
-						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE");
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE", &lcb);
 						if (env_c.is_terminal() || env_o.is_terminal()) break;
 						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
 						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
@@ -1476,9 +1604,13 @@ int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* 
 						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
 						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
 						if (env_c.is_terminal() || env_o.is_terminal()) break;
-						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh);
+						TetrisMap pre_m;
+						pw::TetrisEnv::Action act{};
+						if (g == 0 && live) pre_m = env_c.board_map();
+						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
+						if (g == 0 && live) lcb.apply_action(act, pre_m, env_c.board_map(), env_c.last_rise());
 						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
-						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE");
+						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE", &lcb);
 					}
 				}
 				MatchRes mr{};
@@ -1597,7 +1729,7 @@ int main(int argc, char** argv) {
 	}
 	if (o.mode == "zzz-gen") return run_zzz_gen(o, nn);
 	if (o.mode == "zzz-eval") return run_zzz_eval(o, nn);
-	if (o.mode == "sp-gen") return run_sp_gen(o, nn);
+	if (o.mode == "sp-gen") return run_sp_gen(o, nn, opp_nn);
 	if (o.mode == "sp-arena") return run_sp_arena(o, nn, opp_nn);
 	if (o.mode == "bench100") return run_bench100(o, nn);
 	if (o.eval_games > 0) return run_eval(o, nn);

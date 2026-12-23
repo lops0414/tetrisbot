@@ -20,6 +20,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -29,6 +30,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+from hall_of_fame import ANCHOR_ELO, ANCHOR_ID, HallOfFameRoster
 BOT = ROOT / "bin" / "Release" / "bot_experiment.exe"
 ZZZ_WORKER = ROOT / "bin-x86" / "Release" / "zzz_worker_x86.exe"
 ZZZ_DLL = ROOT / "misamino_fix" / "zzz_toj_v08.dll"
@@ -142,7 +146,7 @@ def load_evo_state(run_dir: Path, zzz_level: int) -> dict:
         "boss_streak": 0,
         "anchor_fail_streak": 0,
         "generation": 0,
-        "elo": 1600.0,
+        "elo": ANCHOR_ELO,
         "baseline_score": -1e18,
         "baseline_surv_pcs": 0.0,
         "baseline_wr_zzz": 0.0,
@@ -218,16 +222,17 @@ def zzz_gate_check(m: dict, stage: str) -> tuple[bool, list]:
     if stage == "STAGE3_ALPHAZERO":
         specs.extend([
             ("spiral", "wr_champ_pct", ">=", 55.0),
-            ("spiral", "elo", ">=", 2070.0),
+            ("spiral", "wr_hof_pct", ">=", 55.0),
+            ("spiral", "elo", ">=", 1570.0),
         ])
     rows = []
     for grp, k, op, tgt in specs:
         val = m.get(k, 0.0)
         good = (val >= tgt) if op == ">=" else (val <= tgt)
         rows.append((grp, k, val, op, tgt, good))
-    boss_pass = (m.get("wr", 0.0) >= 0.60 and m.get("apl", 0.0) >= 1.30)
+    boss_pass = (m.get("wr", 0.0) >= 0.60 and m.get("apl", 0.0) >= 1.35)
     if stage == "STAGE3_ALPHAZERO":
-        overall = boss_pass and (m.get("wr_champ", 0.0) >= 0.55)
+        overall = boss_pass and (m.get("wr_champ", 0.0) >= 0.55) and (m.get("wr_hof", 0.0) >= 0.55)
     else:
         overall = boss_pass
     return overall, rows
@@ -271,11 +276,13 @@ def main():
             args.eval_threads = max(1, max_cpu_threads - args.gen_threads)
 
     run_dir = Path(args.run_dir)
-    pool_dir = run_dir / "zzz_pool"
+    pool_dir = run_dir / "zzz_pool_v3"
     hof_dir = run_dir / "hall_of_fame"
     run_dir.mkdir(parents=True, exist_ok=True)
     pool_dir.mkdir(parents=True, exist_ok=True)
     hof_dir.mkdir(parents=True, exist_ok=True)
+    roster = HallOfFameRoster(hof_dir, initial_champ_elo=ANCHOR_ELO)
+    roster.scan_bosses()
 
     print(f"[Pure PW-HBTS · ZZZ Adversarial -> AlphaZero Spiral]", flush=True)
     print(f"[CPU Cap] total={total_cpus}T target={cpu_pct:.0f}% -> budget={max_cpu_threads}T "
@@ -361,9 +368,12 @@ def main():
 
             seed = 40000 + idx * 997
             if stage == "STAGE3_ALPHAZERO" and champ.exists():
-                if idx % 5 != 0:
-                    # 80% AlphaZero Pure PW-HBTS Self-Play 1v1
-                    tag = "AlphaZero-SelfPlay"
+                roster.scan_bosses()
+                q_champ, q_pfsp, _q_zzz = roster.sampling_quotas()
+                u = random.random()
+                if u < q_champ:
+                    # 主线推进：当前冠军左右互搏（kill_focus=true）
+                    tag = "AlphaZero-Champ"
                     cmd = [
                         BOT, "--mode", "sp-gen", "--gen-data", tmp,
                         "--nnue", champ,
@@ -372,8 +382,32 @@ def main():
                         "--budget", args.gen_budget,
                         "--seed", seed, "--threads", args.gen_threads,
                     ]
+                elif u < q_champ + q_pfsp:
+                    # PFSP 名人堂 / 踢馆怪加权抽签（p_i ∝ (1 - w_i)^2 + 0.05），池空自动并入 champ
+                    picked = roster.sample_opponents(1)
+                    if picked:
+                        opp = picked[0]
+                        tag = f"PFSP-{opp['id']}"
+                        cmd = [
+                            BOT, "--mode", "sp-gen", "--gen-data", tmp,
+                            "--nnue", champ, "--opp-nnue", opp["path"],
+                            "--games", max(16, args.gen_games),
+                            "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget,
+                            "--seed", seed, "--threads", args.gen_threads,
+                        ]
+                    else:
+                        tag = "AlphaZero-Champ"
+                        cmd = [
+                            BOT, "--mode", "sp-gen", "--gen-data", tmp,
+                            "--nnue", champ,
+                            "--games", max(16, args.gen_games),
+                            "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget,
+                            "--seed", seed, "--threads", args.gen_threads,
+                        ]
                 else:
-                    # 20% Anti-forgetting anchor games vs ZZZ L8 (pure RL, no imitation bias)
+                    # 外部锚点 ZZZ L8 防遗忘（wr_zzz >= 90% 连续 3 轮后自动降频至 5%）
                     tag = "ZZZ-Anchor-RL"
                     cmd = [
                         BOT, "--mode", "zzz-gen", "--gen-data", tmp,
@@ -477,7 +511,11 @@ def main():
                 new_champ = False
 
                 if stage == "STAGE3_ALPHAZERO" and cand_path is not None and champ.exists():
-                    # Stage 3: 20-game symmetric Arena cand vs champ + 10-game ZZZ L8 anti-forgetting anchor
+                    # Stage 3 三道门禁：
+                    #   1) 卫冕战 (20g 对称): cand vs champ_v{K}, 要求 wr_champ >= 55%
+                    #   2) 名人堂抽检 (10g 对称): PFSP 抽取 2 名 hof/boss 各 5g, 要求综合 wr_hof >= 55%
+                    #   3) 锚点回归 (10g 对称): cand vs ZZZ L8 (锁定 1500 Elo), 要求 wr_zzz >= 60%
+                    roster.scan_bosses()
                     out_sp = run_managed([
                         BOT, "--mode", "sp-arena",
                         "--nnue", cand_path, "--opp-nnue", champ,
@@ -487,6 +525,28 @@ def main():
                         "--seed", 9200, "--threads", args.eval_threads,
                     ])
                     arena_m = parse_arena_eval(out_sp)
+
+                    # Gate 2: 名人堂 PFSP 抽检（池为空时复用 wr_champ）
+                    hof_picks = roster.sample_opponents(2)
+                    hof_games_total = 0
+                    hof_score_total = 0.0
+                    hof_results: list[tuple[str, float, int]] = []
+                    for hi, h_opp in enumerate(hof_picks):
+                        g_cnt = 5 if len(hof_picks) >= 2 else 10
+                        out_h = run_managed([
+                            BOT, "--mode", "sp-arena",
+                            "--nnue", cand_path, "--opp-nnue", h_opp["path"],
+                            "--eval-games", g_cnt,
+                            "--eval-ms", args.eval_ms, "--pieces", 400,
+                            "--seed", 9400 + hi * 173, "--threads", args.eval_threads,
+                        ])
+                        hm = parse_arena_eval(out_h)
+                        hof_games_total += int(hm["games"])
+                        hof_score_total += hm["wr"] * hm["games"]
+                        hof_results.append((h_opp["id"], hm["wr"], int(hm["games"])))
+                    wr_hof = (hof_score_total / hof_games_total) if hof_games_total > 0 else arena_m["wr"]
+
+                    # Gate 3: ZZZ L8 锚点回归（10g 对称）
                     anchor_games = max(10, args.eval_games // 2)
                     out_zzz = run_managed([
                         BOT, "--mode", "zzz-eval",
@@ -501,23 +561,34 @@ def main():
                     metrics = dict(zzz_m)
                     metrics["wr_champ"] = arena_m["wr"]
                     metrics["wr_champ_pct"] = arena_m["wr_pct"]
+                    metrics["wr_hof"] = wr_hof
+                    metrics["wr_hof_pct"] = wr_hof * 100.0
                     metrics["arena_elo_delta"] = arena_m["elo_delta"]
-                    metrics["elo"] = cur_elo + (0.6 * arena_m["elo_delta"] if arena_m["wr"] >= 0.55 else 0.0)
-                    sc = 500.0 * arena_m["wr"] + 250.0 * zzz_m["wr"] + 0.3 * zzz_m["surv_pcs"]
+                    metrics["elo"] = cur_elo
+                    sc = 400.0 * arena_m["wr"] + 250.0 * wr_hof + 250.0 * zzz_m["wr"] + 0.3 * zzz_m["surv_pcs"]
 
                     ok, rows = zzz_gate_check(metrics, stage)
-                    print(f"\n=== [Stage 3 · AlphaZero Spiral] Round {r} (Gen {cur_gen}) | "
-                          f"vs Champ WR={arena_m['wr_pct']:.1f}% ({int(arena_m['wins'])}W-{int(arena_m['losses'])}L, "
-                          f"ΔElo={arena_m['elo_delta']:+.1f}) | vs ZZZ L{args.zzz_level} WR={zzz_m['wr_pct']:.1f}% "
+                    hof_str = ", ".join(f"{oid}:{w*100:.0f}%({gn}g)" for oid, w, gn in hof_results) or "empty"
+                    print(f"\n=== [Stage 3 · PFSP League] Round {r} (Gen {cur_gen}) | "
+                          f"vs Champ WR={arena_m['wr_pct']:.1f}% ({int(arena_m['wins'])}W-{int(arena_m['losses'])}L) | "
+                          f"vs HoF WR={wr_hof*100:.1f}% [{hof_str}] | "
+                          f"vs ZZZ L{args.zzz_level} WR={zzz_m['wr_pct']:.1f}% "
                           f"Surv={zzz_m['surv_pcs']:.1f} APP={zzz_m['app']:.3f} APL={zzz_m['apl']:.2f} ===", flush=True)
 
                     with state_lock:
-                        if arena_m["wr"] >= 0.55 and zzz_m["wr"] >= 0.60:
+                        # 同步更新 PFSP 交手对象的 Elo 与胜率（zzz_l8 永远锁 1500.0）
+                        cand_elo = cur_elo
+                        champ_id = f"champ_v{cur_gen}"
+                        if any(o.get("id") == champ_id for o in roster.opponents):
+                            cand_elo, _, _ = roster.record_match(champ_id, arena_m["wr"], int(arena_m["games"]), cand_elo=cand_elo, k_cand=32.0, k_opp=16.0, commit_opp=True)
+                        for oid, w_o, gn_o in hof_results:
+                            cand_elo, _, _ = roster.record_match(oid, w_o, gn_o, cand_elo=cand_elo, k_cand=32.0, k_opp=16.0, commit_opp=True)
+                        cand_elo, _, _ = roster.record_match(ANCHOR_ID, zzz_m["wr"], anchor_games, cand_elo=cand_elo, k_cand=32.0, k_opp=16.0, commit_opp=True)
+
+                        if arena_m["wr"] >= 0.55 and wr_hof >= 0.55 and zzz_m["wr"] >= 0.60:
                             evo["generation"] += 1
                             gen_id = evo["generation"]
-                            # Conservative Elo update anchored both to previous champ & ZZZ L8
-                            next_elo = max(zzz_m["elo_est"], cur_elo + 0.65 * max(8.0, arena_m["elo_delta"]))
-                            evo["elo"] = round(next_elo, 1)
+                            evo["elo"] = round(cand_elo, 1)
                             evo["anchor_fail_streak"] = 0
                             evo["best_wr_zzz"] = max(evo["best_wr_zzz"], zzz_m["wr"])
                             evo["best_surv_pcs"] = max(evo["best_surv_pcs"], zzz_m["surv_pcs"])
@@ -527,25 +598,29 @@ def main():
                             if cand_path.with_suffix(".pt").exists():
                                 shutil.copyfile(cand_path.with_suffix(".pt"), champ_pt)
                                 shutil.copyfile(cand_path.with_suffix(".pt"), best_pt)
-                            hof_nn = hof_dir / f"gen_{gen_id:04d}.nnue"
+                            hof_nn = hof_dir / f"champ_v{gen_id}.nnue"
                             shutil.copyfile(cand_path, hof_nn)
+                            roster.add_champion(gen_id, hof_nn, evo["elo"], r)
+                            crush = roster.update_zzz_crush(zzz_m["wr"])
                             try:
                                 shutil.copyfile(cand_path, misa_champ)
                             except Exception:
                                 pass
                             evo["hall_of_fame"].append({
                                 "gen": gen_id, "round": r, "elo": evo["elo"],
-                                "wr_champ": round(arena_m["wr"], 4), "wr_zzz": round(zzz_m["wr"], 4),
-                                "surv_pcs": round(zzz_m["surv_pcs"], 1), "app": round(zzz_m["app"], 4),
-                                "apl": round(zzz_m["apl"], 3), "path": str(hof_nn.name),
+                                "wr_champ": round(arena_m["wr"], 4), "wr_hof": round(wr_hof, 4),
+                                "wr_zzz": round(zzz_m["wr"], 4), "surv_pcs": round(zzz_m["surv_pcs"], 1),
+                                "app": round(zzz_m["app"], 4), "apl": round(zzz_m["apl"], 3),
+                                "path": str(hof_nn.name),
                             })
                             evo["hall_of_fame"] = evo["hall_of_fame"][-50:]
                             save_evo_state(run_dir, evo)
                             promoted = new_champ = True
                             metrics["elo"] = evo["elo"]
-                            print(f"  >>> ALPHAZERO ASCENSION! GEN {gen_id} PROMOTED | Elo={evo['elo']:.1f} -> {hof_nn.name} <<<", flush=True)
+                            print(f"  >>> PFSP ASCENSION! champ_v{gen_id} PROMOTED | Elo={evo['elo']:.1f} (ZZZ crush={crush}/3) -> {hof_nn.name} <<<", flush=True)
                         else:
                             stagnant_rounds[0] += 1
+                            roster.update_zzz_crush(zzz_m["wr"])
                             if zzz_m["wr"] < 0.50:
                                 evo["anchor_fail_streak"] += 1
                                 if evo["anchor_fail_streak"] >= 2:
@@ -621,10 +696,10 @@ def main():
                                 print(f"  [Stagnation] {stagnant_rounds[0]} consecutive non-improving eval(s) "
                                       f"(best={evo['best_score']:.1f})", flush=True)
 
-                            # Stage transitions (calibrated above pure PW-HBTS baseline ~160 pcs / 10% WR)
+                            # Stage transitions (calibrated for upgraded residual pure PW-HBTS)
                             if evo["stage"] == "STAGE1_SURVIVAL":
-                                if (metrics["surv_pcs"] >= 185.0 and metrics["p25_pcs"] >= 115.0) or (
-                                    metrics["wr"] >= 0.30 and metrics["surv_pcs"] >= 150.0
+                                if (metrics["surv_pcs"] >= 175.0 and metrics["p25_pcs"] >= 110.0) or (
+                                    metrics["wr"] >= 0.30 and metrics["surv_pcs"] >= 135.0
                                 ):
                                     evo["stage"] = "STAGE2_BEAT_ZZZ"
                                     evo["best_score"] = zzz_survival_score(metrics, "STAGE2_BEAT_ZZZ")
@@ -641,17 +716,21 @@ def main():
                                 if evo["boss_streak"] >= 2 and evo["stage"] != "STAGE3_ALPHAZERO":
                                     evo["stage"] = "STAGE3_ALPHAZERO"
                                     evo["generation"] = max(1, evo["generation"] + 1)
-                                    evo["elo"] = round(max(2050.0, metrics["elo"]), 1)
-                                    hof_nn = hof_dir / f"gen_{evo['generation']:04d}.nnue"
+                                    evo["elo"] = round(max(1550.0, metrics["elo"]), 1)
+                                    hof_nn = hof_dir / f"champ_v{evo['generation']}.nnue"
                                     if champ.exists():
                                         shutil.copyfile(champ, hof_nn)
+                                    elif cand_path is not None:
+                                        shutil.copyfile(cand_path, hof_nn)
+                                    roster.add_champion(evo["generation"], hof_nn, evo["elo"], r)
+                                    roster.update_zzz_crush(metrics["wr"])
                                     evo["hall_of_fame"].append({
                                         "gen": evo["generation"], "round": r, "elo": evo["elo"],
                                         "wr_champ": 1.0, "wr_zzz": round(metrics["wr"], 4),
                                         "surv_pcs": round(metrics["surv_pcs"], 1), "app": round(metrics["app"], 4),
                                         "apl": round(metrics["apl"], 3), "path": str(hof_nn.name),
                                     })
-                                    print(f"  >>> ZZZ TOJ v0.8 CONQUERED! ENTERING STAGE 3: ALPHAZERO SELF-PLAY SPIRAL (Gen {evo['generation']}, Elo={evo['elo']:.1f})! <<<", flush=True)
+                                    print(f"  >>> ZZZ TOJ v0.8 CONQUERED! ENTERING STAGE 3: PFSP HALL-OF-FAME LEAGUE (champ_v{evo['generation']}, Elo={evo['elo']:.1f})! <<<", flush=True)
                             else:
                                 evo["boss_streak"] = 0
                             save_evo_state(run_dir, evo)
@@ -730,16 +809,17 @@ def main():
                 stag = stagnant_rounds[0]
                 st_lbl = evo["stage"]
                 gen_no = evo["generation"]
-                fresh_lim = 6 if (evo["best_wr_zzz"] >= 0.35 or st_lbl == "STAGE3_ALPHAZERO") else 4
+                below_base = evo.get("best_score", -1e18) < evo.get("baseline_score", -1e18)
+                fresh_lim = 4 if below_base else 10
             if (not champ_pt.exists()) or stag >= fresh_lim:
                 escape_mode, lr_str, tag_cn = "fresh", "3.0e-3", "Fresh重铸"
                 with state_lock:
                     if stag >= fresh_lim:
                         stagnant_rounds[0] = 0
-            elif stag >= 2:
-                escape_mode, lr_str, tag_cn = "perturb", "2.4e-3", "Perturb跳出"
+            elif stag in (3, 6):
+                escape_mode, lr_str, tag_cn = "perturb", "2.2e-3", "Perturb跳出"
             else:
-                escape_mode, lr_str, tag_cn = "none", "1.6e-3", "EMA+SGDR收敛"
+                escape_mode, lr_str, tag_cn = "none", "1.4e-3", "EMA+SGDR收敛"
 
             log_path = run_dir / f"round{r}.log"
             cand = run_dir / f"cand{r}.nnue"

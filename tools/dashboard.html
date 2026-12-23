@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%2318181b'%3E%3Crect x='2' y='2' width='9' height='9' rx='2'/%3E%3Crect x='13' y='2' width='9' height='9' rx='2' fill='%23a855f7'/%3E%3Crect x='13' y='13' width='9' height='9' rx='2' fill='%2306b6d4'/%3E%3Crect x='2' y='13' width='9' height='9' rx='2' fill='%2322c55e'/%3E%3C/svg%3E">
 <title>TetrisBot · Training Console</title>
 <script>
 (() => {
@@ -34,7 +35,9 @@
   --canvas-bg: #fafafa;
   --canvas-grid: rgba(9, 9, 11, 0.06);
   --canvas-cell: #18181b;
-  --canvas-cell-hi: rgba(255, 255, 255, 0.22);
+  --canvas-garbage: #94a3b8;
+  --canvas-cell-hi: rgba(255, 255, 255, 0.30);
+  --canvas-cell-lo: rgba(0, 0, 0, 0.14);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   --radius: 8px;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -63,6 +66,9 @@
   --canvas-bg: #0c0c0f;
   --canvas-grid: rgba(255, 255, 255, 0.055);
   --canvas-cell: #e4e4e7;
+  --canvas-garbage: #52525b;
+  --canvas-cell-hi: rgba(255, 255, 255, 0.28);
+  --canvas-cell-lo: rgba(0, 0, 0, 0.26);
   --canvas-cell-hi: rgba(255, 255, 255, 0.35);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
@@ -128,8 +134,12 @@ body {
   padding: 10px 14px; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--bg-muted); font-size: 12px;
 }
-.status-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
-.status-note { color: var(--fg-muted); }
+.status-left { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.status-pill {
+  max-width: 100%; height: auto; min-height: 24px; padding: 3px 9px;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; text-align: left;
+}
+.status-note { color: var(--fg-muted); min-width: 0; overflow-wrap: anywhere; }
 .status-right { display: flex; align-items: center; gap: 14px; color: var(--fg-muted); flex-wrap: wrap; }
 .status-right b { color: var(--fg); font-weight: 600; }
 
@@ -160,9 +170,10 @@ body {
   display: flex; gap: 12px; align-items: stretch; justify-content: center;
 }
 .board-stage {
-  position: relative; display: flex; gap: 6px; align-items: stretch;
-  flex: 1 1 auto; justify-content: center; min-width: 0;
+  position: relative; display: flex; align-items: center; justify-content: center;
+  flex: 1 1 auto; min-width: 0; min-height: 360px;
 }
+.board-frame { display: inline-flex; gap: 6px; align-items: stretch; }
 .garb-rail {
   width: 6px; border-radius: 3px; background: var(--bg-muted); border: 1px solid var(--border);
   position: relative; overflow: hidden; flex-shrink: 0;
@@ -172,9 +183,8 @@ body {
   background: var(--err); transition: height .2s ease;
 }
 #boardCanvas {
-  width: 100%; max-width: 242px; aspect-ratio: 1 / 2; align-self: stretch;
   border: 1px solid var(--border); border-radius: 6px; background: var(--canvas-bg);
-  display: block;
+  display: block; flex-shrink: 0;
 }
 .side-pieces {
   width: 82px; flex: 0 0 82px;
@@ -291,8 +301,14 @@ body {
   -webkit-mask-image: none;
   mask-image: none;
 }
-.chart-wrap { width: 100%; height: 170px; margin-bottom: 14px; }
-.chart-wrap svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.chart-wrap { position: relative; width: 100%; height: 184px; margin-bottom: 14px; }
+.chart-wrap svg { display: block; overflow: visible; }
+.chart-tip {
+  position: absolute; pointer-events: none; z-index: 5; display: none;
+  padding: 4px 8px; border-radius: 6px; font: 600 11px/1.3 var(--font-mono);
+  background: var(--primary); color: var(--primary-fg); box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+  white-space: nowrap; transform: translate(-50%, -120%);
+}
 .table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -301,22 +317,35 @@ th:first-child, td:first-child { text-align: left; }
 tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover { background: var(--bg-muted); }
 
+/* Stage 3 PFSP Hall-of-Fame League */
+.league-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; }
+.pfsp-list { display: flex; flex-direction: column; gap: 8px; }
+.pfsp-row { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+.pfsp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pfsp-track { height: 5px; border-radius: 999px; background: var(--bg-muted); overflow: hidden; }
+.pfsp-fill { height: 100%; border-radius: 999px; background: var(--info); transition: width .25s ease; }
+
 /* Responsive Breakpoints */
 @media (max-width: 1119px) {
   .grid-top { grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); }
   .card-gates { grid-column: 1 / -1; }
   .gates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
+  .league-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px) {
   .header-inner { padding: 10px 14px; }
   .title-wrap span { display: none; }
   .container { padding: 12px 12px 32px; gap: 12px; }
+  .status-strip { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 12px; }
+  .status-left { flex-direction: column; align-items: flex-start; gap: 4px; width: 100%; }
+  .status-pill { padding: 0; border: none; background: transparent; border-radius: 0; font-weight: 600; color: var(--fg); min-height: 0; }
+  .status-right { gap: 8px 12px; font-size: 11.5px; }
   .grid-top { grid-template-columns: minmax(0, 1fr); }
   .gates { grid-template-columns: minmax(0, 1fr); }
   .card { padding: 14px; }
   .card-head-history { flex-direction: column; align-items: stretch; }
   .tabs-shell { width: 100%; }
-  #boardCanvas { max-width: min(62vw, 220px); }
+  .board-stage { min-height: 320px; }
   .side-pieces { width: 70px; flex-basis: 70px; }
   .kpi-v { font-size: 19px; }
   .sub-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -354,7 +383,7 @@ tbody tr:hover { background: var(--bg-muted); }
 <main class="container">
   <section class="status-strip">
     <div class="status-left">
-      <span class="badge muted mono" id="stepInfo">Game - · Move - · H -</span>
+      <span class="badge muted mono status-pill" id="stepInfo">Game - · Move - · H -</span>
       <span class="status-note" id="statusNote">等待训练或评估任务启动…</span>
     </div>
     <div class="status-right mono">
@@ -373,9 +402,11 @@ tbody tr:hover { background: var(--bg-muted); }
         <span class="card-sub mono" id="boardMeta">10×20 Vis · 40 Buf · Spawn y=20 · Crit H16</span>
       </div>
       <div class="board-layout">
-        <div class="board-stage">
-          <div class="garb-rail" title="Pending Garbage"><div id="garbFill" class="garb-fill"></div></div>
-          <canvas id="boardCanvas"></canvas>
+        <div class="board-stage" id="boardStage">
+          <div class="board-frame">
+            <div class="garb-rail" title="Pending Garbage"><div id="garbFill" class="garb-fill"></div></div>
+            <canvas id="boardCanvas"></canvas>
+          </div>
         </div>
         <aside class="side-pieces">
           <div class="p-group">
@@ -434,6 +465,28 @@ tbody tr:hover { background: var(--bg-muted); }
       <div id="gatesList" class="gates"></div>
     </article>
   </section>
+
+  <!-- Stage 3 PFSP Hall-of-Fame League (auto-shown when roster has opponents) -->
+  <article class="card" id="leagueCard" style="display:none">
+    <div class="card-head">
+      <h2 class="card-title">PFSP Hall-of-Fame League</h2>
+      <span class="card-sub mono" id="leagueSub">ZZZ L8 = 1500 Elo Anchor</span>
+    </div>
+    <div class="league-grid">
+      <div class="table-wrap scroll-fade" id="leagueTableWrap" data-fade="none">
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Type</th><th>Elo</th><th>Champ WR</th><th>Games</th></tr>
+          </thead>
+          <tbody id="leagueBody"></tbody>
+        </table>
+      </div>
+      <div>
+        <div class="card-sub" style="margin-bottom:8px;font-weight:600;text-transform:uppercase;letter-spacing:.04em">PFSP 抽签权重分布</div>
+        <div id="pfspList" class="pfsp-list"></div>
+      </div>
+    </div>
+  </article>
 
   <!-- History Trend & Table -->
   <article class="card">
@@ -549,21 +602,23 @@ tbody tr:hover { background: var(--bg-muted); }
     },
     {
       id: 'spiral',
-      title: '阶段 3 · AlphaZero 自我螺旋飞升',
+      title: '阶段 3 · PFSP 名人堂联赛 (AlphaZero)',
       items: [
         ['wr_champ_pct', 'vs Champ WR%', '>=', 1, 55.0],
-        ['elo', 'Estimated Elo', '>=', 0, 2070],
+        ['wr_hof_pct', 'vs HoF WR%', '>=', 1, 55.0],
+        ['elo', 'Estimated Elo', '>=', 0, 1570],
       ],
     },
   ];
   const ZZZ_CHART_TARGETS = {
-    surv_pcs: 185, wr_pct: 60, elo: 2000, app: 0.95, apl: 1.35, b2b_pct: 55, t2_100: 5.5, t3_100: 1.0, cancel: 0.30, holes: 3.8,
+    surv_pcs: 185, wr_pct: 60, elo: 1500, app: 0.95, apl: 1.35, b2b_pct: 55, t2_100: 5.5, t3_100: 1.0, cancel: 0.30, holes: 3.8,
   };
   const TOTAL_GATES = GATE_GROUPS.reduce((n, g) => n + g.items.length, 0);
 
   const $ = id => document.getElementById(id);
   let state = null;
   let chartKey = 'surv_pcs';
+  let lastChartSig = '';
 
   // Theme Toggle
   const SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -576,7 +631,10 @@ tbody tr:hover { background: var(--bg-muted); }
     document.documentElement.dataset.theme = next;
     localStorage.setItem('tb-theme', next);
     syncThemeIcon();
-    if (state) drawBoard(state.live?.rows || []);
+    if (state) {
+      drawBoard(state.live || {});
+      renderChart(state.rounds || [], state.targets || {});
+    }
   });
   syncThemeIcon();
 
@@ -619,53 +677,63 @@ tbody tr:hover { background: var(--bg-muted); }
     ).join('')}</div>`;
   }
 
-  // Crisp HiDPI Canvas Battlefield
+  // Crisp Square-Cell Exact-DPI Flat Canvas Battlefield (matches side pieces 1:1, ZERO DPI distortion!)
   const canvas = $('boardCanvas');
+  const boardStage = $('boardStage');
   const ctx = canvas.getContext('2d');
-  function drawBoard(rows) {
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.round(rect.width));
-    const h = Math.max(240, Math.round(rect.height || w * 2));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+  function drawBoard(liveObj) {
+    const rows = (liveObj && liveObj.rows) ? liveObj.rows : (Array.isArray(liveObj) ? liveObj : []);
+    const cells = (liveObj && typeof liveObj.cells === 'string' && liveObj.cells.length >= 200) ? liveObj.cells : '';
+    const pad = 4;
+    const stageRect = boardStage ? boardStage.getBoundingClientRect() : canvas.getBoundingClientRect();
+    const maxBoardW = Math.max(120, Math.min(248, (stageRect.width || 256) - 16));
+    const maxBoardH = Math.max(240, Math.min(488, (stageRect.height || 488)));
+    // Exact integer square cell -> cw === ch === cell (mathematically zero aspect-ratio distortion!)
+    const cell = Math.max(10, Math.floor(Math.min((maxBoardW - pad * 2) / 10, (maxBoardH - pad * 2) / 20)));
+    const w = cell * 10 + pad * 2;
+    const h = cell * 20 + pad * 2;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+
+    const dpr = window.devicePixelRatio || 1;
+    const bwPx = Math.round(w * dpr);
+    const bhPx = Math.round(h * dpr);
+    if (canvas.width !== bwPx || canvas.height !== bhPx) {
+      canvas.width = bwPx;
+      canvas.height = bhPx;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     const cs = getComputedStyle(document.documentElement);
     const bg = cs.getPropertyValue('--canvas-bg').trim();
     const grid = cs.getPropertyValue('--canvas-grid').trim();
     const cellCol = cs.getPropertyValue('--canvas-cell').trim();
-    const hiCol = cs.getPropertyValue('--canvas-cell-hi').trim();
+    const garbCol = cs.getPropertyValue('--canvas-garbage').trim() || '#71717a';
     const errCol = cs.getPropertyValue('--err').trim();
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    const pad = 4;
-    const cw = (w - pad * 2) / 10;
-    const ch = (h - pad * 2) / 20;
-
-    // Subtle grid
+    // Subtle crisp 1px grid
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let x = 1; x < 10; x++) {
-      const px = Math.round(pad + x * cw) + 0.5;
+      const px = pad + x * cell + 0.5;
       ctx.moveTo(px, pad); ctx.lineTo(px, h - pad);
     }
     for (let y = 1; y < 20; y++) {
-      const py = Math.round(pad + y * ch) + 0.5;
+      const py = pad + y * cell + 0.5;
       ctx.moveTo(pad, py); ctx.lineTo(w - pad, py);
     }
     ctx.stroke();
 
     // Dynamic critical line = spawn_y - 4 (never hardcoded to 16!)
-    const liveObj = (state && state.live) ? state.live : {};
-    const spawnY = Number(liveObj.spawn_y ?? 20);
-    const critH = Number(liveObj.crit_h ?? Math.max(4, spawnY - 4));
+    const lInfo = (liveObj && !Array.isArray(liveObj)) ? liveObj : ((state && state.live) ? state.live : {});
+    const spawnY = Number(lInfo.spawn_y ?? 20);
+    const critH = Number(lInfo.crit_h ?? Math.max(4, spawnY - 4));
     const critRowFromTop = Math.max(1, Math.min(19, 20 - critH));
-    const critY = Math.round(pad + critRowFromTop * ch) + 0.5;
+    const critY = pad + critRowFromTop * cell + 0.5;
     ctx.save();
     ctx.strokeStyle = errCol;
     ctx.globalAlpha = 0.28;
@@ -679,21 +747,22 @@ tbody tr:hover { background: var(--bg-muted); }
     ctx.fillText(`H${critH} CRIT`, pad + 3, critY - 3);
     ctx.restore();
 
-    // Active blocks
+    // Flat minimalist blocks matching Hold/Current/Next mini-squares (1..7 = I/O/T/S/Z/J/L, 8 = garbage)
+    const gap = Math.max(1, Math.round(cell * 0.08));
+    const sq = cell - gap * 2;
+    const rad = Math.min(3, Math.max(1.5, cell * 0.12));
     for (let y = 0; y < 20; y++) {
       const mask = Number(rows[y] ?? 0);
       if (!mask) continue;
-      const py = pad + (19 - y) * ch;
+      const py = pad + (19 - y) * cell;
+      const rowOff = y * 10;
       for (let x = 0; x < 10; x++) {
         if (!((mask >> x) & 1)) continue;
-        const px = pad + x * cw;
-        const bx = px + 1, by = py + 1, bw = cw - 2, bh = ch - 2;
-        ctx.fillStyle = cellCol;
+        const cid = cells ? (cells.charCodeAt(rowOff + x) - 48) : 0;
+        ctx.fillStyle = (cid >= 1 && cid <= 7) ? COLORS[cid - 1] : (cid === 8 ? garbCol : cellCol);
         ctx.beginPath();
-        ctx.roundRect(bx, by, bw, bh, 2);
+        ctx.roundRect(pad + x * cell + gap, py + gap, sq, sq, rad);
         ctx.fill();
-        ctx.fillStyle = hiCol;
-        ctx.fillRect(bx + 1, by + 1, bw - 2, 1.5);
       }
     }
   }
@@ -721,34 +790,91 @@ tbody tr:hover { background: var(--bg-muted); }
     const padV = (maxV - minV) * 0.14;
     minV = Math.max(0, minV - padV); maxV += padV;
 
-    const W = 640, H = 156, L = 36, R = 12, T = 10, B = 24;
-    const xOf = i => plotRounds.length === 1 ? (L + W - R) / 2 : L + (i / (plotRounds.length - 1)) * (W - L - R);
-    const yOf = v => T + (1 - (v - minV) / (maxV - minV)) * (H - T - B);
+    // True 1:1 CSS-pixel viewBox (ZERO stretching / distortion of circles, strokes, or text!)
+    const W = Math.max(280, Math.round(wrap.clientWidth || 640));
+    const H = Math.max(160, Math.round(wrap.clientHeight || 184));
+    const sig = `${chartKey}|${W}x${H}|${document.documentElement.dataset.theme}|${tgt ?? ''}|${plotRounds.map((r, i) => `${r.round}:${vals[i]}`).join(',')}`;
+    if (sig === lastChartSig) return;
+    lastChartSig = sig;
+    const dec = (chartKey === 'app') ? 3 : ((chartKey === 'elo') ? 0 : ((chartKey === 'apl' || chartKey === 'cancel') ? 2 : 1));
+    const maxLbl = maxV.toFixed(dec);
+    const L = Math.max(46, maxLbl.length * 7 + 14);
+    const R = 18, T = 16, B = 26;
+    const plotW = Math.max(40, W - L - R);
+    const plotH = Math.max(40, H - T - B);
+    const xOf = i => plotRounds.length === 1 ? (L + plotW / 2) : (L + (i / (plotRounds.length - 1)) * plotW);
+    const yOf = v => T + (1 - (v - minV) / (maxV - minV)) * plotH;
 
+    const midV = (minV + maxV) * 0.5;
+    const midY = yOf(midV).toFixed(1);
     const pts = vals.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
-    const area = `${xOf(0).toFixed(1)},${H - B} ${pts} ${xOf(vals.length - 1).toFixed(1)},${H - B}`;
-    const tgtLine = tgt !== undefined ? `<line x1="${L}" x2="${W - R}" y1="${yOf(tgt).toFixed(1)}" y2="${yOf(tgt).toFixed(1)}" stroke="var(--ok)" stroke-dasharray="4 4" stroke-width="1.2" opacity="0.8"/>` : '';
-    const dots = vals.map((v, i) => `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(v).toFixed(1)}" r="3.2" fill="var(--primary)" stroke="var(--card)" stroke-width="1.5"><title>R${plotRounds[i].round}: ${v.toFixed(2)}</title></circle>`).join('');
+    const area = `${xOf(0).toFixed(1)},${(H - B).toFixed(1)} ${pts} ${xOf(vals.length - 1).toFixed(1)},${(H - B).toFixed(1)}`;
+
+    let tgtLine = '';
+    if (tgt !== undefined) {
+      const ty = yOf(tgt);
+      const tyS = ty.toFixed(1);
+      const lblY = (ty < T + 14) ? (ty + 12) : (ty - 5);
+      tgtLine = `
+        <line x1="${L}" x2="${W - R}" y1="${tyS}" y2="${tyS}" stroke="var(--ok)" stroke-dasharray="5 4" stroke-width="1.25" opacity="0.85"/>
+        <text x="${W - R}" y="${lblY.toFixed(1)}" text-anchor="end" fill="var(--ok)" font-size="10" font-weight="600" font-family="var(--font-mono)">Target ${tgt}</text>`;
+    }
+
+    // Evenly spaced, non-overlapping x-axis round labels
+    const maxTicks = Math.max(2, Math.min(plotRounds.length, Math.floor(plotW / 72) + 1));
+    const tickIdx = new Set([0, plotRounds.length - 1]);
+    if (maxTicks > 2 && plotRounds.length > 2) {
+      for (let t = 1; t < maxTicks - 1; t++) {
+        tickIdx.add(Math.round((t / (maxTicks - 1)) * (plotRounds.length - 1)));
+      }
+    }
+    const xLabels = Array.from(tickIdx).sort((a, b) => a - b).map(i => {
+      const anchor = i === 0 ? 'start' : (i === plotRounds.length - 1 ? 'end' : 'middle');
+      return `<text x="${xOf(i).toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" fill="var(--fg-muted)" font-size="10.5" font-family="var(--font-mono)">R${plotRounds[i].round}</text>`;
+    }).join('');
+
+    const lastIdx = vals.length - 1;
+    const dots = vals.map((v, i) => {
+      const cx = xOf(i).toFixed(1), cy = yOf(v).toFixed(1);
+      const isLast = i === lastIdx;
+      const r = isLast ? 4.2 : 3.2;
+      const ring = isLast ? `<circle cx="${cx}" cy="${cy}" r="8" fill="var(--primary)" opacity="0.14"/>` : '';
+      return `${ring}<circle class="chart-dot" data-i="${i}" cx="${cx}" cy="${cy}" r="${r}" fill="var(--primary)" stroke="var(--card)" stroke-width="1.75" style="cursor:pointer"/>`;
+    }).join('');
 
     wrap.innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <div class="chart-tip" id="chartTip"></div>
+      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
         <defs>
           <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.16"/>
+            <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.15"/>
             <stop offset="100%" stop-color="var(--primary)" stop-opacity="0.0"/>
           </linearGradient>
         </defs>
         <line x1="${L}" x2="${W - R}" y1="${T}" y2="${T}" stroke="var(--border)" stroke-width="1"/>
+        <line x1="${L}" x2="${W - R}" y1="${midY}" y2="${midY}" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1" opacity="0.75"/>
         <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="var(--border)" stroke-width="1"/>
         ${tgtLine}
         <polygon points="${area}" fill="url(#areaGrad)"/>
         <polyline fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>
         ${dots}
-        <text x="${L - 6}" y="${T + 4}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">${maxV.toFixed(1)}</text>
-        <text x="${L - 6}" y="${H - B + 3}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">${minV.toFixed(1)}</text>
-        <text x="${L}" y="${H - 6}" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${plotRounds[0].round}</text>
-        <text x="${W - R}" y="${H - 6}" text-anchor="end" fill="var(--fg-muted)" font-size="10" font-family="var(--font-mono)">R${plotRounds[plotRounds.length - 1].round}</text>
+        <text x="${L - 8}" y="${T + 3.5}" text-anchor="end" fill="var(--fg-muted)" font-size="10.5" font-family="var(--font-mono)">${maxV.toFixed(dec)}</text>
+        <text x="${L - 8}" y="${Number(midY) + 3.5}" text-anchor="end" fill="var(--fg-muted)" font-size="10.5" font-family="var(--font-mono)">${midV.toFixed(dec)}</text>
+        <text x="${L - 8}" y="${H - B + 3.5}" text-anchor="end" fill="var(--fg-muted)" font-size="10.5" font-family="var(--font-mono)">${minV.toFixed(dec)}</text>
+        ${xLabels}
       </svg>`;
+
+    const tip = $('chartTip');
+    wrap.querySelectorAll('.chart-dot').forEach(dot => {
+      dot.addEventListener('mouseenter', () => {
+        const idx = Number(dot.dataset.i);
+        tip.textContent = `R${plotRounds[idx].round} · ${vals[idx].toFixed(dec)}`;
+        tip.style.left = `${xOf(idx)}px`;
+        tip.style.top = `${yOf(vals[idx])}px`;
+        tip.style.display = 'block';
+      });
+      dot.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+    });
   }
 
   function render(s) {
@@ -809,7 +935,7 @@ tbody tr:hover { background: var(--bg-muted); }
     const spawnY = Number(l.spawn_y ?? 20);
     const critH = Number(l.crit_h ?? Math.max(4, spawnY - 4));
     $('boardMeta').textContent = `10×20 Vis · 40 Buf · Spawn y=${spawnY} · Crit H${critH}`;
-    drawBoard(l.rows || []);
+    drawBoard(l);
 
     // Pieces
     $('holdSlot').innerHTML = renderPiece(l.hold);
@@ -916,6 +1042,39 @@ tbody tr:hover { background: var(--bg-muted); }
       $('gateScore').textContent = `${passedCnt}/${TOTAL_GATES}`;
     }
 
+    // Stage 3 PFSP Hall-of-Fame League Leaderboard & PFSP Sampling Weights
+    const ros = s.roster;
+    const lc = $('leagueCard');
+    if (ros && Array.isArray(ros.top) && ros.top.length) {
+      lc.style.display = '';
+      const crush = Number(ros.zzz_crush_streak ?? 0);
+      $('leagueSub').textContent = `Champ Elo ${fmt(ros.champ_elo, 0)} · HoF ${ros.active_hof ?? 0}/24 · Boss ${ros.active_boss ?? 0} · ZZZ 碾压连胜 ${crush}/3`;
+      $('leagueBody').innerHTML = ros.top.map(o => {
+        const tCls = o.type === 'anchor' ? 'warn' : (o.type === 'boss' ? 'err' : 'info');
+        const tLbl = o.type === 'anchor' ? 'ANCHOR' : (o.type === 'boss' ? 'BOSS' : 'HOF');
+        return `<tr class="mono">
+          <td>${o.id}${o.active ? '' : ' [arch]'}</td>
+          <td><span class="badge ${tCls}" style="height:18px;padding:0 6px;font-size:10px">${tLbl}</span></td>
+          <td>${fmt(o.elo, 1)}</td>
+          <td>${fmt((o.wr_vs_champ ?? 0.5) * 100, 1)}%</td>
+          <td>${o.games ?? 0}</td>
+        </tr>`;
+      }).join('');
+      const pfsp = ros.pfsp || [];
+      $('pfspList').innerHTML = pfsp.length
+        ? pfsp.map(p => `
+            <div class="pfsp-row mono">
+              <div class="pfsp-head">
+                <span>${p.id}</span>
+                <span style="color:var(--fg-muted)">WR ${(Number(p.wr_vs_champ ?? 0.5)*100).toFixed(0)}% · <b>${(Number(p.prob ?? 0)*100).toFixed(1)}%</b></span>
+              </div>
+              <div class="pfsp-track"><div class="pfsp-fill" style="width:${Math.min(100, Number(p.prob ?? 0)*100).toFixed(1)}%"></div></div>
+            </div>`).join('')
+        : '<div class="card-sub">待进入 Stage 3 后自动生成 PFSP 抽签分布</div>';
+    } else {
+      lc.style.display = 'none';
+    }
+
     // History Chart & Table
     const rounds = s.rounds || [];
     renderChart(rounds, t);
@@ -969,9 +1128,22 @@ tbody tr:hover { background: var(--bg-muted); }
     if (!gotAny) fetch('/api/state').then(r => r.json()).then(render).catch(() => {});
   }, 1500);
   window.addEventListener('resize', () => {
-    if (state) drawBoard(state.live?.rows || []);
+    if (state) {
+      drawBoard(state.live || {});
+      renderChart(state.rounds || [], state.targets || {});
+    }
     updateAllScrollFades();
   });
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (state) {
+        drawBoard(state.live || {});
+        renderChart(state.rounds || [], state.targets || {});
+      }
+      updateAllScrollFades();
+    });
+    ro.observe($('chartWrap'));
+  }
 })();
 </script>
 </body>

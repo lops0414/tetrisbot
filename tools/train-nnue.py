@@ -87,8 +87,12 @@ class TetrisNNUEv2(nn.Module):
         nn.init.normal_(self.ctx_emb.weight, 0.0, 0.03)
         with torch.no_grad():
             self.ctx_emb.weight[CTX_FEATS].zero_()
-        for m in (self.fc1, self.fc2, self.val_head, self.pol_head):
+        for m in (self.fc1, self.fc2):
             nn.init.kaiming_uniform_(m.weight, a=0.0)
+            nn.init.zeros_(m.bias)
+        # Residual heads start near 0.0 so fresh NNUE begins equal to the exact 2D heuristic baseline!
+        for m in (self.val_head, self.pol_head):
+            nn.init.normal_(m.weight, 0.0, 0.01)
             nn.init.zeros_(m.bias)
 
     def effective_row_table(self) -> torch.Tensor:
@@ -454,7 +458,7 @@ def main():
             loss_v_rank = -(sm * vp_logp).sum(dim=-1).mean()
 
             loss_v = 0.55 * loss_v_abs + 0.85 * loss_v_rel
-            loss = loss_p + 0.80 * loss_v + 0.12 * loss_v_rank
+            loss = loss_p + 0.80 * loss_v + 0.04 * loss_v_rank
 
             with torch.no_grad():
                 tgt_top1 = ptgt.argmax(dim=-1)
