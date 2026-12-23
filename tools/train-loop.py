@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
+from gate_ratchet import check_champion_promotion, evaluate_gates
 from hall_of_fame import ANCHOR_ELO, ANCHOR_ID, HallOfFameRoster
 BOT = ROOT / "bin" / "Release" / "bot_experiment.exe"
 ZZZ_WORKER = ROOT / "bin-x86" / "Release" / "zzz_worker_x86.exe"
@@ -154,6 +155,10 @@ def load_evo_state(run_dir: Path, zzz_level: int) -> dict:
         "best_surv_pcs": 0.0,
         "best_p25_pcs": 0.0,
         "best_wr_zzz": 0.0,
+        "champ_round": None,
+        "champ_metrics": {},
+        "champ_pass": False,
+        "locked_gates": [],
         "hall_of_fame": [],
     }
     if p.exists():
@@ -184,14 +189,14 @@ def zzz_survival_score(m: dict, stage: str) -> float:
     holes = m.get("holes", 0.0)
     if stage == "STAGE1_SURVIVAL":
         return (
-            0.70 * min(surv, 260.0) + 0.15 * max(0.0, surv - 260.0)
-            + 0.45 * min(p25, 220.0)
-            + 280.0 * wr
-            + 50.0 * min(app, 1.2)
-            + 30.0 * min(apl, 1.8)
+            0.55 * min(surv, 240.0)
+            + 0.35 * min(p25, 180.0)
+            + 360.0 * wr
+            + 65.0 * min(app, 1.3)
+            + 45.0 * min(apl, 1.8)
             + 35.0 * min(cancel, 0.50)
-            + 0.25 * min(b2b, 75.0)
-            - 4.0 * max(0.0, holes - 2.5)
+            + 0.35 * min(b2b, 75.0)
+            - 4.5 * max(0.0, holes - 2.5)
         )
     return (
         520.0 * wr
@@ -206,35 +211,8 @@ def zzz_survival_score(m: dict, stage: str) -> float:
 
 
 def zzz_gate_check(m: dict, stage: str) -> tuple[bool, list]:
-    """Structured gates for ZZZ Adversarial & AlphaZero Spiral dashboard."""
-    specs = [
-        ("survival", "surv_pcs", ">=", 185.0),
-        ("survival", "p25_pcs", ">=", 115.0),
-        ("survival", "cancel", ">=", 0.30),
-        ("survival", "holes", "<=", 3.8),
-        ("boss", "wr_pct", ">=", 60.0),
-        ("boss", "app", ">=", max(0.95, m.get("opp_app", 1.05))),
-        ("boss", "apl", ">=", 1.35),
-        ("boss", "b2b_pct", ">=", 55.0),
-        ("boss", "t2_100", ">=", 5.5),
-        ("boss", "t3_100", ">=", 1.0),
-    ]
-    if stage == "STAGE3_ALPHAZERO":
-        specs.extend([
-            ("spiral", "wr_champ_pct", ">=", 55.0),
-            ("spiral", "wr_hof_pct", ">=", 55.0),
-            ("spiral", "elo", ">=", 1570.0),
-        ])
-    rows = []
-    for grp, k, op, tgt in specs:
-        val = m.get(k, 0.0)
-        good = (val >= tgt) if op == ">=" else (val <= tgt)
-        rows.append((grp, k, val, op, tgt, good))
-    boss_pass = (m.get("wr", 0.0) >= 0.60 and m.get("apl", 0.0) >= 1.35)
-    if stage == "STAGE3_ALPHAZERO":
-        overall = boss_pass and (m.get("wr_champ", 0.0) >= 0.55) and (m.get("wr_hof", 0.0) >= 0.55)
-    else:
-        overall = boss_pass
+    """Structured gates for ZZZ Adversarial & AlphaZero Spiral dashboard (unified via gate_ratchet)."""
+    overall, rows, _passed = evaluate_gates(m, stage)
     return overall, rows
 
 
@@ -276,7 +254,7 @@ def main():
             args.eval_threads = max(1, max_cpu_threads - args.gen_threads)
 
     run_dir = Path(args.run_dir)
-    pool_dir = run_dir / "zzz_pool_v3"
+    pool_dir = run_dir / "zzz_pool_v5"
     hof_dir = run_dir / "hall_of_fame"
     run_dir.mkdir(parents=True, exist_ok=True)
     pool_dir.mkdir(parents=True, exist_ok=True)
@@ -344,15 +322,30 @@ def main():
 
     def list_shards():
         with shard_lock:
-            return sorted(pool_dir.glob("shard_*.bin"), key=lambda p: p.stat().st_mtime)
+            items = []
+            for p in pool_dir.glob("shard_*.bin"):
+                try:
+                    items.append((p.stat().st_mtime, p))
+                except FileNotFoundError:
+                    continue
+            items.sort(key=lambda pair: pair[0])
+            return [p for _, p in items]
 
     # Track 2: Continuous CPU Adversarial / Self-Play Data Producer (100% Pure PW-HBTS)
     def producer_worker():
         while not stop_all.is_set():
-            shards = list_shards()
-            if len(shards) > args.replay_window + 4:
-                for old in shards[: len(shards) - (args.replay_window + 4)]:
-                    old.unlink(missing_ok=True)
+            with shard_lock:
+                items = []
+                for p in pool_dir.glob("shard_*.bin"):
+                    try:
+                        items.append((p.stat().st_mtime, p))
+                    except FileNotFoundError:
+                        continue
+                items.sort(key=lambda pair: pair[0])
+                shards = [p for _, p in items]
+                if len(shards) > args.replay_window + 4:
+                    for old in shards[: len(shards) - (args.replay_window + 4)]:
+                        old.unlink(missing_ok=True)
             idx = shard_counter[0] + 1
             shard_counter[0] = idx
             tmp = pool_dir / f".tmp_shard_{idx:04d}.bin"
@@ -450,29 +443,19 @@ def main():
                         "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
                     ]
             else:
-                # STAGE1_SURVIVAL: 75% turn-based 1v1 vs ZZZ L8 (with ZZZ winning move imitation) + 25% tactical drills
-                if idx % 4 != 0:
-                    use_nn_now = use_champ and (idx % 2 == 0)
-                    tag = "ZZZ-Champ+Imit" if use_nn_now else "ZZZ-HBTS+Imit"
-                    cmd = [
-                        BOT, "--mode", "zzz-gen", "--gen-data", tmp,
-                        "--imitate-zzz",
-                        "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
-                        "--zzz-level", args.zzz_level,
-                        "--games", args.gen_games, "--pieces", args.gen_pieces,
-                        "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
-                    ]
-                    if use_nn_now:
-                        cmd += ["--nnue", champ]
-                else:
-                    tag = "Tactical-Drill"
-                    cmd = [
-                        BOT, "--gen-data", tmp,
-                        "--games", max(28, args.gen_games), "--pieces", 200,
-                        "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
-                    ]
-                    if use_champ:
-                        cmd += ["--nnue", champ]
+                # STAGE1_SURVIVAL: 100% turn-based 1v1 vs ZZZ L8 with DAgger + Grandmaster Mirror (zero non-residual poison!)
+                use_nn_now = use_champ and (idx % 2 == 0)
+                tag = "ZZZ-Champ+DAgger" if use_nn_now else "ZZZ-HBTS+DAgger"
+                cmd = [
+                    BOT, "--mode", "zzz-gen", "--gen-data", tmp,
+                    "--imitate-zzz",
+                    "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                    "--zzz-level", args.zzz_level,
+                    "--games", args.gen_games, "--pieces", args.gen_pieces,
+                    "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                ]
+                if use_nn_now:
+                    cmd += ["--nnue", champ]
 
             try:
                 out = run_managed(cmd)
@@ -509,6 +492,7 @@ def main():
                 arena_m: dict | None = None
                 promoted = False
                 new_champ = False
+                decision = {"promote": False, "reason": "", "regressed": [], "locked_gates": []}
 
                 if stage == "STAGE3_ALPHAZERO" and cand_path is not None and champ.exists():
                     # Stage 3 三道门禁：
@@ -585,7 +569,11 @@ def main():
                             cand_elo, _, _ = roster.record_match(oid, w_o, gn_o, cand_elo=cand_elo, k_cand=32.0, k_opp=16.0, commit_opp=True)
                         cand_elo, _, _ = roster.record_match(ANCHOR_ID, zzz_m["wr"], anchor_games, cand_elo=cand_elo, k_cand=32.0, k_opp=16.0, commit_opp=True)
 
-                        if arena_m["wr"] >= 0.55 and wr_hof >= 0.55 and zzz_m["wr"] >= 0.60:
+                        league_ok = (arena_m["wr"] >= 0.55 and wr_hof >= 0.55 and zzz_m["wr"] >= 0.60)
+                        decision = check_champion_promotion(
+                            evo, metrics, sc, stage, r, is_baseline=False, stage3_league_ok=league_ok
+                        )
+                        if decision["promote"]:
                             evo["generation"] += 1
                             gen_id = evo["generation"]
                             evo["elo"] = round(cand_elo, 1)
@@ -617,10 +605,14 @@ def main():
                             save_evo_state(run_dir, evo)
                             promoted = new_champ = True
                             metrics["elo"] = evo["elo"]
-                            print(f"  >>> PFSP ASCENSION! champ_v{gen_id} PROMOTED | Elo={evo['elo']:.1f} (ZZZ crush={crush}/3) -> {hof_nn.name} <<<", flush=True)
+                            print(f"  >>> PFSP ASCENSION! champ_v{gen_id} PROMOTED | Elo={evo['elo']:.1f} Locked={len(decision['locked_gates'])} ({decision['reason']}, ZZZ crush={crush}/3) -> {hof_nn.name} <<<", flush=True)
                         else:
                             stagnant_rounds[0] += 1
                             roster.update_zzz_crush(zzz_m["wr"])
+                            if decision["regressed"]:
+                                print(f"  [GateGuard] REJECTED Stage3 R{r}: regressed locked gate(s) {decision['regressed']}", flush=True)
+                            else:
+                                print(f"  [GateGuard] REJECTED Stage3 R{r}: {decision['reason']}", flush=True)
                             if zzz_m["wr"] < 0.50:
                                 evo["anchor_fail_streak"] += 1
                                 if evo["anchor_fail_streak"] >= 2:
@@ -657,13 +649,15 @@ def main():
                         f"APP={metrics['app']:.3f}/opp={metrics['opp_app']:.3f} | "
                         f"APL={metrics['apl']:.2f}/opp={metrics['opp_apl']:.2f} | "
                         f"T2={metrics['t2_100']:.1f} T3={metrics['t3_100']:.1f} B2B={metrics['b2b_pct']:.1f}% "
+                        f"Holes={metrics.get('holes', 0.0):.2f} (self={metrics.get('self_holes', 0.0):.2f}/opp={metrics.get('opp_holes', 0.0):.2f}) "
+                        f"SD={metrics.get('sd_rate', 0.0)*100:.1f}% "
                         f"Elo={metrics['elo']:.0f} (err={int(metrics.get('zzz_err', 0))}) ===",
                         flush=True,
                     )
 
                     with state_lock:
+                        decision = check_champion_promotion(evo, metrics, sc, stage, r, is_baseline=is_baseline)
                         if is_baseline:
-                            evo["baseline_score"] = round(sc, 2)
                             evo["baseline_surv_pcs"] = round(metrics["surv_pcs"], 1)
                             evo["baseline_wr_zzz"] = round(metrics["wr"], 4)
                             evo["best_surv_pcs"] = max(evo["best_surv_pcs"], metrics["surv_pcs"])
@@ -671,9 +665,10 @@ def main():
                             evo["best_wr_zzz"] = max(evo["best_wr_zzz"], metrics["wr"])
                             evo["elo"] = max(evo["elo"], round(metrics["elo"], 1))
                             save_evo_state(run_dir, evo)
+                            if decision["locked_gates"]:
+                                print(f"  [GateGuard] Baseline locked gates ({len(decision['locked_gates'])}): {decision['locked_gates']}", flush=True)
                         else:
-                            if sc > evo["best_score"]:
-                                evo["best_score"] = round(sc, 2)
+                            if decision["promote"]:
                                 evo["best_surv_pcs"] = max(evo["best_surv_pcs"], metrics["surv_pcs"])
                                 evo["best_p25_pcs"] = max(evo["best_p25_pcs"], metrics["p25_pcs"])
                                 evo["best_wr_zzz"] = max(evo["best_wr_zzz"], metrics["wr"])
@@ -684,28 +679,29 @@ def main():
                                     shutil.copyfile(cand_path, champ)
                                     if cand_path.with_suffix(".pt").exists():
                                         shutil.copyfile(cand_path.with_suffix(".pt"), champ_pt)
-                                    if sc >= evo.get("baseline_score", -1e18):
+                                    if sc >= evo.get("baseline_score", -1e18) or decision["newly_unlocked"]:
                                         try:
                                             shutil.copyfile(cand_path, misa_champ)
                                         except Exception:
                                             pass
                                 print(f"  >>> NEW CHAMP ({stage}) Score={sc:.1f} Surv={metrics['surv_pcs']:.1f} "
-                                      f"WR={metrics['wr_pct']:.1f}% -> {champ} <<<", flush=True)
+                                      f"WR={metrics['wr_pct']:.1f}% Locked={len(decision['locked_gates'])} "
+                                      f"({decision['reason']}) -> {champ} <<<", flush=True)
                             else:
                                 stagnant_rounds[0] += 1
-                                print(f"  [Stagnation] {stagnant_rounds[0]} consecutive non-improving eval(s) "
-                                      f"(best={evo['best_score']:.1f})", flush=True)
+                                print(f"  [GateGuard] REJECTED R{r}: {decision['reason']} "
+                                      f"(stagnant={stagnant_rounds[0]}, best={evo['best_score']:.1f}, locked={decision['locked_gates']})", flush=True)
 
-                            # Stage transitions (calibrated for upgraded residual pure PW-HBTS)
-                            if evo["stage"] == "STAGE1_SURVIVAL":
+                            # Stage transitions only when zero locked gates regressed
+                            if not decision["regressed"] and evo["stage"] == "STAGE1_SURVIVAL":
                                 if (metrics["surv_pcs"] >= 175.0 and metrics["p25_pcs"] >= 110.0) or (
                                     metrics["wr"] >= 0.30 and metrics["surv_pcs"] >= 135.0
                                 ):
                                     evo["stage"] = "STAGE2_BEAT_ZZZ"
-                                    evo["best_score"] = zzz_survival_score(metrics, "STAGE2_BEAT_ZZZ")
+                                    evo["best_score"] = max(float(evo["best_score"]), zzz_survival_score(metrics, "STAGE2_BEAT_ZZZ"))
                                     print("  >>> STAGE PROMOTION: STAGE1_SURVIVAL -> STAGE2_BEAT_ZZZ! <<<", flush=True)
 
-                            if ok:
+                            if ok and not decision["regressed"]:
                                 evo["boss_streak"] += 1
                                 promoted = True
                                 if cand_path is not None:
@@ -745,6 +741,9 @@ def main():
                     "eval_mode": "zzz_arena", "baseline": is_baseline,
                     "stage": cur_stage_out, "generation": cur_gen_out, "elo": cur_elo_out,
                     "score": round(sc, 2), "metrics": metrics, "arena": arena_m,
+                    "reject_reason": "" if (promoted or new_champ or is_baseline) else decision["reason"],
+                    "regressed_gates": decision["regressed"],
+                    "locked_gates": decision["locked_gates"],
                 }, indent=2), encoding="utf-8")
 
                 # Overnight disk hygiene: keep only the latest 6 candidate checkpoints (+ champ/best/hall_of_fame)
@@ -809,8 +808,8 @@ def main():
                 stag = stagnant_rounds[0]
                 st_lbl = evo["stage"]
                 gen_no = evo["generation"]
-                below_base = evo.get("best_score", -1e18) < evo.get("baseline_score", -1e18)
-                fresh_lim = 4 if below_base else 10
+                locked_cnt = len(evo.get("locked_gates") or [])
+                fresh_lim = 12 if champ_pt.exists() else 4
             if (not champ_pt.exists()) or stag >= fresh_lim:
                 escape_mode, lr_str, tag_cn = "fresh", "3.0e-3", "Fresh重铸"
                 with state_lock:
@@ -819,7 +818,9 @@ def main():
             elif stag in (3, 6):
                 escape_mode, lr_str, tag_cn = "perturb", "2.2e-3", "Perturb跳出"
             else:
-                escape_mode, lr_str, tag_cn = "none", "1.4e-3", "EMA+SGDR收敛"
+                escape_mode = "none"
+                lr_str = "1.0e-3" if locked_cnt >= 3 else "1.4e-3"
+                tag_cn = "Anchor+EMA收敛" if champ_pt.exists() else "EMA+SGDR收敛"
 
             log_path = run_dir / f"round{r}.log"
             cand = run_dir / f"cand{r}.nnue"
@@ -840,9 +841,11 @@ def main():
                     "--lr", lr_str,
                     "--escape-mode", escape_mode,
                 ]
-                resume_src = champ_pt if champ_pt.exists() else (latest_pt if latest_pt.exists() else None)
-                if escape_mode != "fresh" and resume_src is not None and r > 1:
-                    train_cmd += ["--resume", resume_src]
+                # Never chain unverified latest_pt: only resume from verified Champion checkpoint!
+                if escape_mode != "fresh" and champ_pt.exists() and r > 1:
+                    train_cmd += ["--resume", champ_pt]
+                    if escape_mode == "none":
+                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.015"]
                 run_managed(train_cmd, log)
                 if cand.with_suffix(".pt").exists():
                     shutil.copyfile(cand.with_suffix(".pt"), latest_pt)

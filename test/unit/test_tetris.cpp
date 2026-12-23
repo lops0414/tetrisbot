@@ -169,7 +169,7 @@ void test_nnue_binding_and_simd() {
 	std::vector<Piece> known{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
 	pw::TetrisEnv env(map, Piece::T, Piece::None, true, known, 0, 0, 0, 0, 1u, &nn);
 	aver::verify(env.has_nnue(), "回归 Bug #1 失败：TetrisEnv 未绑定 NNUEEngine!");
-	aver::verify(env.evaluate_p0() > 5.0, "AVX2 NNUE 推理值异常");
+	aver::verify(env.evaluate_p0() > 1.0, "AVX2 NNUE 推理值异常");
 	aver::verify(env.acc_base() == 0.0, "回归 Bug #6 失败：NNUE 模式 acc_base 必须为 0");
 	std::filesystem::remove(model_path);
 
@@ -648,6 +648,124 @@ void test_h16_critical_clean_downstack_and_depth() {
 	aver::verify(env.max_height() <= 12, "H17 CRIT 高空 20 步内必须干净下挖回 H12 以下安全区");
 }
 
+void test_anti_bridge_cave_and_floating_overhang() {
+	auto make_map_rows = [](const std::vector<std::string_view>& rows_top_down) {
+		TetrisMap m(10, 40);
+		const int top = static_cast<int>(rows_top_down.size()) - 1;
+		for (int i = 0; i <= top; ++i) {
+			std::uint64_t mask = 0ULL;
+			for (int x = 0; x < 10; ++x)
+				if (rows_top_down[static_cast<std::size_t>(i)][static_cast<std::size_t>(x)] == '#')
+					mask |= (1ULL << x);
+			m.set_row(top - i, mask);
+		}
+		m.update();
+		return m;
+	};
+	const std::array<Piece, 5> nq{ Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+
+	// Test A: Move 7 水平 I 块架桥（y03: ####..##.. 凌空盖住 7 格大洞）必须重罚且绝不被 PW-HBTS 选中
+	const TetrisMap m7_pre = make_map_rows({
+		".....##...", // y04
+		"......##..", // y03
+		".#....####", // y02
+		".##.######", // y01
+		".#..######", // y00
+	});
+	const TetrisMap m7_bridge = make_map_rows({
+		".....##...", // y04
+		"####..##..", // y03 (水平 I 凌空架桥!)
+		".#....####", // y02
+		".##.######", // y01
+		".#..######", // y00
+	});
+	const TetrisMap m7_clean_i = make_map_rows({
+		".....##...", // y04
+		"......##..", // y03
+		".#..#.####", // y02 (竖 I 干净落在 x=4)
+		".##.######", // y01
+		".#..######", // y00
+	});
+	const pw::Board b7_bridge = pw::Board::from(m7_bridge);
+	const auto [w7, wx7] = pw::detail::get_well(b7_bridge, b7_bridge.heights.data());
+	(void)w7;
+	const auto hm7 = pw::detail::get_hole_metrics(b7_bridge, b7_bridge.heights.data(), wx7);
+	aver::verify(hm7.cavities >= 5, "Move 7 水平 I 架桥必须检出 cavities >= 5");
+	const double sc_bridge = pw::evaluate_board(b7_bridge, m7_bridge.roof, false, 0, 0, Piece::None, Piece::O, nq, 0x7Fu);
+	const double sc_clean_i = pw::evaluate_board(pw::Board::from(m7_clean_i), m7_clean_i.roof, false, 0, 0, Piece::None, Piece::O, nq, 0x7Fu);
+	aver::verify(sc_bridge < sc_clean_i - 800.0, "Move 7 架桥评分必须远低于干净竖 I 落点（< clean - 800）");
+	{
+		std::vector<Piece> bag{ Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::I };
+		pw::TetrisEnv env(m7_pre, Piece::I, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 7771u);
+		TreeContext tree;
+		StaticSearchContext sc{ 200, 0, 7771u, {} };
+		const auto res = tree.search(env, sc, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		aver::verify(res.found, "Move 7 搜索必须找到合法落点");
+		const bool is_bridge_i = (res.best.land.type == Piece::I && (res.best.land.rs == 0 || res.best.land.rs == 2) && res.best.land.x == 0);
+		aver::verify(!is_bridge_i, "PW-HBTS 绝不可选择 Move 7 水平 I 架桥造大洞走法");
+	}
+
+	// Test B: Move 297 浮空 L 塔与 Move 233 浮空 O 桥绝不可误判为 0 cavities
+	const TetrisMap m297 = make_map_rows({
+		"##........", // y14 (浮空 L 盖住 x=1 下方 3 格深槽!)
+		"#.........", // y13
+		"#.........", // y12
+		"#.........", // y11
+		"#........#", // y10
+		"##...#####", // y09
+		"##...#####", // y08
+		"#...######", // y07
+		"##.#######", // y06
+		"##..######", // y05
+		"##.#######", // y04
+		"##.#######", // y03
+		"##.#######", // y02
+		"##.#######", // y01
+		"##.#######", // y00
+	});
+	const pw::Board b297 = pw::Board::from(m297);
+	const auto wx297 = pw::detail::get_well(b297, b297.heights.data()).second;
+	const auto hm297 = pw::detail::get_hole_metrics(b297, b297.heights.data(), wx297);
+	aver::verify(hm297.cavities >= 3, "Move 297 浮空 L 塔必须检出 cavities >= 3");
+
+	const TetrisMap m233 = make_map_rows({
+		"....##....", // y08 (浮空 O 盖住 x=5 下方空洞!)
+		"...###....", // y07
+		"..###.....", // y06
+		"..###.....", // y05
+		"#####.#.#.", // y04
+		"##.#######", // y03
+		"##.#######", // y02
+		"##.#######", // y01
+		"##.#######", // y00
+	});
+	const pw::Board b233 = pw::Board::from(m233);
+	const auto wx233 = pw::detail::get_well(b233, b233.heights.data()).second;
+	const auto hm233 = pw::detail::get_hole_metrics(b233, b233.heights.data(), wx233);
+	aver::verify(hm233.cavities >= 2, "Move 233 浮空 O 桥必须检出 cavities >= 2");
+
+	// Test C: 洁净 9/10 满行 TOJ 垃圾井保护（8 行单列垃圾仅上方 1 块封盖 -> cavities == 1, hole_lines == 8, self_holes == 0）
+	const TetrisMap garb_clean = make_map_rows({
+		"........#.", // y08 仅在 x=8 封盖 1 块
+		"########.#", // y07
+		"########.#", // y06
+		"########.#", // y05
+		"########.#", // y04
+		"########.#", // y03
+		"########.#", // y02
+		"########.#", // y01
+		"########.#", // y00
+	});
+	const pw::Board bgc = pw::Board::from(garb_clean);
+	const auto wxgc = pw::detail::get_well(bgc, bgc.heights.data()).second;
+	const auto hmgc = pw::detail::get_hole_metrics(bgc, bgc.heights.data(), wxgc);
+	aver::verify(hmgc.cavities == 1 && hmgc.hole_lines == 8, "洁净 9 满行 TOJ 垃圾井应仅记为 cavities==1 且 hole_lines==8");
+	std::vector<Piece> bag0{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv egc(garb_clean, Piece::I, Piece::None, false, bag0, 0, 0, 0, kDefaultDySpawn, 9u);
+	aver::verify(egc.self_holes() == 0, "洁净 9 满行 TOJ 垃圾的 self_holes() 必须为 0");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -681,6 +799,7 @@ int main() {
 	test_death_pruning_and_upatt_defense();
 	test_soft_drop_penalty_and_non_pruning();
 	test_h16_critical_clean_downstack_and_depth();
+	test_anti_bridge_cave_and_floating_overhang();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

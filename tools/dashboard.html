@@ -967,13 +967,21 @@ tbody tr:hover { background: var(--bg-muted); }
     if (isZzz) {
       const zGroups = (stageStr === 'STAGE3_ALPHAZERO') ? ZZZ_GATE_GROUPS : ZZZ_GATE_GROUPS.slice(0, 2);
       const totalZ = zGroups.reduce((n, g) => n + g.items.length, 0);
-      $('gatesSub').textContent = `Pure PW-HBTS vs ZZZ L${evo.zzz_level ?? 8} · Gen ${evo.generation ?? 0}`;
+      const lockedSet = new Set(s.locked_gates || []);
+      let subTxt = `Champ R${s.champ_round ?? '-'} · Locked ${lockedSet.size}/${totalZ}`;
+      if (s.latest_round && s.latest_round !== s.champ_round) {
+        subTxt += s.latest_promoted
+          ? ` · Last R${s.latest_round} ★`
+          : ` · Last R${s.latest_round} ✕ ${s.latest_reject_reason || 'rejected'}`;
+      }
+      $('gatesSub').textContent = subTxt;
       $('gatesList').innerHTML = zGroups.map(grp => {
         let gOk = 0;
         const rowsHtml = grp.items.map(([k, name, op, dec, tv]) => {
           const v = (k === 'elo') ? (m.elo ?? s.elo) : (k === 'wr_pct' ? (m.wr_pct ?? (m.wr !== undefined ? m.wr * 100 : undefined)) : m[k]);
           const has = v !== undefined && v !== null;
           const ok = has && (op === '>=' ? v >= tv : v <= tv);
+          const isLocked = ok && lockedSet.has(k);
           if (ok) { passedCnt++; gOk++; }
           let pct = 0;
           if (has) {
@@ -988,7 +996,7 @@ tbody tr:hover { background: var(--bg-muted); }
                 <div class="gate-vals mono">
                   <span class="gate-tgt">${op} ${tv}</span>
                   <span class="gate-cur">${fmt(v, dec)}</span>
-                  <span class="gate-tag">${has ? (ok ? 'OK' : 'GAP') : '-'}</span>
+                  <span class="gate-tag">${has ? (isLocked ? 'LOCK' : (ok ? 'OK' : 'GAP')) : '-'}</span>
                 </div>
               </div>
               <div class="gate-bar"><div class="gate-fill" style="width:${(pct * 100).toFixed(1)}%"></div></div>
@@ -1086,9 +1094,11 @@ tbody tr:hover { background: var(--bg-muted); }
         : (r.stage === 'STAGE2_BEAT_ZZZ' ? 'S2·BOSS' : (r.stage === 'STAGE1_SURVIVAL' ? 'S1·SURV' : (r.pass ? 'PASS' : 'FAIL')));
       const stCls = r.stage === 'STAGE3_ALPHAZERO' ? 'ok' : (r.pass ? 'ok' : (r.stage === 'STAGE2_BEAT_ZZZ' ? 'warn' : 'info'));
       const wrVal = rm.wr_pct !== undefined ? rm.wr_pct : (rm.wr !== undefined ? rm.wr * 100 : undefined);
+      const rejMark = (!r.promoted && !r.baseline && r.reject_reason) ? ' ✕' : '';
+      const rejTitle = r.reject_reason ? ` title="${String(r.reject_reason).replace(/"/g, '&quot;')}"` : '';
       return `
         <tr class="mono">
-          <td>R${r.round}${r.promoted ? ' ★' : ''}${r.baseline ? ' [Base]' : ''}</td>
+          <td${rejTitle}>R${r.round}${r.promoted ? ' ★' : ''}${r.baseline ? ' [Base]' : ''}${rejMark}</td>
           <td><span class="badge ${stCls}" style="height:20px;padding:0 7px;font-size:10px">${stTag}</span></td>
           <td>${fmt(rm.surv_pcs, 1)}</td><td>${fmt(rm.p25_pcs, 1)}</td>
           <td>${wrVal !== undefined ? fmt(wrVal, 1) + '%' : '-'}</td>

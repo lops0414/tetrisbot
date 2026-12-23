@@ -1,66 +1,80 @@
 # TetrisBot
 
-C++23 **全模块化**（`import std` + 模块分区）的俄罗斯方块 AI：PW-HBTS-MCTS 搜索树
-（渐进加宽 / 分层贝叶斯 / 汤普森采样）+ 启发式评估，支持双 AI 对战与自动演示。
-主程序 `bot_demo`，配套 `test/unit` 单元测试与 `test/exp` 实验台。
+C++23 **全模块化**（`import std;` + 4 个模块分区）的俄罗斯方块 AI，**严格锁定 100% 纯 PW-HBTS 搜索架构**（渐进加宽 / 分层贝叶斯 / 汤普森采样，RULE-12 禁用 Beam Search 与 Alpha-Beta），配备：
+
+- **128-32-32 AVX2 SIMD Residual NNUE**（`Tetris:NNUE`）与零重复两阶段快速重排
+- **双轨 Bellman 跨深度公平评估**（累计动作分 `acc` 与叶节点地形分 `leaf_board` 严格解耦）
+- **精确迭代复合 T-Slot 检测**（DT / BT / C-Spin / STSD / Imperial Cross）与收敛性软门控
+- **反浮空架桥 / 反深洞 / 洁净 TOJ 垃圾井保护**、非 T-Spin 软降惩罚（不硬剪枝）、动态危急高度（`spawn_y - 4`）
+- **三阶段对抗进化管线**：`STAGE1_SURVIVAL`（抗压生存 + DAgger + ZZZ 宗师镜像）→ `STAGE2_BEAT_ZZZ`（击败 `zzz_toj_v08.dll` L8）→ `STAGE3_ALPHAZERO`（PFSP 名人堂联赛自博弈飞升）
+- **单调不退化门禁棘轮**（`tools/gate_ratchet.py`）+ 近端信任域 L2 锚点正则（`--anchor-ckpt`）：已达标变绿的门禁永久锁定，退化候选直接硬拒
+- **零依赖极简实时看板**（Vanilla JS + Shadcn UI 风格，支持移动端与深/浅主题切换，局域网可访问）
+
+### 相关文档
 
 - 工程规则：[RULES.md](RULES.md)（**改代码前必读**）
 - Agent 入口：[AGENTS.md](AGENTS.md)
-- 搜索诊断报告：[DIAGNOSIS.md](DIAGNOSIS.md)（收敛性证据、修复与实测）
-- 构建脚本：[CMakeLists.txt](CMakeLists.txt) + [cmake/Rules.cmake](cmake/Rules.cmake)
+- ZZZ 对抗训练计划：[docs/ZZZ_TOJ_ADVERSARIAL_TRAINING_PLAN.md](docs/ZZZ_TOJ_ADVERSARIAL_TRAINING_PLAN.md)
+- 网络设计：[docs/TRAIN-NETWORK-DESIGN.md](docs/TRAIN-NETWORK-DESIGN.md)
+- 落点枚举基准：[docs/PLACEMENT-BENCH.md](docs/PLACEMENT-BENCH.md)
+- 搜索诊断报告：[DIAGNOSIS.md](DIAGNOSIS.md)
+- 交接文档：[docs/HANDOFF.md](docs/HANDOFF.md)
 
 ---
 
 ## 项目组织
 
-```
-tetrisBotWip/
-├─ CMakeLists.txt              构建入口（bot_demo / unit_tests / bot_experiment）
-├─ cmake/Rules.cmake           规则实现：add_module_units / source_group_by_dir / /utf-8
-├─ RULES.md  AGENTS.md         工程约束 / Agent 入口
-├─ docs/TODO-PW-HBTS.md        PW-HBTS 移植后未接入的场地/落点清单
-├─ docs/PLACEMENT-BENCH.md     Search vs SRS BFS 落点枚举基准（速度/集合）
-├─ ref/pw-hbts-mcts.hpp        PW-HBTS-MCTS 参考实现（不参与构建）
+```text
+tetrisbot/
+├─ CMakeLists.txt                       构建入口（x64 主目标 + Win32 MisaMino/ZZZ 桥接）
+├─ cmake/Rules.cmake                    add_module_units / source_group_by_dir / /utf-8
+├─ RULES.md  AGENTS.md                  硬性工程约束 / Agent 入口
+├─ docs/                                计划、网络设计、基准与交接文档
+├─ ref/                                 只读参考实现（不参与构建）
 ├─ 3rdparty/
-│  ├─ traits.h                 模块 traits：只放编译期 / 模板元编程
-│  ├─ tool/                    运行期组件，各自一个模块
-│  │  ├─ bitwise.h             tool.bitwise     bitwise::min/max/abs
-│  │  ├─ containers.h          tool.containers  trivail_vector / dynamic_bitset
-│  │  ├─ sync.h                tool.sync        Spinlock / atomic_mutex / atomic_shared_mutex
-│  │  ├─ stack.h               tool.stack       lock_free_stack
-│  │  └─ coro.h                tool.coro        coro::async_manual_reset_event / task
-│  └─ pdqsort.h                模块 pdqsort
+│  └─ traits.h                          模块 traits（编译期 / 模板元编程）
 ├─ deps/
-│  ├─ cluster-utils/           C++23 模块工具库（替代旧 deps/utils + thread_pool/timer）
-│  │  └─ src/modules/
-│  │     ├─ aver.hpp           模块 utils.aver        aver::verify
-│  │     ├─ primitives.hpp     模块 utils.primitives  mpmc_queue / atomic16
-│  │     ├─ property.hpp       模块 utils.property    common::Property
-│  │     ├─ concurrency.hpp    模块 utils.concurrency async::thread_pool
-│  │     ├─ console.hpp        模块 utils.console     utils::console（异步 + 格式化）
-│  │     ├─ timer.hpp          模块 utils.timer       线程级定时器
-│  │     └─ lazy.hpp           模块 utils.lazy        惰性并行求值
-│  └─ fatal_trap.hpp           模块 utils.fatal_trap  崩溃/断言钩子（Windows）
+│  ├─ cluster-utils/                    只读 C++23 模块工具库（aver/console/concurrency/property 等）
+│  └─ fatal_trap.hpp                    Windows 崩溃/断言钩子
 ├─ src/
-│  ├─ bot.cpp                  bot_demo 主程序（import 使用方）
+│  ├─ bot.cpp                           bot_demo 主程序
+│  ├─ dllmain.cpp                       x64 桥接 DLL（tetris_ai.dll）
+│  ├─ misamino_server.cpp               x64 本地 IPC 服务（tetris_ai_server.exe）
+│  ├─ misamino_bridge_x86.cpp           Win32 MisaMino 桥接 DLL（bin-x86/Release/tetris_ai.dll）
+│  ├─ zzz_worker_x86.cpp                Win32 无头 Worker（托管 zzz_toj_v08.dll）
 │  └─ tetris/
-│     ├─ tetris.h              主模块 Tetris（重导出三个分区）
-│     ├─ tetrisBase.h/.cpp     Tetris:Base   竖板列位棋盘 / 方块 / 旋转表 / SRS BFS
-│     ├─ tetrisCore.h          Tetris:Core   PW-HBTS 树 / 评估 / Env / 调度器
-│     └─ tetrisGame.h/.cpp     Tetris:Game   随机 / Hold / 录制 / 模式 / 状态机
-├─ test/unit/test_tetris.cpp   单元测试（aver::verify + utils.fatal_trap）
-├─ test/exp/bot_experiment.cpp 同种子 / 不同算力的对照实验台
-└─ test/exp/placement_bench.cpp Search vs SRS BFS 落点枚举基准
+│     ├─ tetris.h                       主模块 Tetris（重导出 4 个分区）
+│     ├─ tetrisBase.h/.cpp              Tetris:Base  竖板列位棋盘 / 统一 SRS / 位并行落点枚举
+│     ├─ tetrisNNUE.h                   Tetris:NNUE  AVX2 SIMD 128-32-32 推理与 TDAT 写入
+│     ├─ tetrisCore.h                   Tetris:Core  PW-HBTS 搜索树 / 双轨评估 / Env / 调度器
+│     └─ tetrisGame.h/.cpp              Tetris:Game  7-Bag / Hold / 录制 / 游戏状态机
+├─ test/
+│  ├─ unit/
+│  │  ├─ test_tetris.cpp                C++ 单元测试（含 H16 下挖、反架桥、双轨公平、软降等）
+│  │  ├─ test_gate_ratchet.py           单调门禁棘轮单测（6 项）
+│  │  └─ test_hall_of_fame.py           Stage 3 PFSP 名人堂单测（5 项）
+│  └─ exp/
+│     ├─ bot_experiment.cpp             对抗采样（zzz-gen/sp-gen）与对称评测（zzz-eval/sp-arena）
+│     ├─ placement_bench.cpp            落点枚举基准
+│     └─ ref_bench.cpp                  参考实现 oracle 基准
+├─ tools/
+│  ├─ train-loop.py                     三轨零等待 GPU 饱和对抗进化主循环
+│  ├─ train-nnue.py                     PyTorch NNUE v2 训练（SGDR + EMA + 信任域锚点正则）
+│  ├─ gate_ratchet.py                   统一门禁判定与冠军单调棘轮锁定
+│  ├─ hall_of_fame.py                   Stage 3 PFSP 名人堂名册、Elo 锚定与热插拔 Boss
+│  ├─ live-dashboard.py                 零依赖 HTTP/SSE 实时看板后端（支持局域网与 GPU 遥测）
+│  ├─ dashboard.html                    极简 Shadcn UI 前端（原生 DPI 方形棋盘 + 逐 Move SSE）
+│  ├─ train-targets.json                门禁目标配置
+│  └─ misamino-stats.py                 MisaMino 统计辅助脚本（只读）
+├─ runs/                                训练产物、数据池、模型与状态（.gitignore 忽略）
+└─ misamino_fix/                        本地 MisaMino 与 zzz_toj_v08.dll 目录（.gitignore 忽略）
 ```
 
-模块依赖是单向的：
+模块依赖方向（单向，禁止回指）：
 
+```text
+utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE / Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests / bot_experiment
 ```
-utils.*  ←  traits / tool.*  ←  Tetris:Base  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
-```
-
-`src/tetris/*.h` 是三个**模块分区**的接口单元，`.cpp` 是主模块 `Tetris` 的**实现单元**
-（`module Tetris;`），因此文件名仍然是普通的 `.h` / `.cpp`。
 
 ---
 
@@ -68,128 +82,149 @@ utils.*  ←  traits / tool.*  ←  Tetris:Base  ←  Tetris:Core / Tetris:Game 
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows 10/11 x64（`utils.fatal_trap` 依赖 DbgHelp，故测试目标目前仅 Windows） |
-| 编译器 | MSVC 19.52+ / VS 2026，需支持 C++23 `import std` |
-| 构建工具 | CMake ≥ 4.0 |
-| 生成器 | "Visual Studio 18 2026"（推荐，能在 VS 里看到 `source_group_by_dir` 分组） |
-
-> 关键前提：`CMAKE_CXX_MODULE_STD=ON` + `/std:c++latest`，否则 `import std;` 找不到 std 模块。
+| 操作系统 | Windows 10/11 x64 |
+| 编译器 | MSVC 19.52+ / VS 2026（支持 C++23 `import std;`） |
+| 构建工具 | CMake ≥ 4.0，生成器 `Visual Studio 18 2026` |
+| 训练环境 | Python 3.12（`torch`、`numpy`），推荐 NVIDIA GPU（CUDA） |
 
 ---
 
-## 使用 CMake 编译
-
-在仓库根目录执行（PowerShell / cmd 均可）：
+## 构建与测试
 
 ```powershell
-# 1) 配置（生成 build/，VS 解决方案为 build/TetrisBot.slnx）
+# 1) 配置并编译 x64 Release 主目标（bot_demo / unit_tests / bot_experiment / tetris_ai_server / tetris_ai）
 cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release --target bot_demo bot_experiment unit_tests tetris_ai_server tetris_ai
 
-# 2) 编译（多配置生成器必须带 --config）
-cmake --build build --config Release
+# 若使用本地 misamino_fix/，同步 IPC 服务端
+Copy-Item bin\Release\tetris_ai_server.exe misamino_fix\tetris_ai_server.exe -Force
 
-# 3) 运行
-.\bin\Release\bot_demo.exe
+# 2) 配置并编译 Win32 Release 桥接目标（zzz_worker_x86.exe 托管 zzz_toj_v08.dll）
+cmake -S . -B build-x86 -G "Visual Studio 18 2026" -A Win32 -DTETRIS_RUNTIME_OUTPUT_DIR=bin-x86
+cmake --build build-x86 --config Release
 
-# 4) 单元测试
+# 3) 运行全部单元测试（C++ + Python）
 ctest --test-dir build -C Release --output-on-failure
+py -3.12 test\unit\test_gate_ratchet.py
+py -3.12 test\unit\test_hall_of_fame.py
 ```
 
-Debug 构建把 `--config Release` 换成 `--config Debug` 即可。
+---
 
-### 从头重来
+## 训练运维指南（开启 / 暂停关机 / 次日恢复）
+
+### 1. 开启训练与实时看板
+
+打开**两个** PowerShell 终端（仓库根目录）：
+
+**终端 1：启动实时看板**
+```powershell
+py -3.12 tools\live-dashboard.py --host 0.0.0.0 --port 8765 --run-dir runs --live runs\live.jsonl
+```
+- 本机访问：`http://127.0.0.1:8765/`
+- 手机/局域网访问：`http://<本机局域网IP>:8765/`（启动日志会直接打印具体地址）
+
+**终端 2：启动（或恢复）三阶段对抗训练**
+```powershell
+py -3.12 tools\train-loop.py --arena-mode zzz --cpu-pct 50 --replay-window 16 --rounds 240 --gen-games 24 --gen-pieces 320 --gen-budget 450 --eval-games 20 --eval-ms 100 --epochs 32 --batch-groups 2048 --run-dir runs
+```
+- `--cpu-pct 50`：默认限制最多占用 50% CPU 线程并设为 `BELOW_NORMAL` 优先级，边玩/边办公不卡顿；晚上无人使用电脑可调至 `--cpu-pct 85`。
+- `--eval-games 20 --eval-ms 100`：与 `zzz_toj_v08.dll` L8 进行 20 局对称种子、每步 100ms 单线程公平对决。
+- 当前数据池目录为 `runs/zzz_pool_v5/`。
+
+### 2. 安全暂停训练（关电脑前）
+
+- **方式 A（前台终端启动）**：直接在两个终端分别按 `Ctrl+C` 停止。
+- **方式 B（一键安全清理，前台/后台守护进程均适用）**：关机前执行以下 PowerShell 命令，确保无残留子进程并清理未写完的临时分片：
 
 ```powershell
-Remove-Item build -Recurse -Force
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64
-cmake --build build --config Release
+# 1) 优雅终止训练、看板与所有子 worker 进程
+Get-CimInstance Win32_Process |
+  Where-Object { $_.Name -match 'bot_experiment|zzz_worker_x86|tetris_ai_server' -or $_.CommandLine -match 'train-loop\.py|live-dashboard\.py' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+# 2) 删除中断时残留的临时分片（不影响已完成分片）
+Remove-Item runs\zzz_pool_v5\.tmp_* -Force -ErrorAction SilentlyContinue
+
+# 3) 确认无孤儿 worker（应输出 0）
+"ORPHAN_ZZZ_WORKERS=$(@(Get-Process zzz_worker_x86 -ErrorAction SilentlyContinue).Count)"
 ```
 
-### 构建选项
+> **提示**：关机不会丢失已完成进度。只要已经跑完的分片（`shard_*.bin`）和冠军检查点（`champ.nnue` / `champ.pt`）落盘，都可以无缝续训；仅在中断那一刻正在生成的那一个 `.tmp_shard_*.bin` 或正在训练的当轮 `cand*.nnue` 会被丢弃并在下次重跑。
 
-| 选项 | 默认 | 说明 |
-|---|---|---|
-| `TETRIS_BUILD_TESTS` | `ON` | 是否构建 `unit_tests`（测试统一在 `test/unit/`） |
-| `TETRIS_STRIP_ANSI_IN_FILE_LOGS` | `ON` | 输出到文件流时是否剥离 ANSI 转义码（对应编译期常量 `utils::strip_ansi_for_file_stream`） |
+### 3. 第二天开机继续训练（无缝续训）
+
+直接**重新执行上面“1. 开启训练与实时看板”的两条命令**即可（**切勿加 `--clean`**）。
+
+会自动从磁盘恢复以下状态：
+
+| 文件 / 目录 | 自动恢复的内容 |
+|---|---|
+| `runs/zzz_pool_v5/shard_*.bin` | 全部已完成的对抗采样分片（直接开训，无需冷启动） |
+| `runs/evolution_state.json` | 当前阶段（Stage 1/2/3）、`best_score`、**`locked_gates`（已锁定绿门禁）**、`champ_metrics`、`elo`、`generation` |
+| `runs/champ.nnue` & `runs/champ.pt` | 当前最强冠军模型权重与信任域锚点 |
+| `runs/round*.json` | 历轮评测曲线与拒收原因（看板历史图与表格自动接续） |
+| `runs/hall_of_fame/roster.json` | Stage 3 名人堂花名册、Elo 榜单与 PFSP 抽签分布 |
+
+> 只有在你明确想**清空历史、从零重练**时，才在 `train-loop.py` 命令末尾追加 `--clean`。
+
+### 4. 单调门禁棘轮与看板状态说明
+
+- **门禁面板**展示的是**当前在位冠军**的指标（而不是被拒绝的试错轮次），已达标并锁定的项显示绿色 **`LOCK`**。
+- **子标题**会提示 `Champ R{轮次} · Locked {已锁}/{总数}`，以及最新试错轮次的晋升（`★`）或拒收原因（`✕ regressed:...` / `✕ score_below_best(...)`）。
+- 任何弄红已锁定绿门禁的候选都会被硬拒绝，不会覆盖 `champ.nnue` / `champ.pt`。
+
+---
+
+## 常用命令行工具
+
+### 搜索实验台（`bot_experiment.exe`）
 
 ```powershell
-# 例：不构建测试，并保留写进文件的 ANSI 转义码
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DTETRIS_BUILD_TESTS=OFF -DTETRIS_STRIP_ANSI_IN_FILE_LOGS=OFF
-```
+# 与 ZZZ TOJ v0.8 L8 对称种子评测（100ms 1T 公平对决，输出 self_holes / opp_holes / sd_rate）
+.\bin\Release\bot_experiment.exe --mode zzz-eval --zzz-dll misamino_fix\zzz_toj_v08.dll --zzz-worker bin-x86\Release\zzz_worker_x86.exe --zzz-level 8 --eval-games 20 --eval-ms 100 --pieces 400 --seed 9000 --threads 4 --nnue runs\champ.nnue
 
-### 产物位置
+# 对抗采样（含 DAgger 与 25% ZZZ 宗师镜像）
+.\bin\Release\bot_experiment.exe --mode zzz-gen --gen-data runs\sample.bin --imitate-zzz --zzz-dll misamino_fix\zzz_toj_v08.dll --zzz-worker bin-x86\Release\zzz_worker_x86.exe --zzz-level 8 --games 24 --pieces 320 --budget 450 --seed 40997 --threads 6
 
-可执行文件直接输出到**项目根的 `bin/`**（不再放进 `build/bin/`）；多配置生成器会自动
-加一层配置名，所以 Release 就是 `bin/Release/`。静态库仍留在构建树里（中间产物）。
+# Stage 3 自博弈 / 异构名人堂采样
+.\bin\Release\bot_experiment.exe --mode sp-gen --gen-data runs\sp.bin --nnue runs\champ.nnue --opp-nnue runs\hall_of_fame\champ_v1.nnue --games 20 --pieces 320 --budget 450 --seed 50001 --threads 6
 
-```
-build/TetrisBot.slnx                      VS 解决方案（VS 2026 的 XML 解决方案格式）
-bin/Release/bot_demo.exe                  主程序
-bin/Release/unit_tests.exe                单元测试
-bin/Release/bot_experiment.exe            搜索收敛性实验台（诊断用）
-bin/Release/placement_bench.exe           落点枚举基准（Search vs SRS BFS）
-build/Release/{utils,thirdparty,tetris}_modules.lib   模块化静态库
-```
-
-> 输出目录由 `CMakeLists.txt` 的 `TETRIS_RUNTIME_OUTPUT_DIR` 控制，默认 `bin/`；
-> 想换位置就配置时传 `-DTETRIS_RUNTIME_OUTPUT_DIR=D:/somewhere`。
-
-### 搜索实验台（可选）
-
-`bot_experiment` 用于“同种子、只改算力”的对照实验，以及带垃圾行的 AI 对战：
-
-```powershell
-# 单机：同一种子，不同时间预算
-.\bin\Release\bot_experiment.exe --mode single --ms 200 --pieces 300 --seed 12345 --out diag\run.jsonl
-
-# 对战：1 线程 vs 2 线程（对面会真实发垃圾行）
+# 单机演示 / 内部对战
+.\bin\Release\bot_experiment.exe --mode single --ms 100 --pieces 300 --seed 12345
 .\bin\Release\bot_experiment.exe --mode duel --ms 100 --a-threads 1 --b-threads 2 --matches 20 --pieces 200 --seed 3000
-
-# 对战：100ms vs 200ms / 不同模拟预算
-.\bin\Release\bot_experiment.exe --mode duel --a-ms 100 --b-ms 200 --matches 10 --pieces 150 --seed 3000
-.\bin\Release\bot_experiment.exe --mode duel --a-budget 1600 --b-budget 800 --matches 24 --pieces 120 --seed 500
 ```
 
-落点枚举基准（诊断用）：
+### 独立训练单次 NNUE（`train-nnue.py`）
 
 ```powershell
-# 速度 + 落点集合一致性（45 个盘面 × 7 方块）
-.\bin\Release\placement_bench.exe 50 24
-# 用出生位唯一 seed，排除参考实现的 seed 近似
+py -3.12 tools\train-nnue.py --data runs\zzz_pool_v5\shard_0001.bin --out runs\test.nnue --mode rl --epochs 32 --batch-groups 2048 --lr 3.0e-3 --escape-mode fresh
+
+# 带冠军信任域 L2 锚点微调（防遗忘已锁定门禁）
+py -3.12 tools\train-nnue.py --data runs\zzz_pool_v5\shard_0001.bin --out runs\test.nnue --mode rl --epochs 32 --batch-groups 2048 --lr 1.0e-3 --escape-mode none --resume runs\champ.pt --anchor-ckpt runs\champ.pt --anchor-lambda 0.015
+```
+
+### 落点枚举基准
+
+```powershell
 .\bin\Release\placement_bench.exe 50 24 spawn
 ```
 
-实测（Release，45 盘面 × 7 方块 × 50 次）：`Search` 平均约 **5–9 µs/次**，
-SRS BFS 约 **20–33 µs/次**（慢约 4×）。踢墙表（64/64）和实际旋转映射（48/48）
-两边完全一致；真实堆叠盘面上 SRS BFS 多出 528 个**可行**落点——`Search` 的
-“直接落底 + fastMode”优化漏掉了中途高度旋转才能到达的落点。完整单步版 Search
-集合与 SRS 一致，但约 70 µs/次。细节见
-[docs/PLACEMENT-BENCH.md](docs/PLACEMENT-BENCH.md)。
-
-`--budget` 是每回合模拟次数上限，实际次数还会被 `--ms` 时间预算截断；每步的
-`info` 里会打印 `hbts sims=... root=... depth=... t=...ms`。旧树的
-`TETRIS_TRACE_FILE` 诊断已随 `TreeContext` 重写删除，后续埋点计划见
-[docs/TODO-PW-HBTS.md](docs/TODO-PW-HBTS.md)。
-
-### 在 Visual Studio 里打开
-
-打开 `build/TetrisBot.slnx`（VS 2026 直接双击即可），启动项目已设为 `bot_demo`；解决方案资源管理器会按真实目录
-分组显示源码（`Sources\src\tetris`、`Sources\deps\cluster-utils`、`Sources\3rdparty\tool` 等），
-这是 `source_group_by_dir` 的效果。
-
 ---
 
-## 运行行为
+## PW-HBTS 调度属性
 
-- `bot_demo` 默认跑 `1000` 局 **1 线程 vs 2 线程** 的 AI 对战，终端实时刷新棋盘与状态
-  （`nodes` 是每步的 MCTS 模拟次数，`+N comboX` 是攻击信息），`Ctrl+C` 退出。
-- 想改成单人自动演示：把 [src/bot.cpp](src/bot.cpp) 里的 `run_method` 改成
-  `Method::Demo` 后重新编译。
-- 所有打印都走 `utils::console`（后台打印/落盘/回放三线程，异步不阻塞搜索）；
-  输出重定向到文件时默认不写 ANSI 转义码。
-- 断言一律 `aver::verify`，Release 下同样生效；测试进程被 CRT 断言 / SEH 打断时，
-  `utils.fatal_trap` 会以退出码 `3`（断言）或 `4`（SEH）结束，并把调用栈写到
-  exe 同目录的 `fatal_trap.txt`，不会弹模态框挂死。
+`TetrisDelegator` 暴露以下 `common::Property` 属性：
+
+| 属性 | 默认 | 说明 |
+|---|---|---|
+| `thread_num` | `1` | 并行 worker 数（写属性会重建线程池） |
+| `search_budget` | `1600` | 每回合模拟次数上限 |
+| `rollout_depth` | `0` | 叶节点 rollout 深度（0 = 直接进入满视界终层 1-ply 极值求解） |
+| `search_seed` | `20250501` | 搜索随机种子 |
+| `pw_coef` | `2.0` | Progressive Widening 系数 |
+| `n0_max` | `4.0` | 子节点先验强度上限 |
+| `nnue` | `nullptr` | 可选 Residual NNUE 推理引擎指针 |
 
 ---
 
@@ -197,67 +232,10 @@ SRS BFS 约 **20–33 µs/次**（慢约 4×）。踢墙表（64/64）和实际�
 
 | 现象 | 原因与处理 |
 |---|---|
-| `error C2230: 无法找到模块 std` | 没启用 `import std`：确认 `CMAKE_CXX_MODULE_STD=ON`、使用 C++23 工具链 |
-| `not scheduled for compilation` | 模块接口单元没走 `add_module_units()`（需要 `LANGUAGE CXX`），见 [cmake/Rules.cmake](cmake/Rules.cmake) |
-| `error C7620: 不是接口单元` | 给模块分区写了独立实现单元；分区实体应由主模块实现单元（`module Tetris;`）定义 |
-| VS 里中文注释乱码 | 源文件必须是 UTF-8 **带 BOM**；不要用 PowerShell / Python 文本级改写源码，见 RULES.md RULE-9（`.md` 文档则是 UTF-8 无 BOM，方便各类 Markdown 工具） |
-| `fatal_trap.txt` 里中文显示成乱码 | 只是控制台编码问题（文件本身是 UTF-8），用 UTF-8 方式打开即可 |
+| `LNK1104: 无法打开 bot_experiment.exe` | 后台训练或看板仍在运行并占用 exe；先执行“安全暂停训练”命令后再编译 |
+| `error C2230: 无法找到模块 std` | 未启用 `import std;`：确认 `CMAKE_CXX_MODULE_STD=ON` 且使用 VS 2026 C++23 工具链 |
+| VS 里中文注释乱码 | C++ 源码必须是 **UTF-8 带 BOM**；`.md` 文档必须是 **UTF-8 无 BOM**（见 [RULES.md](RULES.md) RULE-9） |
+| 手机打不开局域网看板 | 确认电脑与手机在同一 Wi-Fi，并使用 `live-dashboard.py` 打印的局域网 IP（必要时放行 Windows 防火墙 TCP 8765） |
+| `runs/` 下出现 `archive_*` | 历次排查旧数据池的归档目录，不影响当前 `runs/zzz_pool_v5/`，不需要时可自行删除 |
 
-## 棋盘表示
-
-`TetrisMap` 现在是**竖板列位板**：`data[x]`（`std::uint64_t`）的 bit `y` 表示
-`(x, y)` 被占用，消行是整列位图平移；`top[x]` 是列高，`roof/count` 增量维护。
-行级接口（`map[y] = mask`、`map[{0,2}] = {...}`、`row(y)`、`set_row`）保留，
-供旧的初始化、渲染与测试代码使用。
-
-## PW-HBTS 搜索参数
-
-`TetrisDelegator` 暴露以下属性（`common::Property`，可直接读写）：
-
-| 属性 | 默认 | 说明 |
-|---|---|---|
-| `thread_num` | `1` | 并行 worker 数（写属性会重建线程池） |
-| `search_budget` | `1600` | 每回合模拟次数上限 |
-| `rollout_depth` | `0` | 叶节点 rollout 深度（0 = 直接评估，参考基准用法） |
-| `search_seed` | `20250501` | 搜索随机种子 |
-| `pw_coef` | `2.4` | Progressive Widening 系数 |
-| `n0_max` | `8.0` | 子节点先验强度上限 |
-| `nnue` | `nullptr` | 可选 NNUE 模型指针 |
-
-`run(state, limitTime)` 同时受 `limitTime` 截止时间约束；预算跑不完时返回当前最优根动作。
-旧的 `beam_width` / `mc_width` / `use_static` / `board_weights` 等接口已随旧树删除，
-需要旧行为请从 `main` 分支取。
-
-## NNUE 可选后端与训练
-
-`Tetris:NNUE` 分区实现与 `tools/train-nnue.py` 一致的 64B TDAT 样本和 `.nnue` 模型格式。
-
-```powershell
-# 生成训练数据
-.\bin\Release\bot_experiment.exe --gen-data gen0.bin --games 100 --budget 800
-
-# 训练（需要 torch/numpy）
-python tools/train-nnue.py --data gen0.bin --out v1.nnue --mode rl --epochs 60 --compile
-
-# 带 NNUE 跑单机/对战
-.\bin\Release\bot_experiment.exe --mode single --nnue v1.nnue --pieces 120
-.\bin\Release\bot_experiment.exe --mode duel --nnue v1.nnue
-```
-
-### 参考基准 oracle
-
-`ref_bench` 直接编译 `ref/pw-hbts-mcts.hpp`，作为参考实现的基准 oracle：
-
-```powershell
-.\bin\Release\ref_bench.exe --vs
-python tools/compare-stage6.py
-```
-
-`compare-stage6.py` 会分别跑参考 `--vs` 和项目 `--stage6a/b/c`，把
-Stage 6A/6B/6C 的关键指标并排打印；两边 Env/随机序列不同，数值只用于定位差异。
-
-Stage 6A/6B/6C 已接入 `--stage6a` / `--stage6b` / `--stage6c`；Eval-TT 命中率会在
-Stage 6 输出末尾打印。设计文档见 [docs/TRAIN-NETWORK-DESIGN.md](docs/TRAIN-NETWORK-DESIGN.md)。
-
-更多硬性约束（文件名、模块化、`import std`、打印/断言、测试位置、编码）见
-[RULES.md](RULES.md)。
+更多硬性约束（文件名、模块化、`import std;`、打印/断言、编码、纯 PW-HBTS）见 [RULES.md](RULES.md)。

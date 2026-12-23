@@ -343,12 +343,12 @@ struct Weights {
 	}
 
 	// 强激励 TST 与复合 T-Slot（STSD / Imperial Cross / DT / BT / C-Spin），平衡无洞干净度与爆发力
-	int tslot_safe[4] = { 110, 240, 540, 1100 };
-	int tslot_cheese[4] = { 40, 250, 540, 1080 };
+	int tslot_safe[4] = { 120, 280, 660, 1250 };
+	int tslot_cheese[4] = { 60, 300, 680, 1220 };
 	int compound_tslot_bonus = 880; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）强激励
 	int compound_bridge_bonus = 360; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
 	int tst_setup_bonus = 240;
-	int t_valley_safe = 36, t_valley_cheese = 22;
+	int t_valley_safe = 62, t_valley_cheese = 38;
 	int height_safe = -24, height_cheese = -52, height_critical = -70;
 	// 危急期单行侧边高度边际 = -(70+130+160) = -360，严格低于空洞(-680)+洞行(-180)+压块(-240)，确保宁可侧边整齐堆高 1 行也绝不造洞！
 	int height_over_mid = -130, height_over_crit = -160, spawn_over_warn = -190, pending_penalty = -185;
@@ -356,36 +356,36 @@ struct Weights {
 	int well_mask[10] = { 28, 10, 10, 48, 42, 22, 48, 10, 10, 28 };
 	int bump = -15, bump_critical = -34, transition_safe = -12, transition_critical = -28;
 	int cavities_safe = -390, cavities_cheese = -450, cavities_critical = -680;
-	int hole_lines_safe = -45, hole_lines_cheese = -85, hole_lines_critical = -180;
-	int overhangs_safe = -32, overhangs_cheese = -50, overhangs_critical = -190;
-	int blocker_safe = -68, blocker_cheese = -120, blocker_critical = -240;
+	int hole_lines_safe = -55, hole_lines_cheese = -95, hole_lines_critical = -180;
+	int overhangs_safe = -135, overhangs_cheese = -185, overhangs_critical = -320;
+	int blocker_safe = -80, blocker_cheese = -135, blocker_critical = -240;
 	int hmin_safe = -22, hmin_cheese = -44, hmin_critical = -76;
 	int cover_safe = -24, cover_cheese = -38, cover_critical = -85;
-	int pc_runway[9] = { 0, 3600, 2200, 1450, 950, 620, 400, 250, 150 };
+	int pc_runway[9] = { 0, 4200, 2600, 1750, 1150, 780, 520, 340, 220 };
 	int b2b_safe = 320, b2b_cheese = 240;
 	int ren_step = 70;
 	int ren_bonus[5] = { 170, 340, 540, 760, 1020 };
 	int action_base = 0, pc_bonus = 4500, burst10_bonus = 1100;
-	int ts_action_safe[3] = { 240, 1520, 3800 };
-	int ts_action_cheese[3] = { 420, 1560, 3700 };
+	int ts_action_safe[3] = { 480, 1820, 4100 };
+	int ts_action_cheese[3] = { 680, 1860, 4000 };
 	int mini_critical = 140, mini_cheese = 40, mini_safe2 = -40, mini_safe1 = -160;
 	int tetris_bonus = 1040, clear_critical = 260, clear_cheese = 155;
 	int safe_clear[3] = { -240, -165, -80 };
 	int dirty_clear[3] = { -55, -25, 0 }; // 当盘面已存在 >=3 空洞时放开非 B2B 清理，防止洞数堆积超门禁
 	int pending_cancel = 200, canceled_bonus = 340;
 	int combo_safe = 200, combo_cheese = 160, combo_tetris = 260;
-	int b2b_hit_safe = 600, b2b_hit_cheese = 480;
+	int b2b_hit_safe = 680, b2b_hit_cheese = 540;
 	int b2b_break_safe = -580, b2b_break_cheese = -360;
 	int t_penalty_safe = -520, t_penalty_cheese = -160;
 	int i_penalty = -160, hold_penalty = -6, sent_weight = 145;
-	int soft_drop_base = -12, soft_drop_step = -2, soft_drop_cap = -38;
+	int soft_drop_base = -90, soft_drop_step = -8, soft_drop_cap = -210;
 	int low_burn_bonus = 45;
-	// 神经门控超参（Sigmoid/SwiGLU 软开关：低危期构筑真实屋檐/复合 T-Slot 时平滑缓解局部地形与槽腔惩罚）
-	double gate_overhang_relief = 0.80;
-	double gate_bump_relief = 0.60;
-	double gate_trans_relief = 0.50;
-	double gate_cover_relief = 0.55;
-	double gate_cavity_relief = 0.15;
+	// 神经门控超参（Sigmoid/SwiGLU 软开关：仅在真实半成型屋檐构筑期温和缓解局部凹凸与悬檐，绝不补贴空洞！）
+	double gate_overhang_relief = 0.40;
+	double gate_bump_relief = 0.35;
+	double gate_trans_relief = 0.30;
+	double gate_cover_relief = 0.25;
+	double gate_cavity_relief = 0.0;
 };
 
 namespace detail {
@@ -433,24 +433,35 @@ inline int get_transition(const Board& cb, int mh) noexcept {
 struct HoleMetrics { int cavities, overhangs, top_blocker, hmin, cover, hole_lines; };
 
 inline HoleMetrics get_hole_metrics(const Board& cb, const int h[10], int wx) noexcept {
+	std::uint64_t z1 = 0ULL, z2 = 0ULL;
+	for (int x = 0; x < 10; ++x) {
+		const std::uint64_t e = ~cb.cols[x];
+		z2 |= (z1 & e);
+		z1 |= e;
+	}
+	const std::uint64_t clean9_rows = z1 & ~z2;
+
 	int cavities = 0, overhangs = 0, cov = 0, top_cav_y = -1, top_blocker = 0;
 	std::uint64_t cav_rows = 0ULL;
 	for (int x = 0; x < 10; ++x) {
 		if (h[x] <= 1) continue;
 		for (std::uint64_t ho = (~cb.cols[x]) & ((1ULL << h[x]) - 1ULL); ho; ho &= ho - 1ULL) {
 			const int y = std::countr_zero(ho);
-			const bool ol = (x > 0 && h[x - 1] <= y) || (x > 1 && h[x - 1] <= y - 1 && h[x - 2] <= y);
-			const bool or_ = (x < 9 && h[x + 1] <= y) || (x < 8 && h[x + 1] <= y - 1 && h[x + 2] <= y);
-			if (ol || or_) {
+			const int blk = h[x] - 1 - y;
+			const bool is_roof = ((cb.cols[x] >> (y + 1)) & 1ULL) != 0ULL;
+			const bool adj_open = (x > 0 && h[x - 1] <= y) || (x < 9 && h[x + 1] <= y);
+			const bool is_shallow_overhang = is_roof && (blk == 1) && adj_open;
+			if (is_shallow_overhang) {
 				++overhangs;
-				cov += (std::min)(h[x] - 1 - y, 5);
+				cov += 1;
 			}
 			else {
 				cav_rows |= (1ULL << y);
-				const bool is_roof = ((cb.cols[x] >> (y + 1)) & 1ULL) != 0ULL;
-				if (is_roof) {
+				const bool is_clean_garb_cont = !is_roof
+					&& (((clean9_rows >> y) & 1ULL) != 0ULL)
+					&& (((clean9_rows >> (y + 1)) & 1ULL) != 0ULL);
+				if (!is_clean_garb_cont) {
 					++cavities;
-					const int blk = h[x] - 1 - y;
 					if (y > top_cav_y) { top_cav_y = y; top_blocker = blk; }
 					else if (y == top_cav_y && blk < top_blocker) top_blocker = blk;
 					cov += (std::min)(blk, 5);
@@ -709,14 +720,15 @@ inline bool has_tst_setup(const Board& cb, const int h[10], int max_base = 9) no
 	for (int x = 1; x <= 8; ++x) {
 		const int base = h[x];
 		if (base > max_base) continue;
+		if (base > 0 && !cb.is_occupied(x, base - 1)) continue;
 		if (cb.is_occupied(x, base) || cb.is_occupied(x, base + 1) || cb.is_occupied(x, base + 2)) continue;
-		// 左侧凸耳悬檐（x-1 处 y=base+1 空、y=base+2 实心，右侧墙壁 >= base+2）
+		// 左侧凸耳悬檐（x-1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，右侧墙壁 >= base+2）
 		if (x >= 2 && h[x - 1] >= base + 3 && h[x + 1] >= base + 2
-			&& !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2))
+			&& cb.is_occupied(x - 1, base) && !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2))
 			return true;
-		// 右侧凸耳悬檐（x+1 处 y=base+1 空、y=base+2 实心，左侧墙壁 >= base+2）
+		// 右侧凸耳悬檐（x+1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，左侧墙壁 >= base+2）
 		if (x <= 7 && h[x + 1] >= base + 3 && h[x - 1] >= base + 2
-			&& !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2))
+			&& cb.is_occupied(x + 1, base) && !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2))
 			return true;
 	}
 	return false;
@@ -787,8 +799,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	const bool clean_board = (post_holes <= 2);
 	const bool need_downstack = (tier == 2)
 		|| (mh >= 14)
-		|| (mh >= 13 && post_raw_holes >= 6)
-		|| (!clean_board && mh >= 11)
+		|| (mh >= 12 && post_raw_holes >= 4)
+		|| (!clean_board && mh >= 13)
 		|| (pre_pend > 0 && mh + pre_pend >= 16);
 	int acc = w.action_base;
 	if (pc) acc += w.pc_bonus;
@@ -798,9 +810,9 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (clear >= 4) acc += (tier == 2 ? (w.tetris_bonus + 2 * w.clear_critical) : w.tetris_bonus);
 		else if (tier == 2) acc += clear * w.clear_critical;
 		else if (tier == 1) {
-			// 中高盘面仍干净且无重压时严守 B2B/APL，禁止乱消 1~2 行碎块；脏盘面或高危压顶放开下挖回安全区
+			// 中高盘面仍干净且无重压时严守 B2B/APL，禁止乱消 1~2 行碎块；脏盘面或高危压顶平衡下挖速度与 APL
 			if (!need_downstack) acc += w.safe_clear[clear - 1];
-			else acc += clear * w.clear_cheese;
+			else acc += (clear == 1 ? 130 : clear * w.clear_cheese);
 		}
 		else acc += (clean_board ? w.safe_clear[clear - 1] : w.dirty_clear[clear - 1]);
 		if (pre_pend > 0) {
@@ -833,13 +845,16 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (tier == 0) acc += clean_board ? w.b2b_break_safe : (w.b2b_break_safe / 2);
 		else acc += w.b2b_break_cheese;
 	}
-	// 严格 waste-T 惩罚：非下挖阶段未打出 TSD(2) 或 TST(3) 即视作浪费 T 块！
+	// 严格 waste-T 评估（真实统计口径保持 !(spin==2 && clear>=2) 不变，但 B2B/抗压 T1 绝不再遭 -520 误伤！）
 	if (!pc && !need_downstack) {
-		if (land.type == Piece::T && !(spin == 2 && clear >= 2)) acc += (tier == 0 ? w.t_penalty_safe : -380);
+		if (land.type == Piece::T) {
+			if (spin == 2 && clear == 1) acc += (!pre_b2b && pre_pend == 0 && tier == 0) ? -140 : 0;
+			else if (!(spin == 2 && clear >= 2)) acc += (tier == 0 ? w.t_penalty_safe : -380);
+		}
 		if (land.type == Piece::I && clear < 4) acc += (tier == 0 ? w.i_penalty : -120);
 	}
 	else if (!pc && tier == 1) {
-		if (land.type == Piece::T && !(spin == 2 && clear >= 2)) acc += w.t_penalty_cheese;
+		if (land.type == Piece::T && !(spin == 2 && clear >= 1)) acc += w.t_penalty_cheese;
 	}
 	if (!pc && use_hold) acc += w.hold_penalty;
 	// 软降惩罚（精准对齐 main::soft_drop）：仅对能够完成 T-Spin 消行的 T 块、PC 及危急期豁免
@@ -937,13 +952,12 @@ inline double evaluate_board(const Board& cb, int eff_mh, bool b2b, int ren, int
 		? detail::sigmoid(1.5 * ts_signal - 0.50 - danger)
 		: 0.0;
 
-	const double overhang_scale = 1.0 - w.gate_overhang_relief * ts_gate;
+	const bool has_partial_ts = (ts_info.partial_roof > 0 || tst_setup);
+	const double overhang_scale = has_partial_ts ? (1.0 - w.gate_overhang_relief * ts_gate) : 1.0;
 	const double bump_scale = 1.0 - w.gate_bump_relief * ts_gate;
 	const double trans_scale = 1.0 - w.gate_trans_relief * ts_gate;
-	const double cover_scale = 1.0 - w.gate_cover_relief * ts_gate;
-	const double cavity_scale = (mh <= danger_start_h && (ts_info.partial_roof > 0 || ts_info.compound > 0))
-		? (1.0 - w.gate_cavity_relief * ts_gate)
-		: 1.0;
+	const double cover_scale = has_partial_ts ? (1.0 - w.gate_cover_relief * ts_gate) : 1.0;
+	const double cavity_scale = 1.0;
 
 	int spawn_h = 0;
 	for (int x = 3; x <= 6; ++x) if (h[x] > spawn_h) spawn_h = h[x];
@@ -1111,8 +1125,9 @@ public:
 		return out;
 	}
 
-	// 零堆分配单次评估筛选：返回按先验分降序排好的候选动作（Top-11 + Spins + TSlot/PC），可选输出单步防御元数据
-	int fill_legal_actions_buf(Action* out, double* out_scores, int cap, std::uint32_t* out_meta = nullptr) const noexcept {
+	// 零堆分配两阶段评估筛选：Stage A 纯启发初筛全部 ~60 落点 -> Stage B 仅对 <=20 决赛候选运行 Residual NNUE 重排
+	int fill_legal_actions_buf(Action* out, double* out_scores, int cap, std::uint32_t* out_meta = nullptr,
+		bool force_heuristic = false) const noexcept {
 		g_legal_calls.fetch_add(1, std::memory_order_relaxed);
 		if (top_out_ || cap <= 0) return 0;
 
@@ -1145,31 +1160,13 @@ public:
 		const bool under_up = (up_att_ > 0);
 		const int spawn_lim = spawn_y();
 		const bool high_up_danger = under_up && (map_.roof + up_att_ >= spawn_lim - 1);
-		const bool use_full_nn = (full_nnue_ != nullptr && !leaf_only_nnue_);
-		NNUEAcc pre_acc[2]{};
-		if (use_full_nn) {
-			const std::array<Piece, 5> src_q = virtual_garbage_ ? det_preview_q() : q_;
-			for (int uh = 0; uh < 2; ++uh) {
-				Piece nh = hold_, ncur = src_q[0];
-				std::array<Piece, 5> nq = src_q;
-				if (uh) {
-					if (nh == Piece::None) { nh = cur_; ncur = src_q[1]; for (int j = 0; j < 3; ++j) nq[j] = src_q[j + 2]; nq[3] = nq[4] = Piece::None; }
-					else { nh = cur_; for (int j = 0; j < 4; ++j) nq[j] = src_q[j + 1]; nq[4] = Piece::None; }
-				}
-				else {
-					for (int j = 0; j < 4; ++j) nq[j] = src_q[j + 1]; nq[4] = Piece::None;
-				}
-				std::uint8_t nq_id[5];
-				for (int j = 0; j < 5; ++j) nq_id[j] = nnue_piece(nq[j]);
-				full_nnue_->copy_acc(pre_acc[uh], nnue_acc_);
-				full_nnue_->add_queue_ctx(pre_acc[uh], nnue_piece(ncur), nnue_piece(nh), nq_id);
-			}
-		}
+		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_);
+
+		// Stage A：全部 ~60 合法落点纯高速 2D 启发初筛（零 NNUE 开销！）
 		int alive_cnt = 0;
 		for (int i = 0; i < rn; ++i) {
 			MoveDefenseInfo def{};
-			const auto [v, sp, is_tspin_clear] = eval_action_preview_ex(raw[i], check_ts, check_pc, &def,
-				use_full_nn ? &pre_acc[raw[i].use_hold ? 1 : 0] : nullptr);
+			const auto [v, sp, is_tspin_clear] = eval_action_preview_ex(raw[i], check_ts, check_pc, &def, nullptr, false);
 			const bool survival_keep = is_tspin_clear
 				|| (check_pc && sp && !def.lethal_now)
 				|| (high_up_danger && !def.lethal_now && (def.clear > 0 || def.canceled > 0));
@@ -1196,48 +1193,85 @@ public:
 			return a.v > b.v;
 		};
 
-		// 100% 强制保送全部真实 T-Spin 消行及承受高危攻击时的保命抵消着法，再补 Top-11 + 最多 4 个 TSlot/PC 候选
+		// 选出 <= 16 决赛候选（强制保送全部真实 T-Spin 消行及承受高危攻击时的保命抵消着法，再补 Top-10 + 最多 2 个 TSlot/PC）
+		SA picked[20];
 		int keep_n = 0;
 		if (eff_n <= 16) {
-			std::sort(scored, scored + eff_n, sa_better);
-			keep_n = (std::min)(eff_n, cap);
-			for (int i = 0; i < keep_n; ++i) {
-				out[i] = scored[i].a;
-				if (out_scores) out_scores[i] = scored[i].v;
-				if (out_meta) out_meta[i] = pack_meta(scored[i]);
-			}
+			for (int i = 0; i < eff_n; ++i) picked[keep_n++] = scored[i];
 		}
 		else {
-			SA picked[24];
 			bool taken[160]{};
-			// 先将 must_keep 依优排序后保送（最多 6 个），确保承受攻击时最高效的抵消/保命消行绝不被截断
 			int mk_idx[160], mk_n = 0;
 			for (int i = 0; i < eff_n; ++i) if (scored[i].must_keep) mk_idx[mk_n++] = i;
 			std::sort(mk_idx, mk_idx + mk_n, [&](int a, int b) { return sa_better(scored[a], scored[b]); });
-			for (int i = 0; i < mk_n && keep_n < 6; ++i) {
+			for (int i = 0; i < mk_n && keep_n < 4; ++i) {
 				picked[keep_n++] = scored[mk_idx[i]];
 				taken[mk_idx[i]] = true;
 			}
-			// 对剩余动作按生存/分数取 Top-11
 			int rem_idx[160], rem_n = 0;
 			for (int i = 0; i < eff_n; ++i) if (!taken[i]) rem_idx[rem_n++] = i;
-			const int top_k = (std::min)(11, rem_n);
+			const int top_k = (std::min)(10, rem_n);
 			std::partial_sort(rem_idx, rem_idx + top_k, rem_idx + rem_n,
 				[&](int a, int b) { return sa_better(scored[a], scored[b]); });
-			for (int i = 0; i < top_k && keep_n < 20; ++i) picked[keep_n++] = scored[rem_idx[i]];
-			for (int i = top_k, ex = 0; i < rem_n && ex < 4 && keep_n < 20; ++i) {
+			for (int i = 0; i < top_k && keep_n < 16; ++i) picked[keep_n++] = scored[rem_idx[i]];
+			for (int i = top_k, ex = 0; i < rem_n && ex < 2 && keep_n < 16; ++i) {
 				if (scored[rem_idx[i]].soft_keep) { picked[keep_n++] = scored[rem_idx[i]]; ++ex; }
 			}
-			std::sort(picked, picked + keep_n, sa_better);
-			keep_n = (std::min)(keep_n, cap);
-			for (int i = 0; i < keep_n; ++i) {
-				out[i] = picked[i].a;
-				if (out_scores) out_scores[i] = picked[i].v;
-				if (out_meta) out_meta[i] = pack_meta(picked[i]);
+		}
+
+		// Stage B：零重复 evaluate_board() —— 仅对 <= 16 决赛候选运行轻量 NNUE delta + 组内零中心 rel_pol 重排！
+		if (use_full_nn && keep_n > 0) {
+			NNUEAcc pre_acc[2]{};
+			std::uint8_t pre_ncur[2]{}, pre_nh[2]{}, pre_nq[2][5]{};
+			const std::array<Piece, 5> src_q = virtual_garbage_ ? det_preview_q() : q_;
+			for (int uh = 0; uh < 2; ++uh) {
+				Piece nh = hold_, ncur = src_q[0];
+				std::array<Piece, 5> nq = src_q;
+				if (uh) {
+					if (nh == Piece::None) { nh = cur_; ncur = src_q[1]; for (int j = 0; j < 3; ++j) nq[j] = src_q[j + 2]; nq[3] = nq[4] = Piece::None; }
+					else { nh = cur_; for (int j = 0; j < 4; ++j) nq[j] = src_q[j + 1]; nq[4] = Piece::None; }
+				}
+				else {
+					for (int j = 0; j < 4; ++j) nq[j] = src_q[j + 1]; nq[4] = Piece::None;
+				}
+				pre_ncur[uh] = nnue_piece(ncur);
+				pre_nh[uh] = nnue_piece(nh);
+				for (int j = 0; j < 5; ++j) pre_nq[uh][j] = nnue_piece(nq[j]);
+				full_nnue_->copy_acc(pre_acc[uh], nnue_acc_);
+				full_nnue_->add_queue_ctx(pre_acc[uh], pre_ncur[uh], pre_nh[uh], pre_nq[uh]);
 			}
+			double pols[20]{}, vals[20]{};
+			int eff_mhs[20]{};
+			double sum_pol = 0.0;
+			for (int i = 0; i < keep_n; ++i) {
+				const int uh = picked[i].a.use_hold ? 1 : 0;
+				const auto out = eval_nnue_delta(picked[i].a, pre_acc[uh], pre_ncur[uh], pre_nh[uh], pre_nq[uh], eff_mhs[i]);
+				pols[i] = static_cast<double>(out.policy_logit);
+				vals[i] = static_cast<double>(out.value);
+				sum_pol += pols[i];
+			}
+			const double mean_pol = sum_pol / static_cast<double>(keep_n);
+			for (int i = 0; i < keep_n; ++i) {
+				const double rel_pol = std::clamp(pols[i] - mean_pol, -2.5, 2.5);
+				const double nn_val = std::clamp(vals[i] * 10.0, -4.0, 4.0);
+				const double w_nn = (eff_mhs[i] >= weights_.critical_height - 1) ? 0.15 : 1.0;
+				picked[i].v += w_nn * (0.45 * rel_pol + 0.25 * nn_val);
+			}
+		}
+
+		std::sort(picked, picked + keep_n, sa_better);
+		keep_n = (std::min)(keep_n, cap);
+		for (int i = 0; i < keep_n; ++i) {
+			out[i] = picked[i].a;
+			if (out_scores) out_scores[i] = picked[i].v;
+			if (out_meta) out_meta[i] = pack_meta(picked[i]);
 		}
 		g_legal_actions.fetch_add(static_cast<std::uint64_t>(keep_n), std::memory_order_relaxed);
 		return keep_n;
+	}
+
+	int fill_heuristic_actions_buf(Action* out, double* out_scores, int cap) const noexcept {
+		return fill_legal_actions_buf(out, out_scores, cap, nullptr, true);
 	}
 
 	void fill_legal_actions(std::vector<Action>& out) const {
@@ -1470,22 +1504,29 @@ public:
 			}
 		}
 
+		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，仅保留 Top-6 safe / any 供 Stage B Residual NNUE 精排
+		struct HCand {
+			int idx = 0;
+			double heur_v = -1e30, acc_eff = 0.0, heur_leaf_b = 0.0;
+			int eff_mh = 0, tot_risen = 0, clear = 0, spin = 0, b2b = 0, combo = 0, rem = 0;
+			bool pc = false;
+		};
+		auto insert_top6 = [](HCand arr[6], int& cnt, const HCand& c) noexcept {
+			if (cnt == 6 && c.heur_v <= arr[5].heur_v) return;
+			int pos = (cnt < 6) ? cnt++ : 5;
+			while (pos > 0 && c.heur_v > arr[pos - 1].heur_v) {
+				arr[pos] = arr[pos - 1];
+				--pos;
+			}
+			arr[pos] = c;
+		};
+		HCand top_safe[6]{}, top_any[6]{};
+		int n_safe = 0, n_any = 0;
 		double best_safe = -1e30, best_any = -1e30;
 		bool any_safe = false, any_alive = false;
 		for (int i = 0; i < rn; ++i) {
 			const Action& act = raw[i];
 			TetrisMap nm = map_;
-			int touched[4]{ -1, -1, -1, -1 }, tn = 0;
-			if (use_full_nn) {
-				for (const auto& pt : act.land.data().points) {
-					const int gy = act.land.y + pt.y;
-					if (static_cast<unsigned>(gy) < kVisibleH) {
-						bool seen = false;
-						for (int k = 0; k < tn; ++k) if (touched[k] == gy) seen = true;
-						if (!seen) touched[tn++] = gy;
-					}
-				}
-			}
 			(void)act.land.attach<false>(nm);
 			std::uint64_t cleared_mask = 0;
 			const int clear = nm.clear_lines(&cleared_mask);
@@ -1531,50 +1572,80 @@ public:
 			if (step_acc > 0.0) step_acc *= disc;
 
 			const double acc_eff = search_acc_ + step_acc / 100.0;
-			// Residual NNUE：始终保留精确 2D 几何/洞/TSlot 启发式基座，NNUE 仅学习搜索残差修正！
-			double leaf_b = evaluate_board(Board::from(nm), eff_mh, st.b2b > 0, st.combo, rem,
+			const double heur_leaf_b = evaluate_board(Board::from(nm), eff_mh, st.b2b > 0, st.combo, rem,
 				nh, ncur, nq, bag_mask_, weights_) / 100.0;
-			if (use_full_nn) {
-				const int uh = act.use_hold ? 1 : 0;
-				NNUEAcc tmp;
-				const bool use_pre = (clear == 0);
-				if (use_pre) {
-					full_nnue_->copy_acc(tmp, pre_acc[uh]);
-					for (int k = 0; k < tn; ++k) {
-						const int r = touched[k];
-						const std::uint16_t rowm = static_cast<std::uint16_t>(nm.row(r) & 0x3FFU);
-						full_nnue_->apply_row_delta(tmp, r, nnue_rows_[r], rowm);
-					}
-				}
-				else {
-					std::uint16_t r20[20];
-					nm.to_rows20(r20);
-					full_nnue_->refresh_board(tmp, r20, nm.roof);
-				}
-				const std::uint8_t meta = static_cast<std::uint8_t>(((std::min)(4, clear) & 7)
-					| ((static_cast<unsigned>(spin) & 3U) << 3) | (act.use_hold ? 32U : 0U) | (pc ? 64U : 0U));
-				const double nn_res = std::clamp(double(full_nnue_->eval(tmp, nm.data, pre_ncur[uh], pre_nh[uh], pre_nq[uh],
-					st.b2b > 0 ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, st.combo)),
-					static_cast<std::uint8_t>((std::min)(9, rem)),
-					static_cast<std::uint8_t>((std::min)(19, eff_mh)), meta, use_pre).value) * 10.0, -14.0, 14.0);
-				const int blend_start = weights_.critical_height - 1;
-				const double w_nn = (eff_mh >= blend_start) ? 0.45 : 1.0;
-				leaf_b += w_nn * nn_res;
-			}
+			double leaf_b = heur_leaf_b;
 			if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 			const double v = fair_node_score(acc_eff, leaf_b, root_board, next_d, prior_rate);
-			if (safe_up) {
-				any_safe = true;
-				if (v > best_safe) best_safe = v;
+			if (use_full_nn) {
+				const HCand cand{ i, v, acc_eff, heur_leaf_b, eff_mh, tot_risen, clear, spin, st.b2b > 0 ? 1 : 0, st.combo, rem, pc };
+				insert_top6(top_any, n_any, cand);
+				if (safe_up) { any_safe = true; insert_top6(top_safe, n_safe, cand); }
 			}
-			if (v > best_any) best_any = v;
+			else {
+				if (safe_up) {
+					any_safe = true;
+					if (v > best_safe) best_safe = v;
+				}
+				if (v > best_any) best_any = v;
+			}
 		}
 		if (!any_alive) {
 			if (out_all_dead) *out_all_dead = true;
 			return -100.0 + (std::min)(10.0, 0.5 * static_cast<double>(next_d));
 		}
 		if (out_all_dead) *out_all_dead = false;
-		return any_safe ? best_safe : best_any;
+		if (!use_full_nn) return any_safe ? best_safe : best_any;
+
+		// Stage B：仅对 Top-6 终层决赛候选运行 Residual NNUE value-only 修正（无未中心化 policy_logit 偏移！）
+		const HCand* arr = any_safe ? top_safe : top_any;
+		const int cnt = any_safe ? n_safe : n_any;
+		double best_nn = -1e30;
+		for (int k = 0; k < cnt; ++k) {
+			const HCand& c = arr[k];
+			const Action& act = raw[c.idx];
+			TetrisMap nm = map_;
+			int touched[4]{ -1, -1, -1, -1 }, tn = 0;
+			for (const auto& pt : act.land.data().points) {
+				const int gy = act.land.y + pt.y;
+				if (static_cast<unsigned>(gy) < kVisibleH) {
+					bool seen = false;
+					for (int j = 0; j < tn; ++j) if (touched[j] == gy) seen = true;
+					if (!seen) touched[tn++] = gy;
+				}
+			}
+			(void)act.land.attach<false>(nm);
+			if (c.clear > 0) (void)nm.clear_lines();
+			const int uh = act.use_hold ? 1 : 0;
+			NNUEAcc tmp;
+			const bool use_pre = (c.clear == 0);
+			if (use_pre) {
+				full_nnue_->copy_acc(tmp, pre_acc[uh]);
+				for (int j = 0; j < tn; ++j) {
+					const int r = touched[j];
+					const std::uint16_t rowm = static_cast<std::uint16_t>(nm.row(r) & 0x3FFU);
+					full_nnue_->apply_row_delta(tmp, r, nnue_rows_[r], rowm);
+				}
+			}
+			else {
+				std::uint16_t r20[20];
+				nm.to_rows20(r20);
+				full_nnue_->refresh_board(tmp, r20, nm.roof);
+			}
+			const std::uint8_t meta = static_cast<std::uint8_t>(((std::min)(4, c.clear) & 7)
+				| ((static_cast<unsigned>(c.spin) & 3U) << 3) | (act.use_hold ? 32U : 0U) | (c.pc ? 64U : 0U));
+			const auto out = full_nnue_->eval(tmp, nm.data, pre_ncur[uh], pre_nh[uh], pre_nq[uh],
+				static_cast<std::uint8_t>(c.b2b), static_cast<std::uint8_t>((std::min)(7, c.combo)),
+				static_cast<std::uint8_t>((std::min)(9, c.rem)),
+				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
+			const double nn_val = std::clamp(double(out.value) * 10.0, -5.0, 5.0);
+			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.15 : 0.30;
+			double leaf_b = c.heur_leaf_b + w_nn * nn_val;
+			if (c.tot_risen >= 3 && c.eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(c.tot_risen));
+			const double v = fair_node_score(c.acc_eff, leaf_b, root_board, next_d, prior_rate);
+			if (v > best_nn) best_nn = v;
+		}
+		return best_nn;
 	}
 
 	// 纯启发式 2D 盘面基座分（用于 Residual NNUE 目标构造与高空稳态兜底）
@@ -1588,22 +1659,23 @@ public:
 		return v;
 	}
 
-	// 类型 2：纯最终叶节点地形分（Residual NNUE：精确 2D 启发式基座 + NNUE 残差修正）
+	// 类型 2：纯最终叶节点地形分（Residual NNUE：精确 2D 启发式基座 + 校准后的 value 残差修正）
 	[[nodiscard]] double leaf_board_score() const noexcept {
 		if (top_out_) return -100.0;
 		const int eff_mh = map_.roof + risen_garb_;
 		const double heur_v = heuristic_board_score();
 		if (full_nnue_) {
 			const auto nq = next_ids();
-			const double nn_res = std::clamp(double(full_nnue_->eval(nnue_acc_, map_.data, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
+			const auto out = full_nnue_->eval(nnue_acc_, map_.data, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
 				b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
 				static_cast<std::uint8_t>((std::min)(9, up_att_)),
-				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_).value) * 10.0, -14.0, 14.0);
+				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_);
+			const double nn_val = std::clamp(double(out.value) * 10.0, -5.0, 5.0);
 			const int blend_start = weights_.critical_height - 1;
 			const double w_nn = leaf_only_nnue_
-				? ((eff_mh >= blend_start) ? 0.25 : 0.65)
-				: ((eff_mh >= blend_start) ? 0.45 : 1.0);
-			return heur_v + w_nn * nn_res;
+				? ((eff_mh >= blend_start) ? 0.15 : 0.30)
+				: ((eff_mh >= blend_start) ? 0.15 : 0.30);
+			return heur_v + w_nn * nn_val;
 		}
 		return heur_v;
 	}
@@ -1731,6 +1803,29 @@ public:
 		return h;
 	}
 
+	// 自造洞统计：仅计入非 9/10 满行洁净 TOJ 垃圾的封闭空洞，用于区分自造洞与吃垃圾
+	[[nodiscard]] int self_holes() const noexcept {
+		std::uint64_t z1 = 0ULL, z2 = 0ULL;
+		for (int x = 0; x < kWidth; ++x) {
+			const std::uint64_t e = ~map_.data[x];
+			z2 |= (z1 & e);
+			z1 |= e;
+		}
+		const std::uint64_t clean9_rows = z1 & ~z2;
+		int h = 0;
+		for (int x = 0; x < kWidth; ++x) {
+			if (map_.top[x] <= 1) continue;
+			const std::uint64_t empty = (~map_.data[x]) & ((1ULL << map_.top[x]) - 1ULL);
+			h += std::popcount(empty & ~clean9_rows);
+		}
+		return h;
+	}
+
+	// 纯启发 1-ply 动作评分（供 zzz_teacher_record 精确评估未进 Top-15 的 ZZZ 专家落点）
+	[[nodiscard]] double eval_action_heuristic_1ply(const Action& act) const noexcept {
+		return std::get<0>(eval_action_preview_ex(act, false, false, nullptr, nullptr, false));
+	}
+
 	[[nodiscard]] static std::uint8_t nnue_piece(Piece p) noexcept {
 		const int id = piece_id(p);
 		return id < 0 ? 7 : static_cast<std::uint8_t>(id);
@@ -1826,9 +1921,55 @@ private:
 		if (!TetrisNode::spawn(cur_, &map_, dy_spawn_).check(map_)) top_out_ = true;
 	}
 
+	// 轻量 NNUE delta 推理（供 Stage B 重排复用，零重复 evaluate_board / scan_tslots_impl！）
+	[[nodiscard]] NNUEOut eval_nnue_delta(const Action& act, const NNUEAcc& pre_q_acc,
+		std::uint8_t pre_ncur, std::uint8_t pre_nh, const std::uint8_t pre_nq[5], int& out_eff_mh) const noexcept {
+		TetrisMap nm = map_;
+		int touched[4]{ -1, -1, -1, -1 }, tn = 0;
+		for (const auto& pt : act.land.data().points) {
+			const int gy = act.land.y + pt.y;
+			if (static_cast<unsigned>(gy) < kVisibleH) {
+				bool seen = false;
+				for (int k = 0; k < tn; ++k) if (touched[k] == gy) seen = true;
+				if (!seen) touched[tn++] = gy;
+			}
+		}
+		(void)act.land.attach<false>(nm);
+		const int clear = nm.clear_lines();
+		const int spin = spin_of(act.land);
+		const bool pc = nm.empty();
+		const Status st = resolve_status(b2b_, combo_, clear, spin, pc);
+		const int canceled = (std::min)(st.attack, up_att_);
+		const int rem = up_att_ - canceled;
+		const int imm_rise = (clear == 0 && rem > 0) ? (std::min)(8, rem) : 0;
+		out_eff_mh = nm.roof + risen_garb_ + imm_rise;
+
+		NNUEAcc tmp;
+		const bool use_pre = (clear == 0);
+		if (use_pre) {
+			full_nnue_->copy_acc(tmp, pre_q_acc);
+			for (int k = 0; k < tn; ++k) {
+				const int r = touched[k];
+				const std::uint16_t rowm = static_cast<std::uint16_t>(nm.row(r) & 0x3FFU);
+				full_nnue_->apply_row_delta(tmp, r, nnue_rows_[r], rowm);
+			}
+		}
+		else {
+			std::uint16_t r20[20];
+			nm.to_rows20(r20);
+			full_nnue_->refresh_board(tmp, r20, nm.roof);
+		}
+		const std::uint8_t meta = static_cast<std::uint8_t>(((std::min)(4, clear) & 7)
+			| ((static_cast<unsigned>(spin) & 3U) << 3) | (act.use_hold ? 32U : 0U) | (pc ? 64U : 0U));
+		return full_nnue_->eval(tmp, nm.data, pre_ncur, pre_nh, pre_nq,
+			st.b2b > 0 ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, st.combo)),
+			static_cast<std::uint8_t>((std::min)(9, rem)),
+			static_cast<std::uint8_t>((std::min)(19, out_eff_mh)), meta, use_pre);
+	}
+
 	// 统一动作前瞻（精确对齐 NNUE 推理与训练特征，返回 {分数, 构造特殊位, 是否真实TSpin消行}，并可选输出生存/抵消诊断）
 	std::tuple<double, bool, bool> eval_action_preview_ex(const Action& act, bool check_ts, bool check_pc,
-		MoveDefenseInfo* out_def = nullptr, const NNUEAcc* pre_q_acc = nullptr) const noexcept {
+		MoveDefenseInfo* out_def = nullptr, const NNUEAcc* pre_q_acc = nullptr, bool allow_nn = true) const noexcept {
 		TetrisMap nm = map_;
 		int touched[4]{ -1, -1, -1, -1 }, tn = 0;
 		if (full_nnue_) {
@@ -1910,7 +2051,7 @@ private:
 		if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 		const double heur_1ply = (step_acc + leaf_b) / 100.0;
 
-		if (full_nnue_ && !leaf_only_nnue_) {
+		if (allow_nn && full_nnue_ && !leaf_only_nnue_) {
 			NNUEAcc tmp;
 			const bool use_pre = (clear == 0 && pre_q_acc != nullptr);
 			if (clear == 0) {
@@ -1934,8 +2075,10 @@ private:
 				st.b2b > 0 ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, st.combo)),
 				static_cast<std::uint8_t>((std::min)(9, rem)),
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), meta, use_pre);
-			const double nn_val_res = std::clamp(double(out.value) * 10.0, -14.0, 14.0);
-			double pv = heur_1ply + 1.8 * double(out.policy_logit) + nn_val_res * 0.65;
+			const double nn_val_res = std::clamp(double(out.value) * 10.0, -4.0, 4.0);
+			const double nn_pol = std::clamp(double(out.policy_logit), -2.5, 2.5);
+			const double w_nn = (eff_mh >= weights_.critical_height - 1) ? 0.15 : 1.0;
+			double pv = heur_1ply + w_nn * (0.45 * nn_pol + 0.25 * nn_val_res);
 			if (up_att_ > 0 && nm.roof + up_att_ >= spawn_y() - 1 && clear > 0)
 				pv += 1.5 + 0.6 * double(canceled);
 			bool is_pc_path = pc;

@@ -328,17 +328,13 @@ inline void NNUEEngine::copy_acc(NNUEAcc& dst, const NNUEAcc& src) const noexcep
 
 inline void NNUEEngine::add_queue_ctx(NNUEAcc& acc, std::uint8_t cur, std::uint8_t hold, const std::uint8_t next_q[5]) const noexcept {
 	const auto& d = *p_;
-	const int qidx[7] = {
-		static_cast<int>(cur % 7),
-		7 + (std::min)(7, static_cast<int>(hold)),
-		15 + (next_q[0] % 7),
-		22 + (next_q[1] % 7),
-		29 + (next_q[2] % 7),
-		36 + (next_q[3] % 7),
-		43 + (next_q[4] % 7),
-	};
-	for (int k = 0; k < 7; ++k)
-		nnue_simd::add_i16(acc.v.data(), d.ctx_emb.data() + static_cast<std::size_t>(qidx[k]) * d.h1, d.h1);
+	if (cur < 7U)
+		nnue_simd::add_i16(acc.v.data(), d.ctx_emb.data() + static_cast<std::size_t>(cur) * d.h1, d.h1);
+	nnue_simd::add_i16(acc.v.data(), d.ctx_emb.data() + static_cast<std::size_t>(7 + (std::min)(7, static_cast<int>(hold))) * d.h1, d.h1);
+	for (int i = 0; i < 5; ++i) {
+		if (next_q[i] < 7U)
+			nnue_simd::add_i16(acc.v.data(), d.ctx_emb.data() + static_cast<std::size_t>(15 + i * 7 + next_q[i]) * d.h1, d.h1);
+	}
 }
 
 inline void NNUEEngine::refresh_board(NNUEAcc& acc, const std::uint16_t rows[20], int mh) const noexcept {
@@ -367,9 +363,11 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 
 	int ctx[64]{}, n = 0;
 	if (!pre_queue) {
-		ctx[n++] = cur % 7;
+		if (cur < 7U) ctx[n++] = static_cast<int>(cur);
 		ctx[n++] = 7 + (std::min)(7, static_cast<int>(hold));
-		for (int i = 0; i < 5; ++i) ctx[n++] = 15 + i * 7 + (next_q[i] % 7);
+		for (int i = 0; i < 5; ++i) {
+			if (next_q[i] < 7U) ctx[n++] = 15 + i * 7 + static_cast<int>(next_q[i]);
+		}
 	}
 	ctx[n++] = 50 + (b2b ? 1 : 0);
 	ctx[n++] = 52 + (std::min)(7, static_cast<int>(combo));

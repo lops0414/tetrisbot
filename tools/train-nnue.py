@@ -177,10 +177,10 @@ def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, ma
     device = rows_flat.device
     ctx = torch.full((N, 47), CTX_FEATS, dtype=torch.long, device=device)
 
-    ctx[:, 0] = cur % 7
+    ctx[:, 0] = torch.where(cur < 7, cur.clamp(0, 6), CTX_FEATS)
     ctx[:, 1] = 7 + hold.clamp(0, 7)
     for i in range(5):
-        ctx[:, 2 + i] = 15 + i * 7 + (next_q[:, i] % 7)
+        ctx[:, 2 + i] = torch.where(next_q[:, i] < 7, 15 + i * 7 + next_q[:, i].clamp(0, 6), CTX_FEATS)
     ctx[:, 7] = 50 + (b2b > 0).long()
     ctx[:, 8] = 52 + combo.clamp(0, 7)
     ctx[:, 9] = 60 + pending.clamp(0, 9)
@@ -328,6 +328,10 @@ def main():
     ap.add_argument("--escape-mode", choices=["none", "perturb", "fresh"], default="none")
     ap.add_argument("--res-freeze-epochs", type=int, default=0,
                     help="Freeze 10.5M row_res table for first N epochs so dense row_proj/ctx learn general features first")
+    ap.add_argument("--anchor-ckpt", type=str, default="",
+                    help="Optional Champion .pt checkpoint for L2 trust-region anchor on dense params")
+    ap.add_argument("--anchor-lambda", type=float, default=0.0,
+                    help="Weight of L2 trust-region anchor penalty toward --anchor-ckpt (fine-tuning only)")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -379,10 +383,23 @@ def main():
     elif args.escape_mode == "fresh":
         print("[Escape] Fresh-init escape mode: training clean NNUE v2 from scratch on full replay pool!", flush=True)
 
-    # Freeze 10.5M row_res briefly on fresh/escape starts so 583K dense row_proj + vertical ctx learn first
+    # Optional proximal trust-region anchor toward Champion dense params (prevents forgetting locked gates)
+    anchor_params: dict[str, torch.Tensor] = {}
+    if args.escape_mode == "none" and args.anchor_lambda > 0.0 and args.anchor_ckpt and os.path.exists(args.anchor_ckpt):
+        try:
+            a_sd = torch.load(args.anchor_ckpt, map_location=device, weights_only=True)
+            for name, p in model.named_parameters():
+                if name != "row_res" and name in a_sd and a_sd[name].shape == p.shape:
+                    anchor_params[name] = a_sd[name].detach().float()
+            if anchor_params:
+                print(f"[Anchor] Trust-region L2 anchor enabled on {len(anchor_params)} dense tensors (lambda={args.anchor_lambda:.4g}) <- {args.anchor_ckpt}", flush=True)
+        except Exception as e:
+            print(f"[Anchor] Failed to load anchor checkpoint ({e}), continuing without anchor", flush=True)
+
+    # Freeze sparse row_res briefly on fresh/escape starts so dense row_proj + vertical ctx generalize first
     res_freeze = args.res_freeze_epochs
     if res_freeze == 0 and (not loaded or args.escape_mode in ("fresh", "perturb")):
-        res_freeze = 3
+        res_freeze = 6 if tr_n < 30000 else 3
 
     # Decoupled param groups: heavy regularization + low LR on 10.5M sparse row_res; brisk LR on dense core
     param_groups = [
@@ -425,6 +442,14 @@ def main():
                 cur = torch.where(flip[:, None], pmir_gpu[cur], cur)
                 hold = torch.where(flip[:, None], pmir_gpu[hold], hold)
                 nq = torch.where(flip[:, None, None], pmir_gpu[nq], nq)
+            tail_mask = torch.rand(B, device=device) < 0.25
+            if tail_mask.any():
+                cut = torch.randint(0, 5, (B, 1, 1), device=device)
+                pos = torch.arange(5, device=device).view(1, 1, 5)
+                drop_q = tail_mask[:, None, None] & (pos >= cut)
+                nq = torch.where(drop_q, torch.full_like(nq, 7), nq)
+                drop_cur = tail_mask[:, None] & (cut.squeeze(-1) == 0) & (torch.rand((B, 1), device=device) < 0.35)
+                cur = torch.where(drop_cur, torch.full_like(cur, 7), cur)
 
         raw_flat = rows.reshape(B * K, ROWS)
         flat_rows = raw_flat + row_off
@@ -458,7 +483,13 @@ def main():
             loss_v_rank = -(sm * vp_logp).sum(dim=-1).mean()
 
             loss_v = 0.55 * loss_v_abs + 0.85 * loss_v_rel
-            loss = loss_p + 0.80 * loss_v + 0.04 * loss_v_rank
+            loss = loss_p + 0.80 * loss_v + 0.06 * loss_v_rank
+            if augment and anchor_params and args.anchor_lambda > 0.0:
+                anchor_pen = torch.zeros((), device=device, dtype=torch.float32)
+                for n, p in net.named_parameters():
+                    if n in anchor_params:
+                        anchor_pen = anchor_pen + (p.float() - anchor_params[n]).pow(2).mean()
+                loss = loss + (args.anchor_lambda * anchor_pen)
 
             with torch.no_grad():
                 tgt_top1 = ptgt.argmax(dim=-1)

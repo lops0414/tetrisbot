@@ -538,17 +538,36 @@ def build_state(run_dir: Path, live_path: Path, targets_path: Path, frame_overri
     live_frame = frame_override if frame_override is not None else (
         BATTLEFIELD.get_frame() if BATTLEFIELD is not None else last_jsonl(live_path)
     )
-    evo = read_json(run_dir / "evolution_state.json")
+    evo = read_json(run_dir / "evolution_state.json") or {}
+    champ_metrics = evo.get("champ_metrics") if isinstance(evo.get("champ_metrics"), dict) and evo.get("champ_metrics") else None
+    champ_round = evo.get("champ_round")
+    champ_pass = evo.get("champ_pass")
+    if champ_metrics is None:
+        champ_entry = next((rr for rr in reversed(rounds) if rr.get("promoted") or rr.get("baseline")), None)
+        if champ_entry is not None:
+            champ_metrics = champ_entry.get("metrics") or {}
+            champ_round = champ_entry.get("round")
+            champ_pass = champ_entry.get("pass")
+        else:
+            champ_metrics = latest.get("metrics", {})
+            champ_round = latest.get("round")
+            champ_pass = latest.get("pass")
     return {
         "round": latest.get("round"),
-        "pass": latest.get("pass"),
+        "pass": champ_pass if champ_pass is not None else latest.get("pass"),
         "eval_mode": latest.get("eval_mode") or (evo.get("arena_mode") == "zzz" and "zzz_arena" or None),
         "stage": latest.get("stage") or (evo.get("stage") if evo else None),
         "generation": latest.get("generation") if latest.get("generation") is not None else (evo.get("generation") if evo else 0),
         "elo": latest.get("elo") if latest.get("elo") is not None else (evo.get("elo") if evo else None),
-        "evolution": evo,
+        "evolution": evo or None,
         "roster": build_roster_snapshot(run_dir),
-        "metrics": latest.get("metrics", {}),
+        "metrics": champ_metrics,
+        "champ_round": champ_round,
+        "locked_gates": list(evo.get("locked_gates") or []),
+        "latest_round": latest.get("round"),
+        "latest_promoted": latest.get("promoted"),
+        "latest_reject_reason": latest.get("reject_reason", ""),
+        "latest_metrics": latest.get("metrics", {}),
         "sprint": latest.get("sprint"),
         "combat": latest.get("combat"),
         "rounds": rounds[-80:],
