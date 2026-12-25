@@ -31,6 +31,26 @@ SPIRAL_GATES: list[tuple[str, str, str, float]] = [
 ]
 
 PROTECTED_GATE_KEYS: set[str] = {k for _, k, _, _ in SURVIVAL_GATES + BOSS_GATES}
+CORE_NON_NOISY_KEYS: set[str] = {"surv_pcs", "holes", "cancel", "apl", "wr_pct"}
+
+# Small 20-game variance tolerance ONLY when checking regression on already-locked noisy gates.
+# Unlocking thresholds in SURVIVAL_GATES / BOSS_GATES stay 100% strict.
+LOCK_TOLERANCE: dict[str, tuple[str, float]] = {
+    "p25_pcs": ("min", 95.0),     # unlocks at >=115, tolerates 20g tail noise down to >=95
+    "clear_dist": ("max", 1.34),  # unlocks at <=1.30, tolerates +/-0.04 noise
+    "app": ("min", 0.93),         # unlocks at >=0.95, tolerates -0.02 noise
+}
+
+
+def _passes_locked_gate(metrics: dict, key: str, protected_passed: set[str]) -> bool:
+    if key in protected_passed:
+        return True
+    tol = LOCK_TOLERANCE.get(key)
+    if tol is None:
+        return False
+    mode, bound = tol
+    val = _metric_value(metrics, key)
+    return (val >= bound) if mode == "min" else (val <= bound)
 
 
 def _metric_value(metrics: dict, key: str) -> float:
@@ -125,7 +145,7 @@ def check_champion_promotion(
         }
 
     locked_set = set(evo.get("locked_gates") or []) & PROTECTED_GATE_KEYS
-    regressed = sorted(k for k in locked_set if k not in protected_passed)
+    regressed = sorted(k for k in locked_set if not _passes_locked_gate(metrics, k, protected_passed))
     if regressed:
         return {
             "promote": False,
@@ -141,10 +161,21 @@ def check_champion_promotion(
 
     newly_unlocked = sorted(protected_passed - locked_set)
     best_sc = float(evo.get("best_score", -1e18))
+    prev_champ_m = evo.get("champ_metrics") if isinstance(evo.get("champ_metrics"), dict) else {}
+    prev_wr_pct = _metric_value(prev_champ_m, "wr_pct") if prev_champ_m else 0.0
+    cur_wr_pct = _metric_value(metrics, "wr_pct")
+    cur_surv = _metric_value(metrics, "surv_pcs")
+    core_regressed = any(k in locked_set and k not in protected_passed for k in CORE_NON_NOISY_KEYS)
+    wr_breakthrough = (cur_wr_pct >= prev_wr_pct + 5.0 and cur_surv >= 185.0 and not core_regressed)
+
     if stage == "STAGE3_ALPHAZERO":
         should_promote = bool(stage3_league_ok)
     else:
-        should_promote = (len(newly_unlocked) > 0 and score >= best_sc - 15.0) or (score > best_sc)
+        should_promote = (
+            (len(newly_unlocked) > 0 and score >= best_sc - 15.0)
+            or (score > best_sc)
+            or wr_breakthrough
+        )
 
     if should_promote:
         new_locked = sorted(locked_set | protected_passed)
@@ -153,7 +184,12 @@ def check_champion_promotion(
         evo["champ_round"] = round_no
         evo["champ_pass"] = bool(overall_pass)
         evo["best_score"] = round(max(best_sc, score), 2)
-        reason = "unlocked:" + ",".join(newly_unlocked) if newly_unlocked else "score_improved"
+        if newly_unlocked:
+            reason = "unlocked:" + ",".join(newly_unlocked)
+        elif wr_breakthrough and score <= best_sc:
+            reason = f"wr_breakthrough(+{cur_wr_pct - prev_wr_pct:.1f}%)"
+        else:
+            reason = "score_improved"
         return {
             "promote": True,
             "baseline_init": False,

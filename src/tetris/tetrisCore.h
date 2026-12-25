@@ -1429,7 +1429,7 @@ public:
 		const bool under_up = (up_att_ > 0);
 		const int spawn_lim = spawn_y();
 		const bool high_up_danger = under_up && (map_.roof + up_att_ >= spawn_lim - 1);
-		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= 2);
+		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth == 0);
 		const int max_ts_iters = (node_depth <= 1) ? 3 : 1;
 		const auto pre_hs = detail::count_hole_stats_ext(map_);
 		const int pre_roof_h = pre_hs.roof, pre_raw_h = pre_hs.raw, pre_top_blk = pre_hs.top_blk;
@@ -1541,10 +1541,10 @@ public:
 			const double mean_pol = sum_pol * inv_k;
 			const double mean_val = sum_val * inv_k;
 			for (int i = 0; i < keep_n; ++i) {
-				const double rel_pol = std::clamp(pols[i] - mean_pol, -4.5, 4.5);
-				const double rel_val = std::clamp((vals[i] - mean_val) * 5.0, -4.5, 4.5);
-				const double w_nn = (eff_mhs[i] >= weights_.critical_height - 1) ? 0.35 : 1.0;
-				picked[i].v += w_nn * (2.10 * rel_pol + 0.90 * rel_val);
+				const double rel_pol = std::clamp(pols[i] - mean_pol, -3.5, 3.5);
+				const double rel_val = std::clamp((vals[i] - mean_val) * 2.0, -2.5, 2.5);
+				const double w_nn = (eff_mhs[i] >= weights_.critical_height - 1) ? 0.25 : 1.0;
+				picked[i].v += w_nn * (0.55 * rel_pol + 0.30 * rel_val);
 			}
 		}
 
@@ -2021,9 +2021,9 @@ public:
 				static_cast<std::uint8_t>(c.b2b), static_cast<std::uint8_t>((std::min)(7, c.combo)),
 				static_cast<std::uint8_t>((std::min)(9, c.rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
-			const double nn_val = std::clamp(double(out.value) * 3.5, -4.5, 4.5);
-			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.35
-				: ((c.eff_mh >= weights_.critical_height - 3) ? 0.65 : 1.0);
+			const double nn_val = std::clamp(double(out.value) * 1.5, -2.2, 2.2);
+			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.30
+				: ((c.eff_mh >= weights_.critical_height - 3) ? 0.60 : 1.0);
 			double leaf_b = c.heur_leaf_b + w_nn * nn_val;
 			if (c.tot_risen >= 3 && c.eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(c.tot_risen));
 			const double v = fair_node_score(c.acc_eff, leaf_b, root_board, next_d, prior_rate);
@@ -2056,10 +2056,10 @@ public:
 				b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
 				static_cast<std::uint8_t>((std::min)(9, up_att_)),
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_);
-			const double nn_val = std::clamp(double(out.value) * 3.5, -4.5, 4.5);
+			const double nn_val = std::clamp(double(out.value) * 1.5, -2.2, 2.2);
 			const int blend_start = weights_.critical_height - 1;
-			const double w_nn = (eff_mh >= blend_start) ? 0.35
-				: ((eff_mh >= weights_.critical_height - 3) ? 0.65 : 1.0);
+			const double w_nn = (eff_mh >= blend_start) ? 0.30
+				: ((eff_mh >= weights_.critical_height - 3) ? 0.60 : 1.0);
 			return heur_v + w_nn * nn_val;
 		}
 		return heur_v;
@@ -2504,11 +2504,11 @@ private:
 				st.b2b > 0 ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, st.combo)),
 				static_cast<std::uint8_t>((std::min)(9, rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), meta, use_pre);
-			const double nn_val_res = std::clamp(double(out.value) * 4.0, -4.0, 4.0);
-			const double nn_pol = std::clamp(double(out.policy_logit), -4.0, 4.0);
-			const double w_nn = (eff_mh >= weights_.critical_height - 1) ? 0.35
-				: ((eff_mh >= weights_.critical_height - 3) ? 0.55 : 0.85);
-			double pv = heur_1ply + w_nn * (1.50 * nn_pol + 0.65 * nn_val_res);
+			const double nn_val_res = std::clamp(double(out.value) * 1.5, -2.2, 2.2);
+			const double nn_pol = std::clamp(double(out.policy_logit), -3.5, 3.5);
+			const double w_nn = (eff_mh >= weights_.critical_height - 1) ? 0.30
+				: ((eff_mh >= weights_.critical_height - 3) ? 0.60 : 1.0);
+			double pv = heur_1ply + w_nn * (0.50 * nn_pol + 0.30 * nn_val_res);
 			if (up_att_ > 0 && nm.roof + up_att_ >= spawn_y() - 1 && clear > 0)
 				pv += 1.5 + 0.6 * double(canceled);
 			bool is_pc_path = pc;

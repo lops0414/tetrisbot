@@ -191,26 +191,26 @@ def zzz_survival_score(m: dict, stage: str) -> float:
     cd_pen = 60.0 * max(0.0, cd - 1.22) if cd > 0.0 else 0.0
     if stage == "STAGE1_SURVIVAL":
         return (
-            450.0 * wr
-            + 0.55 * min(surv, 240.0)
-            + 0.35 * min(p25, 180.0)
-            + 150.0 * min(app, 1.35)
-            + 75.0 * min(apl, 1.85)
+            480.0 * wr
+            + 0.50 * min(surv, 250.0)
+            + 0.30 * min(p25, 190.0)
+            + 120.0 * min(app, 1.35)
+            + 65.0 * min(apl, 1.85)
             + 40.0 * min(cancel, 0.50)
-            + 0.40 * min(b2b, 75.0)
-            - 18.0 * max(0.0, holes - 2.8)
+            + 0.35 * min(b2b, 75.0)
+            - 15.0 * max(0.0, holes - 2.8)
             - cd_pen
         )
     return (
         520.0 * wr
-        + 0.40 * min(surv, 260.0)
-        + 0.25 * min(p25, 200.0)
-        + 65.0 * min(app, 1.3)
-        + 45.0 * min(apl, 1.8)
-        + 35.0 * min(cancel, 0.50)
-        + 0.30 * min(b2b, 75.0)
-        - 12.0 * max(0.0, holes - 2.8)
-        - 0.7 * cd_pen
+        + 0.45 * min(surv, 260.0)
+        + 0.28 * min(p25, 200.0)
+        + 110.0 * min(app, 1.35)
+        + 60.0 * min(apl, 1.85)
+        + 40.0 * min(cancel, 0.50)
+        + 0.35 * min(b2b, 75.0)
+        - 14.0 * max(0.0, holes - 2.8)
+        - 0.85 * cd_pen
     )
 
 
@@ -274,6 +274,7 @@ def main():
     if args.clean:
         for pat in ("round*.json", "round*.log", "cand*.nnue", "cand*.pt",
                     "champ.nnue", "champ.pt", "best.nnue", "best.pt",
+                    "best_nn_cand.pt", "latest.pt",
                     "train_progress.json", "evolution_state.json"):
             for p in run_dir.glob(pat):
                 p.unlink(missing_ok=True)
@@ -284,6 +285,7 @@ def main():
     best_pt = run_dir / "best.pt"
     champ = run_dir / "champ.nnue"
     champ_pt = run_dir / "champ.pt"
+    best_nn_pt = run_dir / "best_nn_cand.pt"
     latest_pt = run_dir / "latest.pt"
     misa_champ = Path(args.zzz_dll).parent / "champ.nnue"
 
@@ -294,6 +296,7 @@ def main():
     cpu_lock = threading.Lock()
     eval_waiting = threading.Event()
     stagnant_rounds = [0]
+    best_nn_score = [-1e18]
     stop_all = threading.Event()
     shard_lock = threading.Lock()
 
@@ -673,7 +676,8 @@ def main():
                                 with state_lock:
                                     sim_evo = json.loads(json.dumps(evo))
                                 sim_dec = check_champion_promotion(sim_evo, metrics, sc, stage, r, is_baseline=False)
-                                if sim_dec["promote"] or sim_dec["newly_unlocked"] or ok:
+                                wr_jump = metrics["wr"] >= float(evo.get("best_wr_zzz", 0.0)) + 0.05
+                                if sim_dec["promote"] or sim_dec["newly_unlocked"] or ok or (wr_jump and not sim_dec["regressed"]):
                                     print(f"  [Recheck] R{r} triggered 40g verification ({sim_dec['reason']}, ok={ok}) -> running independent seed=19000...", flush=True)
                                     recheck_cmd = list(eval_cmd)
                                     try:
@@ -731,6 +735,14 @@ def main():
                     )
 
                     with state_lock:
+                        # Track best NNUE checkpoint separately so missing champ.pt never deadlocks training into infinite fresh init!
+                        if not is_baseline and cand_path is not None and cand_path.with_suffix(".pt").exists():
+                            if sc > best_nn_score[0] and metrics.get("app", 0.0) >= 0.90:
+                                best_nn_score[0] = sc
+                                try:
+                                    shutil.copyfile(cand_path.with_suffix(".pt"), best_nn_pt)
+                                except Exception:
+                                    pass
                         decision = check_champion_promotion(evo, metrics, sc, stage, r, is_baseline=is_baseline)
                         if is_baseline:
                             evo["baseline_surv_pcs"] = round(metrics["surv_pcs"], 1)
@@ -767,14 +779,12 @@ def main():
                                 print(f"  [GateGuard] REJECTED R{r}: {decision['reason']} "
                                       f"(stagnant={stagnant_rounds[0]}, best={evo['best_score']:.1f}, locked={decision['locked_gates']})", flush=True)
 
-                            # Stage transitions only when zero locked gates regressed
-                            if not decision["regressed"] and evo["stage"] == "STAGE1_SURVIVAL":
-                                if (metrics["surv_pcs"] >= 175.0 and metrics["p25_pcs"] >= 110.0) or (
-                                    metrics["wr"] >= 0.25 and metrics["surv_pcs"] >= 130.0
-                                ):
+                            # Stage transition requires a real promoted Champion + solid win rate & survival (never a rejected 0W-20L model!)
+                            if decision["promote"] and not decision["regressed"] and evo["stage"] == "STAGE1_SURVIVAL":
+                                if (metrics["wr"] >= 0.25 and metrics["surv_pcs"] >= 175.0 and metrics["p25_pcs"] >= 100.0):
                                     evo["stage"] = "STAGE2_BEAT_ZZZ"
-                                    evo["best_score"] = max(float(evo["best_score"]), zzz_survival_score(metrics, "STAGE2_BEAT_ZZZ"))
-                                    print("  >>> STAGE PROMOTION: STAGE1_SURVIVAL -> STAGE2_BEAT_ZZZ! <<<", flush=True)
+                                    evo["best_score"] = round(zzz_survival_score(evo["champ_metrics"], "STAGE2_BEAT_ZZZ"), 2)
+                                    print(f"  >>> STAGE PROMOTION: STAGE1_SURVIVAL -> STAGE2_BEAT_ZZZ! (rebased best_score={evo['best_score']:.1f}) <<<", flush=True)
 
                             if ok and not decision["regressed"]:
                                 evo["boss_streak"] += 1
@@ -889,26 +899,28 @@ def main():
                 st_lbl = evo["stage"]
                 gen_no = evo["generation"]
                 locked_cnt = len(evo.get("locked_gates") or [])
-                fresh_lim = 12 if champ_pt.exists() else 4
-            if (not champ_pt.exists()) or stag >= fresh_lim:
-                escape_mode, lr_str, tag_cn = "fresh", "3.0e-3", "Fresh重铸"
+                resume_pt = champ_pt if champ_pt.exists() else (best_nn_pt if best_nn_pt.exists() else None)
+                fresh_lim = 10 if champ_pt.exists() else 6
+            if (resume_pt is None) or stag >= fresh_lim:
+                escape_mode, lr_str, tag_cn = "fresh", "2.6e-3", "Fresh重铸"
                 with state_lock:
                     if stag >= fresh_lim:
                         stagnant_rounds[0] = 0
             elif stag in (3, 6):
-                escape_mode, lr_str, tag_cn = "perturb", "2.2e-3", "Perturb跳出"
+                escape_mode, lr_str, tag_cn = "perturb", "1.8e-3", "Perturb跳出"
             else:
                 escape_mode = "none"
                 lr_str = "1.0e-3" if locked_cnt >= 3 else "1.4e-3"
-                tag_cn = "Anchor+EMA收敛" if champ_pt.exists() else "EMA+SGDR收敛"
+                tag_cn = "Anchor+EMA收敛" if champ_pt.exists() else "BestNN+EMA增量收敛"
 
             log_path = run_dir / f"round{r}.log"
             cand = run_dir / f"cand{r}.nnue"
+            train_ok = False
             with log_path.open("w", encoding="utf-8") as log:
                 write_status(
                     run_dir, "train", r,
                     f"[{st_lbl}{f'·Gen{gen_no}' if gen_no else ''}] RTX 4060 {tag_cn} "
-                    f"({len(active_shards)} shards · lr={lr_str}) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)",
+                    f"(256-64-64 · {len(active_shards)} shards · lr={lr_str}) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)",
                 )
                 train_cmd = [
                     sys.executable, TRAIN,
@@ -916,19 +928,33 @@ def main():
                     "--out", cand,
                     "--progress", run_dir / "train_progress.json",
                     "--mode", "rl",
+                    "--h1", "256", "--h2", "64", "--h3", "64",
                     "--epochs", args.epochs,
                     "--batch-groups", args.batch_groups,
                     "--lr", lr_str,
                     "--escape-mode", escape_mode,
                 ]
-                # Never chain unverified latest_pt: only resume from verified Champion checkpoint!
-                if escape_mode != "fresh" and champ_pt.exists() and r > 1:
-                    train_cmd += ["--resume", champ_pt]
-                    if escape_mode == "none" and locked_cnt >= 4:
+                # Resume from verified Champion if available, otherwise best evaluated NNUE checkpoint
+                if escape_mode != "fresh" and resume_pt is not None and r > 1:
+                    train_cmd += ["--resume", resume_pt]
+                    if escape_mode == "none" and champ_pt.exists() and locked_cnt >= 4:
                         train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.012"]
-                run_managed(train_cmd, log)
-                if cand.with_suffix(".pt").exists():
+                for attempt in range(1, 4):
+                    try:
+                        run_managed(train_cmd, log)
+                        train_ok = True
+                        break
+                    except RuntimeError as e:
+                        print(f"[TrainRetry] Round {r} attempt {attempt}/3 failed: {e}", flush=True)
+                        log.write(f"\n[TrainRetry] attempt {attempt}/3 failed: {e}\n")
+                        log.flush()
+                        if attempt < 3 and not stop_all.is_set():
+                            time.sleep(5.0)
+                if train_ok and cand.with_suffix(".pt").exists():
                     shutil.copyfile(cand.with_suffix(".pt"), latest_pt)
+            if not train_ok or not cand.exists():
+                print(f"[TrainRetry] Round {r} skipped after 3 failed attempts; continuing loop.", flush=True)
+                continue
 
             if escape_mode != "none":
                 eval_queue.put((r, cand, False))

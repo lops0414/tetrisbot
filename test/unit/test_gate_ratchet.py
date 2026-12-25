@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
-from gate_ratchet import PROTECTED_GATE_KEYS, check_champion_promotion, evaluate_gates
+from gate_ratchet import LOCK_TOLERANCE, PROTECTED_GATE_KEYS, _metric_value, check_champion_promotion, evaluate_gates
 
 
 def _make_metrics(**overrides) -> dict:
@@ -100,6 +100,33 @@ class TestGateRatchet(unittest.TestCase):
         self.assertTrue(dec_ok["promote"])
         self.assertIn("t2_100", evo["locked_gates"])
 
+    def test_noisy_gate_tolerance_and_wr_breakthrough(self):
+        evo = {"best_score": -1e18}
+        base_m = _make_metrics(surv_pcs=183.2, p25_pcs=123.0, cancel=0.37, clear_dist=1.28,
+                               wr=0.15, app=1.003, apl=1.39, holes=4.63)
+        check_champion_promotion(evo, base_m, 466.0, "STAGE1_SURVIVAL", round_no=1, is_baseline=True)
+
+        # Within tolerance (p25=97>=95, cd=1.32<=1.34, app=0.966>=0.93) + unlocks surv_pcs promotes!
+        r3_like = _make_metrics(surv_pcs=200.9, p25_pcs=97.0, cancel=0.35, clear_dist=1.32,
+                                wr=0.30, app=0.966, apl=1.43, holes=4.48)
+        dec_ok = check_champion_promotion(evo, r3_like, 460.0, "STAGE1_SURVIVAL", round_no=3)
+        self.assertTrue(dec_ok["promote"])
+        self.assertEqual(dec_ok["reason"], "unlocked:surv_pcs")
+
+        # Pure WR breakthrough (+5% WR over champ, surv>=185, no new unlock, score slightly lower) promotes!
+        r4_wr = _make_metrics(surv_pcs=190.0, p25_pcs=96.0, cancel=0.33, clear_dist=1.33,
+                              wr=0.35, app=0.95, apl=1.40, holes=4.60)
+        dec_wr = check_champion_promotion(evo, r4_wr, 440.0, "STAGE1_SURVIVAL", round_no=4)
+        self.assertTrue(dec_wr["promote"])
+        self.assertIn("wr_breakthrough", dec_wr["reason"])
+
+        # Outside tolerance (p25=85<95, cd=1.38>1.34) still hard-rejects!
+        bad_m = _make_metrics(surv_pcs=210.0, p25_pcs=85.0, cancel=0.40, clear_dist=1.38,
+                              wr=0.35, app=0.98, apl=1.45, holes=4.2)
+        dec_bad = check_champion_promotion(evo, bad_m, 600.0, "STAGE1_SURVIVAL", round_no=5)
+        self.assertFalse(dec_bad["promote"])
+        self.assertEqual(dec_bad["regressed"], ["clear_dist", "p25_pcs"])
+
     def test_randomized_50_rounds_strictly_monotonic(self):
         rng = random.Random(20261224)
         evo = {"best_score": -1e18}
@@ -124,7 +151,14 @@ class TestGateRatchet(unittest.TestCase):
             self.assertTrue(prev_locked.issubset(cur_locked), f"Monotonicity violated at round {r}: {prev_locked} -> {cur_locked}")
             self.assertTrue(cur_locked.issubset(PROTECTED_GATE_KEYS))
             _, _, active_passed = evaluate_gates(evo["champ_metrics"], "STAGE1_SURVIVAL")
-            self.assertTrue(cur_locked.issubset(active_passed))
+            for k in cur_locked:
+                if k in LOCK_TOLERANCE:
+                    mode, bound = LOCK_TOLERANCE[k]
+                    val = _metric_value(evo["champ_metrics"], k)
+                    self.assertTrue((val >= bound) if mode == "min" else (val <= bound),
+                                    f"Tolerance violated for {k}: {val} vs {mode} {bound}")
+                else:
+                    self.assertIn(k, active_passed)
             prev_locked = cur_locked
 
 

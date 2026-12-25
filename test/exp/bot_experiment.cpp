@@ -944,6 +944,7 @@ struct AdvStepRec {
 	std::size_t chosen = 0;
 	std::size_t step_idx = 0;
 	float reward = 0.0f;
+	float combat_net = 0.0f;
 	bool did_clear = false;
 	int post_sent = 0;
 	int post_holes = 0;
@@ -1038,37 +1039,44 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 		}
 	}
 	const float g_scale = kill_focus ? 0.25f : 1.0f;
-	const float win_end = std::clamp(terminal / 18.0f, -1.0f, 1.0f);
-	float g_future = 0.0f;
+	const float win_end = (terminal >= 15.0f) ? 1.0f
+		: (self_dead ? -1.0f : std::clamp(terminal / 18.0f, -0.6f, 0.6f));
+	float g_combat = 0.0f;
 	float win_dec = win_end;
 	for (int t = T - 1; t >= 0; --t) {
-		// Post-move snapshot s_{t+1}: value depends strictly on FUTURE rewards (t+1, t+2, ...) + game outcome
-		const float v_future = std::tanh(g_future / 5.5f);
-		const float v_local = std::clamp(0.80f * v_future + 0.40f * win_dec, -1.5f, 1.5f);
 		const auto& rec = traj[static_cast<std::size_t>(t)];
-		float eff_r = rec.reward;
+		const float mh_pen = -0.08f * static_cast<float>((std::max)(0, rec.post_mh - 10));
+		const float v_future = std::tanh((g_combat - 1.2f) / 6.0f);
+		const float v_local = std::clamp(0.55f * v_future + 0.70f * win_dec + mh_pen, -1.4f, 1.4f);
+		float eff_c = rec.combat_net;
 		const int gap = step_gap[static_cast<std::size_t>(t)];
 		if (gap >= 4 && (rec.post_mh >= 8 || rec.post_holes >= 3 || rec.post_sent >= 2)) {
 			const float over = static_cast<float>((std::min)(gap, 8) - 3);
-			eff_r -= g_scale * (0.25f * over + (rec.post_sent >= 2 ? 0.15f * over : 0.0f));
+			eff_c -= g_scale * (0.20f * over + (rec.post_sent >= 2 ? 0.12f * over : 0.0f));
 		}
-		g_future = (eff_r - 1.55f) + 0.78f * g_future;
-		win_dec *= 0.97f;
+		g_combat = eff_c + 0.84f * g_combat;
+		win_dec *= 0.94f;
 		if (t < begin_t) continue;
 		const auto& cs = rec.cands;
 		if (cs.size() < 2) continue;
-		const float v_state = (ext_V && rec.step_idx < ext_V->size()) ? (*ext_V)[rec.step_idx] : v_local;
 		const std::uint32_t my_gid = gid.fetch_add(1, std::memory_order_relaxed) + 1;
 		for (std::size_t idx = 0; idx < cs.size(); ++idx) {
 			const auto& sn = cs[idx];
 			float vt = 0.0f;
-			if (is_teacher || ext_V != nullptr) {
+			if (ext_V != nullptr) {
+				// DAgger: NEVER contaminate ZZZ's expert move with our losing game's trajectory!
+				// Use candidate-specific height health anchor + zero-centered heuristic margin.
+				const float cand_mh_pen = -0.08f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - 10));
+				vt = std::clamp(cand_mh_pen + sn.mcts_v, -1.6f, 1.6f);
+			}
+			else if (is_teacher) {
+				// ZZZ real played trajectories (mirror / opp): true future outcome + modest relative margin
 				vt = (idx == rec.chosen)
-					? std::clamp(v_state + 0.30f + 0.30f * sn.mcts_v, -1.8f, 1.8f)
-					: std::clamp(v_state - 0.35f + 0.65f * sn.mcts_v, -1.8f, 1.8f);
+					? std::clamp(v_local + 0.15f + 0.35f * sn.mcts_v, -1.6f, 1.6f)
+					: std::clamp(v_local - 0.15f + 0.65f * sn.mcts_v, -1.6f, 1.6f);
 			}
 			else {
-				vt = std::clamp(0.65f * sn.mcts_v + 0.55f * v_state, -1.8f, 1.8f);
+				vt = std::clamp(0.50f * sn.mcts_v + 0.65f * v_local, -1.6f, 1.6f);
 			}
 			writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, sn.pol, my_gid);
 		}
@@ -1227,6 +1235,14 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 		rec.post_holes = env.holes();
 		rec.post_mh = env.max_height();
 		rec.post_clear_dist = env.clear_dist();
+		const float d_sent = static_cast<float>(env.total_sent() - pre_sent);
+		const float d_can = static_cast<float>(env.total_canceled() - pre_can);
+		const float d_rise = static_cast<float>(env.last_rise());
+		const int d_holes = env.holes() - pre_holes;
+		rec.combat_net = d_sent + 1.05f * d_can - 0.85f * d_rise
+			- (d_holes > 0 ? 0.35f * static_cast<float>(d_holes) : 0.0f)
+			+ (d_holes < 0 ? 0.25f * static_cast<float>(-d_holes) : 0.0f)
+			- 0.14f * static_cast<float>((std::max)(0, env.max_height() - 10));
 		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
 			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes, kill_focus);
 		traj->push_back(std::move(rec));
@@ -1327,6 +1343,14 @@ int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std
 		rec.post_holes = env.holes();
 		rec.post_mh = env.max_height();
 		rec.post_clear_dist = env.clear_dist();
+		const float d_sent = static_cast<float>(env.total_sent() - pre_sent);
+		const float d_can = static_cast<float>(env.total_canceled() - pre_can);
+		const float d_rise = static_cast<float>(env.last_rise());
+		const int d_holes = env.holes() - pre_holes;
+		rec.combat_net = d_sent + 1.05f * d_can - 0.85f * d_rise
+			- (d_holes > 0 ? 0.35f * static_cast<float>(d_holes) : 0.0f)
+			+ (d_holes < 0 ? 0.25f * static_cast<float>(-d_holes) : 0.0f)
+			- 0.14f * static_cast<float>((std::max)(0, env.max_height() - 10));
 		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
 			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes);
 		imitate_traj->push_back(std::move(rec));
@@ -1364,8 +1388,8 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
 				TetrisMap m_self(10, 40), m_opp(10, 40);
 
-				// 25% 宗师镜像局（ZZZ L8 vs ZZZ L8）：高质量干净对局双边零中心残差示范
-				if (o.imitate_zzz && (g % 4) == 3) {
+				// 33% 宗师镜像局（ZZZ L8 vs ZZZ L8）：高质量干净对局双边零中心残差示范
+				if (o.imitate_zzz && (g % 3) == 2) {
 					pw::TetrisEnv p1(m_self, b_self.seq[0], Piece::None, true,
 						std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
 						static_cast<std::uint64_t>(game_seed) + 17ULL, nullptr);
