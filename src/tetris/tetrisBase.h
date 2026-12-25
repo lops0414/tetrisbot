@@ -300,6 +300,22 @@ public:
 	[[nodiscard]] bool empty() const noexcept { return count == 0; }
 
 	[[nodiscard]] std::uint64_t hash64(std::uint64_t ctx) const noexcept {
+		if (width == 10) {
+			std::uint64_t a = ctx ^ 0x9E3779B97F4A7C15ULL;
+			std::uint64_t b = std::rotl(ctx, 31) ^ 0xBF58476D1CE4E5B9ULL;
+			a = (a ^ data[0]) * 0x9E3779B97F4A7C15ULL;
+			b = (b ^ data[1]) * 0xBF58476D1CE4E5B9ULL;
+			a = (a ^ data[2]) * 0x94D049BB133111EBULL;
+			b = (b ^ data[3]) * 0x517CC1B727220A95ULL;
+			a = (a ^ data[4]) * 0xD6E8FEB86659FD93ULL;
+			b = (b ^ data[5]) * 0xA0761D6478BD642FULL;
+			a = (a ^ data[6]) * 0xE7037ED1A0B428DBULL;
+			b = (b ^ data[7]) * 0x8EBC6AF09C88C6E3ULL;
+			a = (a ^ data[8]) * 0x589965CC75374CC3ULL;
+			b = (b ^ data[9]) * 0x1D8E4E27C47D124FULL;
+			const std::uint64_t h = splitmix64(a ^ std::rotl(b, 29));
+			return h ? h : 1ULL;
+		}
 		std::uint64_t h = splitmix64(ctx);
 		for (int i = 0; i < width; ++i)
 			h = splitmix64(h ^ (data[i] + 0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(i + 1)));
@@ -411,6 +427,26 @@ public:
 		return type == r.type && x == r.x && y == r.y && rs == r.rs;
 	}
 	constexpr bool operator!=(const TetrisNode& r) const noexcept { return !(*this == r); }
+
+	// 规范化旋转对称态（与 movegen::enumerate 的 I/S/Z/O 去重表示 100% 对齐）
+	[[nodiscard]] constexpr TetrisNode canonicalize() const noexcept {
+		TetrisNode out = *this;
+		if (out.type == Piece::O) {
+			out.rs = 0;
+		}
+		else if (out.type == Piece::I || out.type == Piece::S || out.type == Piece::Z) {
+			if (out.rs == 2) { out.y -= 1; out.rs = 0; }
+			else if (out.rs == 3) { out.x -= 1; out.rs = 1; }
+		}
+		return out;
+	}
+
+	// 比较规范化后的物理落点指纹（消除 I/S/Z/O 冗余朝向导致的匹配失败）
+	[[nodiscard]] constexpr bool same_footprint(const TetrisNode& other) const noexcept {
+		const TetrisNode a = canonicalize();
+		const TetrisNode b = other.canonicalize();
+		return a.type == b.type && a.x == b.x && a.y == b.y && a.rs == b.rs;
+	}
 
 	[[nodiscard]] const ShapeInfo& data(int _rs) const noexcept { return rotateDatas[static_cast<int>(type)][_rs]; }
 	[[nodiscard]] const ShapeInfo& data() const noexcept { return data(rs); }
@@ -623,7 +659,19 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 		reach[start.rs][s_ix] = fill_down(1ULL << s_yb, valid[start.rs][s_ix]);
 	}
 
-	if (p == 0) {
+	bool skip_fixpoint = false;
+	if (has_hd_reach && !is_t) {
+		std::uint64_t unreached_all = 0ULL;
+		for (int r = 0; r < nr; ++r)
+			for (int x = xmin[r]; x <= xmax[r]; ++x)
+				unreached_all |= (valid[r][x + kXBias] & ~reach[r][x + kXBias]);
+		skip_fixpoint = (unreached_all == 0ULL);
+	}
+
+	if (skip_fixpoint) {
+		// 100% 比特精确快路径：顶部硬降已覆盖整盘所有合法着陆/空位（zero unreached valid bits），零水平/SRS 迭代（T 块仍走完整旋转判定以保 Mini/Spin 精确）
+	}
+	else if (p == 0) {
 		// O 块只需水平+下落不动点（通常 2 轮）
 		for (;;) {
 			std::uint64_t diff = 0;
@@ -657,11 +705,14 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 					if (add) { reach[r][i1] |= fill_down(add, valid[r][i1]); any_change |= add; }
 				}
 			}
-			// (b) 仅对尚未做过旋转的新前沿 bit 执行严格 SRS 踢墙旋转
+			// (b) 仅对尚未做过旋转的新前沿 bit 执行严格 SRS 踢墙旋转（有 Open-Sky 快照时跳过高空冗余旋转）
+			const std::uint64_t low_mask = (has_hd_reach && (sky_y + kYBias + 2) < 64)
+				? ((1ULL << (sky_y + kYBias + 2)) - 1ULL)
+				: ~0ULL;
 			for (int r = 0; r < 4; ++r) {
 				for (int x = xmin[r]; x <= xmax[r]; ++x) {
 					const int ix = x + kXBias;
-					const std::uint64_t frontier = reach[r][ix] & ~rotated[r][ix];
+					const std::uint64_t frontier = (reach[r][ix] & low_mask) & ~rotated[r][ix];
 					if (!frontier) continue;
 					rotated[r][ix] |= frontier;
 					for (int cw = 0; cw < 2; ++cw) {

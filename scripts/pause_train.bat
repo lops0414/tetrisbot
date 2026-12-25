@@ -20,11 +20,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Start-Sleep -Milliseconds 500; " ^
   "Get-Process zzz_worker_x86, bot_experiment -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; " ^
   "Start-Sleep -Milliseconds 200; " ^
-  "Remove-Item 'runs\zzz_pool_v5\.tmp_*' -Force -ErrorAction SilentlyContinue; " ^
+  "Remove-Item 'runs\zzz_pool_v6\.tmp_*' -Force -ErrorAction SilentlyContinue; " ^
   "$orph = @(Get-Process zzz_worker_x86 -ErrorAction SilentlyContinue).Count; " ^
-  "$shards = @(Get-ChildItem 'runs\zzz_pool_v5\shard_*.bin' -ErrorAction SilentlyContinue).Count; " ^
+  "$shards = @(Get-ChildItem 'runs\zzz_pool_v6\shard_*.bin' -ErrorAction SilentlyContinue).Count; " ^
   "Write-Host ('ORPHAN_ZZZ_WORKERS=' + $orph); " ^
-  "Write-Host ('SAVED_SHARDS=' + $shards + ' (runs\zzz_pool_v5)'); " ^
+  "Write-Host ('SAVED_SHARDS=' + $shards + ' (runs\zzz_pool_v6)'); " ^
   "$evoPath = 'runs\evolution_state.json'; " ^
   "if (Test-Path $evoPath) { " ^
   "  $evo = Get-Content $evoPath -Raw -Encoding UTF8 | ConvertFrom-Json; " ^

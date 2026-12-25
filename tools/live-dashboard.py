@@ -268,6 +268,25 @@ class ContinuousBattlefield:
             if not BOT_EXE.exists():
                 time.sleep(2.0)
                 continue
+            eval_busy = time.time() < self.eval_active_until
+            if not eval_busy:
+                try:
+                    if self.eval_live_path.exists() and (time.time() - self.eval_live_path.stat().st_mtime) < 35.0:
+                        eval_busy = True
+                except OSError:
+                    pass
+            if not eval_busy:
+                try:
+                    sp = self.run_dir / "status.json"
+                    if sp.exists():
+                        st = json.loads(sp.read_text(encoding="utf-8"))
+                        if str(st.get("phase", "")).lower() == "eval":
+                            eval_busy = True
+                except Exception:
+                    pass
+            if eval_busy:
+                time.sleep(2.0)
+                continue
             model_path, label = self._pick_model()
             seed += 17
             self.game_seq += 1

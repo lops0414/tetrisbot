@@ -380,9 +380,15 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 
 	// v2 纵向结构特征（与 tools/train-nnue.py 的 GPU 向量化提取 100% 比特级一致）
 	if (d.ver >= 2U && cols10 != nullptr) {
-		int ch[10]{}, tot_holes = 0, wx = 0;
+		std::uint64_t col20_arr[10]{};
+		int ch[10]{}, tot_holes = 0, roofed_holes = 0, wx = 0;
+		std::uint64_t z1 = 0ULL, z2 = 0ULL;
 		for (int x = 0; x < 10; ++x) {
 			const std::uint64_t col20 = cols10[x] & 0xFFFFFULL;
+			col20_arr[x] = col20;
+			const std::uint64_t e = (~col20) & 0xFFFFFULL;
+			z2 |= (z1 & e);
+			z1 |= e;
 			const int h = col20 ? (64 - std::countl_zero(col20)) : 0;
 			ch[x] = h;
 			if (h < ch[wx]) wx = x;
@@ -390,6 +396,7 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 			ctx[n++] = 100 + x * 16 + ch_clamped; // 100..259
 			const int holes_x = (h > 1) ? std::popcount((~col20) & ((1ULL << h) - 1ULL)) : 0;
 			tot_holes += holes_x;
+			roofed_holes += std::popcount((~col20) & (col20 >> 1));
 			ctx[n++] = 260 + x * 4 + (std::min)(3, holes_x); // 260..299
 		}
 		ctx[n++] = 300 + (std::min)(15, tot_holes); // 300..315
@@ -402,6 +409,45 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 		const int wdepth = std::countr_one(wmask >> ch[wx]);
 		ctx[n++] = 400 + wx; // 400..409
 		ctx[n++] = 410 + (std::min)(7, wdepth); // 410..417
+
+		// 槽 47..55：填充 418..511 空闲 2D 战术特征槽（全部左右镜像不变，100% 比特精确对齐 Python）
+		ctx[n++] = 418 + (std::min)(15, roofed_holes); // 418..433
+
+		const std::uint64_t clean9 = z1 & ~z2;
+		int self_holes = 0, overhang_cnt = 0, max_blk = 0, spawn_ch = 0;
+		for (int x = 0; x < 10; ++x) {
+			const int h = ch[x];
+			if (h > 1) {
+				const std::uint64_t empty = (~col20_arr[x]) & ((1ULL << h) - 1ULL);
+				self_holes += std::popcount(empty & ~clean9);
+				const int y_ov = h - 2;
+				if (((col20_arr[x] >> y_ov) & 1ULL) == 0ULL) {
+					const bool adj_open = (x > 0 && ch[x - 1] <= y_ov) || (x < 9 && ch[x + 1] <= y_ov);
+					if (adj_open) ++overhang_cnt;
+				}
+			}
+			const std::uint64_t rh = (~col20_arr[x]) & (col20_arr[x] >> 1);
+			if (rh) {
+				const int hy = 63 - std::countl_zero(rh);
+				const int blk = h - 1 - hy;
+				if (blk > max_blk) max_blk = blk;
+			}
+			if (x >= 3 && x <= 6 && h > spawn_ch) spawn_ch = h;
+		}
+		ctx[n++] = 434 + (std::min)(15, self_holes); // 434..449
+		ctx[n++] = 450 + (std::min)(9, std::popcount(clean9)); // 450..459
+		ctx[n++] = 460 + (std::min)(9, overhang_cnt); // 460..469
+
+		int abs_bump = 0, inner_trans = 0;
+		for (int x = 0; x < 9; ++x) {
+			abs_bump += std::abs(ch[x + 1] - ch[x]);
+			inner_trans += std::popcount(col20_arr[x] ^ col20_arr[x + 1]);
+		}
+		ctx[n++] = 470 + (std::min)(15, abs_bump / 2); // 470..485
+		ctx[n++] = 486 + (std::min)(15, inner_trans / 4); // 486..501
+		ctx[n++] = 502 + (std::min)(7, max_blk); // 502..509
+		if (wdepth >= 3) ctx[n++] = 510; // 510
+		if (spawn_ch >= 14) ctx[n++] = 511; // 511
 	}
 
 	alignas(32) std::uint8_t a1[Impl::kMaxH1]{};

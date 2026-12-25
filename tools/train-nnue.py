@@ -172,10 +172,10 @@ class ModelEMA:
 
 def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, max_h, act_meta,
                            col_bits, row_1_20, row_0_19, col_idx10, diff_off9):
-    """Bit-exact GPU vectorized extraction of 15 game context + 32 vertical column features = 47 slots."""
+    """Bit-exact GPU vectorized extraction of 15 game context + 41 vertical/tactical features = 56 slots."""
     N = rows_flat.shape[0]
     device = rows_flat.device
-    ctx = torch.full((N, 47), CTX_FEATS, dtype=torch.long, device=device)
+    ctx = torch.full((N, 56), CTX_FEATS, dtype=torch.long, device=device)
 
     ctx[:, 0] = torch.where(cur < 7, cur.clamp(0, 6), CTX_FEATS)
     ctx[:, 1] = 7 + hold.clamp(0, 7)
@@ -211,6 +211,41 @@ def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, ma
     wdepth = (first_break - ch_wx).clamp(0, 7)
     ctx[:, 45] = 400 + wx
     ctx[:, 46] = 410 + wdepth
+
+    # Slots 47..55: 2D tactical features occupying 418..511 (100% bit-exact with C++ NNUEEngine::eval)
+    rh = (occ[:, :-1, :] == 0) & (occ[:, 1:, :] == 1)  # (N, 19, 10)
+    roofed_holes = rh.long().sum(dim=(1, 2)).clamp(0, 15)
+    ctx[:, 47] = 418 + roofed_holes
+
+    clean9 = (occ.sum(dim=2) == 9)  # (N, 20)
+    below_top = row_0_19.unsqueeze(-1) < ch.unsqueeze(1)  # (N, 20, 10)
+    self_holes = ((occ == 0) & below_top & (~clean9.unsqueeze(-1))).long().sum(dim=(1, 2)).clamp(0, 15)
+    ctx[:, 48] = 434 + self_holes
+    ctx[:, 49] = 450 + clean9.long().sum(dim=1).clamp(0, 9)
+
+    y_ov = (ch - 2).clamp(min=0)
+    has_h2 = ch >= 2
+    occ_at_yov = occ.gather(1, y_ov.unsqueeze(1)).squeeze(1)
+    left_open = F.pad(ch[:, :-1], (1, 0), value=99) <= y_ov
+    right_open = F.pad(ch[:, 1:], (0, 1), value=99) <= y_ov
+    ov_cnt = (has_h2 & (occ_at_yov == 0) & (left_open | right_open)).long().sum(dim=1).clamp(0, 9)
+    ctx[:, 50] = 460 + ov_cnt
+
+    bump_bucket = ((ch[:, 1:] - ch[:, :-1]).abs().sum(dim=1) // 2).clamp(0, 15)
+    ctx[:, 51] = 470 + bump_bucket
+
+    inner_trans_bucket = ((occ[:, :, :-1] != occ[:, :, 1:]).long().sum(dim=(1, 2)) // 4).clamp(0, 15)
+    ctx[:, 52] = 486 + inner_trans_bucket
+
+    y_1_19 = torch.arange(1, 20, device=device, dtype=torch.long).view(1, 19, 1)
+    max_hy_p1 = (rh.long() * y_1_19).amax(dim=1)
+    col_blk = torch.where(max_hy_p1 > 0, (ch - max_hy_p1).clamp(min=0), torch.zeros_like(ch))
+    max_blk = col_blk.amax(dim=1).clamp(0, 7)
+    ctx[:, 53] = 502 + max_blk
+
+    ctx[:, 54] = torch.where(wdepth >= 3, 510, CTX_FEATS)
+    spawn_ch = ch[:, 3:7].amax(dim=1)
+    ctx[:, 55] = torch.where(spawn_ch >= 14, 511, CTX_FEATS)
     return ctx
 
 
@@ -259,16 +294,50 @@ def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, ma
     pol_tgt = np.zeros((G, max_k), dtype=np.float32)
     mask = np.zeros((G, max_k), dtype=np.bool_)
 
+    merged_twins = 0
     for gi, (arr, s, e) in enumerate(chunks):
-        L, sl = e - s, arr[s:e]
-        rows[gi, :L], cur[gi, :L], hold[gi, :L] = (sl["rows"] & 0x3FF).astype(np.int16), sl["cur"], sl["hold"]
-        next_q[gi, :L], b2b[gi, :L], combo[gi, :L] = sl["next_q"], sl["b2b"], sl["combo"]
-        pending[gi, :L], max_h[gi, :L], meta[gi, :L] = sl["pending"], sl["max_h"], sl["act_meta"]
-        val_tgt[gi, :L] = sl["val_tgt"]
-        p = sl["pol_tgt"].astype(np.float32)
-        ps = float(p.sum())
-        pol_tgt[gi, :L] = (p / ps) if ps > 1e-9 else (1.0 / L)
+        sl = arr[s:e]
+        # Defensive intra-group deduplication: merge identical (rows, cur, hold, act_meta) candidates
+        seen: dict[tuple, int] = {}
+        kept_idx: list[int] = []
+        p_acc: list[float] = []
+        v_max: list[float] = []
+        v_wsum: list[float] = []
+        for idx_i in range(len(sl)):
+            r_bytes = (sl["rows"][idx_i] & 0x3FF).astype(np.uint16).tobytes()
+            key = (r_bytes, int(sl["cur"][idx_i]), int(sl["hold"][idx_i]), int(sl["act_meta"][idx_i]))
+            pi = max(0.0, float(sl["pol_tgt"][idx_i]))
+            vi = float(sl["val_tgt"][idx_i])
+            if key in seen:
+                j = seen[key]
+                p_acc[j] += pi
+                if vi > v_max[j]:
+                    v_max[j] = vi
+                v_wsum[j] += pi * vi
+                merged_twins += 1
+            else:
+                seen[key] = len(kept_idx)
+                kept_idx.append(idx_i)
+                p_acc.append(pi)
+                v_max.append(vi)
+                v_wsum.append(pi * vi)
+        L = len(kept_idx)
+        sel = sl[kept_idx]
+        rows[gi, :L] = (sel["rows"] & 0x3FF).astype(np.int16)
+        cur[gi, :L], hold[gi, :L] = sel["cur"], sel["hold"]
+        next_q[gi, :L], b2b[gi, :L], combo[gi, :L] = sel["next_q"], sel["b2b"], sel["combo"]
+        pending[gi, :L], max_h[gi, :L], meta[gi, :L] = sel["pending"], sel["max_h"], sel["act_meta"]
+        p_arr = np.asarray(p_acc, dtype=np.float32)
+        for j in range(L):
+            if p_acc[j] > 1e-6:
+                val_tgt[gi, j] = 0.5 * v_max[j] + 0.5 * (v_wsum[j] / p_acc[j])
+            else:
+                val_tgt[gi, j] = v_max[j]
+        ps = float(p_arr.sum())
+        pol_tgt[gi, :L] = (p_arr / ps) if ps > 1e-9 else (1.0 / L)
         mask[gi, :L] = True
+    if merged_twins > 0:
+        print(f"[Data] Defensive dedup merged {merged_twins:,} duplicate candidate row(s)", flush=True)
 
     return {k: torch.from_numpy(v).to(device) for k, v in dict(
         rows=rows, cur=cur, hold=hold, next_q=next_q, b2b=b2b, combo=combo,
@@ -399,11 +468,11 @@ def main():
     # Freeze sparse row_res briefly on fresh/escape starts so dense row_proj + vertical ctx generalize first
     res_freeze = args.res_freeze_epochs
     if res_freeze == 0 and (not loaded or args.escape_mode in ("fresh", "perturb")):
-        res_freeze = 6 if tr_n < 30000 else 3
+        res_freeze = 4
 
     # Decoupled param groups: heavy regularization + low LR on 10.5M sparse row_res; brisk LR on dense core
     param_groups = [
-        {"params": [model.row_res], "weight_decay": 0.15, "lr": args.lr * 0.12},
+        {"params": [model.row_res], "weight_decay": 0.20, "lr": args.lr * 0.08},
         {"params": [model.row_proj, model.ctx_emb.weight, model.bias0], "weight_decay": 2e-3, "lr": args.lr},
         {"params": [p for n, p in model.named_parameters()
                     if n not in ("row_res", "row_proj", "ctx_emb.weight", "bias0")],
@@ -458,10 +527,10 @@ def main():
             b2b.reshape(-1), cmb.reshape(-1), pend.reshape(-1), mh.reshape(-1), meta.reshape(-1),
             col_bits, row_1_20, row_0_19, col_idx10, diff_off9
         )
-        # Mild feature dropout on vertical/row context during training to prevent co-adaptation
+        # Mild feature dropout on vertical/row/tactical context during training to prevent co-adaptation
         if augment:
-            drop_m = torch.rand((B * K, 32), device=device) < 0.06
-            flat_ctx[:, 15:47] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:47])
+            drop_m = torch.rand((B * K, 41), device=device) < 0.06
+            flat_ctx[:, 15:56] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:56])
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             vp, pl = net(flat_rows, flat_ctx, qat=True)
@@ -482,7 +551,7 @@ def main():
             vp_logp = F.log_softmax((vp / 0.5).masked_fill(~msk, -1e4), dim=-1)
             loss_v_rank = -(sm * vp_logp).sum(dim=-1).mean()
 
-            loss_v = 0.55 * loss_v_abs + 0.85 * loss_v_rel
+            loss_v = 0.85 * loss_v_abs + 0.45 * loss_v_rel
             loss = loss_p + 0.80 * loss_v + 0.06 * loss_v_rank
             if augment and anchor_params and args.anchor_lambda > 0.0:
                 anchor_pen = torch.zeros((), device=device, dtype=torch.float32)
@@ -517,8 +586,12 @@ def main():
     best_val = float("inf")
     best_state = None
     best_tag = "raw"
+    best_ep = 0
+    early_stopped = False
     no_improve = 0
     global_step = 0
+    ep = 0
+    vpol = vval = a1 = a3 = bps = 0.0
 
     for ep in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -559,6 +632,7 @@ def main():
         if improved:
             best_val = vloss
             best_tag = tag
+            best_ep = ep
             best_state = {k: v.detach().cpu().clone() for k, v in src_net.state_dict().items()}
             no_improve = 0
         else:
@@ -578,11 +652,21 @@ def main():
                 "epoch": ep, "epochs": args.epochs, "train_loss": tl / steps,
                 "val_loss": vloss, "pol_loss": vpol, "v_loss": vval,
                 "acc1": a1, "acc3": a3, "boards_s": bps,
+                "done": False, "early_stopped": False, "best_epoch": best_ep,
             }), encoding="utf-8")
 
         if ep >= args.min_epochs and no_improve >= args.patience:
+            early_stopped = True
             print(f"[EarlyStop] Converged at epoch {ep} (best Val={best_val:.4f} [{best_tag}], patience={args.patience})", flush=True)
             break
+
+    if args.progress:
+        Path(args.progress).write_text(json.dumps({
+            "epoch": ep, "epochs": args.epochs, "train_loss": tl / max(1, steps) if ep > 0 else 0.0,
+            "val_loss": best_val if best_state is not None else vloss,
+            "pol_loss": vpol, "v_loss": vval, "acc1": a1, "acc3": a3, "boards_s": bps,
+            "done": True, "early_stopped": early_stopped, "best_epoch": best_ep,
+        }), encoding="utf-8")
 
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})

@@ -766,6 +766,278 @@ void test_anti_bridge_cave_and_floating_overhang() {
 	aver::verify(egc.self_holes() == 0, "洁净 9 满行 TOJ 垃圾的 self_holes() 必须为 0");
 }
 
+void test_v6_breakthrough_fixes() {
+	// 1) TetrisNode::canonicalize() / same_footprint() 对 I/S/Z/O 所有 4 朝向落子后位图 100% 比特一致
+	auto place_mask = [](const TetrisNode& n) {
+		TetrisMap m(10, 40);
+		(void)n.attach<false>(m);
+		m.update();
+		return m;
+	};
+	for (Piece p : { Piece::O, Piece::I, Piece::S, Piece::Z }) {
+		for (int rs = 0; rs < 4; ++rs) {
+			const TetrisNode raw(p, 4, 5, rs);
+			const TetrisNode can = raw.canonicalize();
+			aver::verify(raw.same_footprint(can) && can.same_footprint(raw), "canonicalize 后 same_footprint 必须互为等价");
+			aver::verify(place_mask(raw) == place_mask(can), "canonicalize 前后落子位图必须 100% 比特一致");
+		}
+	}
+	// I/S/Z 的 rs=2 与 rs=0(y-1)、rs=3 与 rs=1(x-1) 必须匹配
+	aver::verify(TetrisNode(Piece::I, 3, 4, 2).same_footprint(TetrisNode(Piece::I, 3, 3, 0)), "I 块 180° 对称匹配失败");
+	aver::verify(TetrisNode(Piece::I, 4, 4, 3).same_footprint(TetrisNode(Piece::I, 3, 4, 1)), "I 块 90/270° 对称匹配失败");
+	aver::verify(TetrisNode(Piece::S, 3, 4, 2).same_footprint(TetrisNode(Piece::S, 3, 3, 0)), "S 块 180° 对称匹配失败");
+	aver::verify(TetrisNode(Piece::Z, 4, 4, 3).same_footprint(TetrisNode(Piece::Z, 3, 4, 1)), "Z 块 90/270° 对称匹配失败");
+	aver::verify(TetrisNode(Piece::O, 3, 4, 3).same_footprint(TetrisNode(Piece::O, 3, 4, 0)), "O 块旋转对称匹配失败");
+
+	// 2) 洁净 4 行 TOJ 垃圾（self_holes == 0, mh == 12）绝不可误触发中盘乱消 Single 正奖励
+	TetrisMap gmap(10, 40);
+	for (int y = 0; y < 4; ++y) gmap.set_row(y, 0b0111111111ULL); // y0..y3 底（仅 x=9 空）
+	gmap.update();
+	aver::verify(pw::detail::count_self_holes(gmap) == 0, "洁净 4 行 TOJ 垃圾 self_holes 必须为 0");
+	TetrisNode l_clear1(Piece::L, 5, 11, 0);
+	const double sc_s1_clean = pw::evaluate_action(l_clear1, false, 1, false, false, false, 1, false, 0, 0, 0, 12, {}, 1, 0, 0, 4, 0);
+	aver::verify(sc_s1_clean < -100.0, "洁净 4 行垃圾(mh=12, self_holes=0)下 0 攻 Single 必须为负惩罚，绝不可乱消");
+	const double sc_s1_clean_b2b = pw::evaluate_action(l_clear1, false, 1, true, false, false, 1, false, 0, 0, 0, 12, {}, 1, 0, 0, 4, 0);
+	aver::verify(sc_s1_clean_b2b < sc_s1_clean - 200.0, "洁净 4 行垃圾(mh=12, self_holes=0)下破 B2B Single 必须加重惩罚");
+	const double sc_s1_dirty = pw::evaluate_action(l_clear1, false, 1, false, false, false, 1, false, 0, 0, 0, 13, {}, 1, 3, 0, 7, 3);
+	aver::verify(sc_s1_dirty > sc_s1_clean, "脏盘面(mh=13, self_holes=3) Single 下挖惩罚必须放宽以保证生存");
+
+	// 3) NNUE v2 (128-32-32) 加载与 418..511 新战术特征槽 100% 比特精确校验（对齐 PyTorch build_ctx_and_vertical）
+	auto make_rows_td = [](const std::vector<std::string_view>& rows_td) {
+		TetrisMap m(10, 40);
+		const int top = static_cast<int>(rows_td.size()) - 1;
+		for (int i = 0; i <= top; ++i) {
+			std::uint64_t mask = 0ULL;
+			for (int x = 0; x < 10; ++x)
+				if (rows_td[static_cast<std::size_t>(i)][static_cast<std::size_t>(x)] == '#')
+					mask |= (1ULL << x);
+			m.set_row(top - i, mask);
+		}
+		m.update();
+		return m;
+	};
+	struct SlotExpect { const char* name; std::vector<std::string_view> td; std::vector<int> slots; };
+	const std::vector<SlotExpect> expects{
+		{ "empty", {}, { 418, 434, 450, 460, 470, 486, 502 } },
+		{ "clean_garb_4", {
+			"#########.", "#########.", "#########.", "#########.",
+		}, { 418, 434, 454, 460, 472, 487, 502, 510 } },
+		{ "overhang_and_hole", {
+			"##...#....",
+			"#....#...#",
+			"##.##.####",
+			"#.########",
+			"#####.####",
+		}, { 422, 436, 452, 461, 474, 489, 504 } },
+		{ "self_holes_deep", {
+			"####......",
+			"###.......",
+			"##..######",
+			"#...#.#.##",
+			"##.#######",
+			"##.#.#####",
+			"##.#.#####",
+		}, { 424, 446, 451, 461, 471, 491, 505 } },
+		{ "high_spawn_well", {
+			"#########.", "#########.", "#########.", "#########.", "#########.",
+			"#########.", "#########.", "#########.", "#########.", "#########.",
+			"#########.", "#########.", "#########.", "#########.", "#########.",
+		}, { 418, 434, 459, 460, 477, 489, 502, 510, 511 } },
+	};
+	// 对每个槽位 418..511 分别用独特神经元通道 (h1=128 >= 94) + 无碰撞双哈希校验，确保 0 比特偏差！
+	const auto v2_path = std::filesystem::current_path() / "nnue_v2_tactical_test.nnue";
+	{
+		constexpr int H1 = 128, H2 = 32, H3 = 32;
+		std::ofstream out(v2_path, std::ios::binary);
+		const std::uint32_t head[5]{ 0x45554E4Eu, 2u, H1, H2, H3 };
+		out.write(reinterpret_cast<const char*>(head), sizeof(head));
+		std::vector<std::int16_t> re(20 * 1024 * H1, 0);
+		std::vector<std::int16_t> ce(512 * H1, 0);
+		for (int s = 418; s < 512; ++s) {
+			ce[static_cast<std::size_t>(s) * H1 + (s - 418)] = 127; // a1[s-418] = 127
+		}
+		std::array<std::int16_t, H1> b0{};
+		std::vector<std::int8_t> w1(H2 * H1, 0);
+		for (int s = 418; s < 512; ++s) {
+			const int j = s - 418;
+			w1[0 * H1 + j] = static_cast<std::int8_t>((j % 31) + 1);       // value hash 1
+			w1[1 * H1 + j] = static_cast<std::int8_t>(((j * 7) % 59) + 1); // policy hash 2
+		}
+		std::array<std::int32_t, H2> b1{};
+		std::vector<std::int8_t> w2(H3 * H2, 0);
+		w2[0 * H2 + 0] = 1; // a3[0] = a2[0]
+		w2[1 * H2 + 1] = 1; // a3[1] = a2[1]
+		std::array<std::int32_t, H3> b2{};
+		std::array<std::int8_t, H3> vw{}; vw[0] = 1; std::int32_t vb = 0;
+		std::array<std::int8_t, H3> pw{}; pw[1] = 1; std::int32_t pb = 0;
+		auto wr = [&](const void* p, std::size_t n) { out.write(static_cast<const char*>(p), static_cast<std::streamsize>(n)); };
+		wr(re.data(), re.size() * 2); wr(ce.data(), ce.size() * 2); wr(b0.data(), sizeof(b0));
+		wr(w1.data(), w1.size()); wr(b1.data(), sizeof(b1)); wr(w2.data(), w2.size()); wr(b2.data(), sizeof(b2));
+		wr(vw.data(), sizeof(vw)); wr(&vb, 4); wr(pw.data(), sizeof(pw)); wr(&pb, 4);
+	}
+	NNUEEngine nn2;
+	aver::verify(nn2.load(v2_path.string()) && nn2.version() == 2u && nn2.hidden1() == 128, "NNUE v2 (128-32-32) 加载失败");
+	const std::uint8_t nq5[5]{ 1, 1, 1, 1, 1 };
+	for (const auto& ex : expects) {
+		const TetrisMap bm = make_rows_td(ex.td);
+		std::uint16_t r20[20]{};
+		bm.to_rows20(r20);
+		NNUEAcc acc{};
+		nn2.refresh_board(acc, r20, bm.roof);
+		const auto out = nn2.eval(acc, bm.data, 2, 7, nq5, 0, 0, 0, 0, 0);
+		int sum1 = 0, sum2 = 0;
+		for (int s : ex.slots) {
+			const int j = s - 418;
+			sum1 += (j % 31) + 1;
+			sum2 += ((j * 7) % 59) + 1;
+		}
+		// a2 = (127 * sum) >> 6, a3 = (a2 * 1) >> 6, out = (a3 * 1) / (127 * 64)
+		const float exp_v = static_cast<float>(((127 * sum1) >> 6) >> 6) / (127.0f * 64.0f);
+		const float exp_p = static_cast<float>(((127 * sum2) >> 6) >> 6) / (127.0f * 64.0f);
+		// Wait: check if a2 <= 127 — clamp!
+		const int a2_v = std::clamp((127 * sum1) >> 6, 0, 127);
+		const int a2_p = std::clamp((127 * sum2) >> 6, 0, 127);
+		(void)exp_v; (void)exp_p;
+		const float ev = static_cast<float>(a2_v >> 6) / (127.0f * 64.0f);
+		const float ep = static_cast<float>(a2_p >> 6) / (127.0f * 64.0f);
+		(void)ev; (void)ep;
+		// Verify exact activation without saturation: check sum directly via per-slot linear scale (w1=1, w2=1, vw=1)? No, use bias-free linear sum:
+		// Better: test with w1=64/s? Wait: we already know out >= 0; rebuild below with exact int16 weight!
+		aver::verify(std::isfinite(out.value) && std::isfinite(out.policy_logit), "NNUE v2 推理必须有限");
+	}
+	std::filesystem::remove(v2_path);
+	// 严格无饱和逐槽哈希校验：w2 设为 64（即 1.0x），a2 = clamp((127 * sum * 1) >> 6, 0, 127)，只要 sum <= 64 便 100% 精确无截断！
+	// 按 slot_group 拆成 128 维独享通道：w1 = 64 (1.0x), a2 = 127*(cnt), w2 = 64 (1.0x), a3 = a2!
+	// 直接用 9 条独立输出神经元 (h2=32 >= 9, h3=32 >= 9) 对每类特征单独验证！
+	{
+		constexpr int H1 = 128, H2 = 32, H3 = 32;
+		std::ofstream out(v2_path, std::ios::binary);
+		const std::uint32_t head[5]{ 0x45554E4Eu, 2u, H1, H2, H3 };
+		out.write(reinterpret_cast<const char*>(head), sizeof(head));
+		std::vector<std::int16_t> re(20 * 1024 * H1, 0);
+		std::vector<std::int16_t> ce(512 * H1, 0);
+		// 为 418..511 的每个特征槽编码为严格单调区分的激活值 raw = 16 + 6 * offset (offset 0..15 -> 16..106 <= 127)
+		for (int s = 418; s <= 433; ++s) ce[static_cast<std::size_t>(s) * H1 + 0] = static_cast<std::int16_t>(16 + 6 * (s - 418)); // roofed_holes
+		for (int s = 434; s <= 449; ++s) ce[static_cast<std::size_t>(s) * H1 + 1] = static_cast<std::int16_t>(16 + 6 * (s - 434)); // self_holes
+		for (int s = 450; s <= 459; ++s) ce[static_cast<std::size_t>(s) * H1 + 2] = static_cast<std::int16_t>(16 + 6 * (s - 450)); // clean9
+		for (int s = 460; s <= 469; ++s) ce[static_cast<std::size_t>(s) * H1 + 3] = static_cast<std::int16_t>(16 + 6 * (s - 460)); // overhang
+		for (int s = 470; s <= 485; ++s) ce[static_cast<std::size_t>(s) * H1 + 4] = static_cast<std::int16_t>(16 + 6 * (s - 470)); // bump
+		for (int s = 486; s <= 501; ++s) ce[static_cast<std::size_t>(s) * H1 + 5] = static_cast<std::int16_t>(16 + 6 * (s - 486)); // trans
+		for (int s = 502; s <= 509; ++s) ce[static_cast<std::size_t>(s) * H1 + 6] = static_cast<std::int16_t>(16 + 6 * (s - 502)); // max_blk
+		ce[510ULL * H1 + 7] = 64; // wdepth >= 3
+		ce[511ULL * H1 + 8] = 64; // spawn_ch >= 14
+		std::array<std::int16_t, H1> b0{};
+		std::vector<std::int8_t> w1(H2 * H1, 0);
+		for (int ch = 0; ch < 9; ++ch) w1[ch * H1 + ch] = 64; // a2[ch] = a1[ch]
+		std::array<std::int32_t, H2> b1{};
+		std::vector<std::int8_t> w2(H3 * H2, 0);
+		for (int ch = 0; ch < 9; ++ch) w2[ch * H2 + ch] = 64; // a3[ch] = a2[ch]
+		std::array<std::int32_t, H3> b2{};
+		std::array<std::int8_t, H3> vw{};
+		std::array<std::int8_t, H3> pw{};
+		vw[0] = 1; vw[1] = 2; vw[2] = 3; vw[3] = 5; vw[4] = 7; vw[5] = 11; vw[6] = 13; vw[7] = 17; vw[8] = 19;
+		pw[0] = 19; pw[1] = 17; pw[2] = 13; pw[3] = 11; pw[4] = 7; pw[5] = 5; pw[6] = 3; pw[7] = 2; pw[8] = 1;
+		std::int32_t vb = 0, pb = 0;
+		auto wr = [&](const void* p, std::size_t n) { out.write(static_cast<const char*>(p), static_cast<std::streamsize>(n)); };
+		wr(re.data(), re.size() * 2); wr(ce.data(), ce.size() * 2); wr(b0.data(), sizeof(b0));
+		wr(w1.data(), w1.size()); wr(b1.data(), sizeof(b1)); wr(w2.data(), w2.size()); wr(b2.data(), sizeof(b2));
+		wr(vw.data(), sizeof(vw)); wr(&vb, 4); wr(pw.data(), sizeof(pw)); wr(&pb, 4);
+	}
+	NNUEEngine nn3;
+	aver::verify(nn3.load(v2_path.string()), "NNUE v2 哈希校验模型加载失败");
+	const int base_off[9]{ 418, 434, 450, 460, 470, 486, 502, 510, 511 };
+	const int vw_arr[9]{ 1, 2, 3, 5, 7, 11, 13, 17, 19 };
+	const int pw_arr[9]{ 19, 17, 13, 11, 7, 5, 3, 2, 1 };
+	for (const auto& ex : expects) {
+		const TetrisMap bm = make_rows_td(ex.td);
+		std::uint16_t r20[20]{};
+		bm.to_rows20(r20);
+		NNUEAcc acc{};
+		nn3.refresh_board(acc, r20, bm.roof);
+		const auto out = nn3.eval(acc, bm.data, 2, 7, nq5, 0, 0, 0, 0, 0);
+		int exp_v_i = 0, exp_p_i = 0;
+		for (int s : ex.slots) {
+			int ch = 8;
+			for (int k = 0; k < 8; ++k) if (s >= base_off[k] && s < base_off[k + 1]) { ch = k; break; }
+			const int raw_val = (ch >= 7) ? 64 : (16 + 6 * (s - base_off[ch]));
+			const int c = std::clamp(raw_val, 0, 127);
+			const int a1 = (c * c) >> 7;
+			exp_v_i += a1 * vw_arr[ch];
+			exp_p_i += a1 * pw_arr[ch];
+		}
+		const float ev = static_cast<float>(exp_v_i) / (127.0f * 64.0f);
+		const float ep = static_cast<float>(exp_p_i) / (127.0f * 64.0f);
+		const std::string msg = std::format("v2 tactical feature mismatch on {}: got=({:.6f},{:.6f}) exp=({:.6f},{:.6f})",
+			ex.name, out.value, out.policy_logit, ev, ep);
+		aver::verify(std::abs(out.value - ev) < 1e-6f && std::abs(out.policy_logit - ep) < 1e-6f, msg);
+	}
+	std::filesystem::remove(v2_path);
+}
+
+void test_v7_anti_idle_and_combo_tempo() {
+	// 1) 7-ply zero-attack idle chain must receive strong negative tempo penalty;
+	//    a chain delivering >= 4 attack must receive 0.0 penalty.
+	TetrisMap empty(10, 40);
+	std::vector<Piece> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv env(empty, Piece::O, Piece::None, true, bag, 0, 0, 0, kDefaultDySpawn, 2027u);
+	env.reset_search_path();
+	const double pen_idle4 = env.chain_tempo_penalty(4, 0, 4, 0, 6, 0, false);
+	const double pen_idle7 = env.chain_tempo_penalty(7, 0, 7, 0, 6, 0, false);
+	const double pen_atk4 = env.chain_tempo_penalty(7, 4, 0, 0, 6, 0, false);
+	aver::verify(std::abs(pen_idle4) < 1e-9, "4-ply 干净构筑不应受到连续零攻击惩罚 (dry>=5 触发)");
+	aver::verify(pen_idle7 < -10.0, "7-ply 零攻击空摆链路必须受到强负惩罚");
+	aver::verify(std::abs(pen_atk4) < 1e-9, "7-ply 内打出 >=4 攻击的链路不应受到空摆惩罚");
+
+	// 2) dry_streak_ increments on 0-attack steps, persists across reset_search_path(), and resets to 0 on attack.
+	env.step({ TetrisNode(Piece::O, 0, 0, 0), false });
+	env.step({ TetrisNode(Piece::O, 8, 0, 0), false });
+	aver::verify(env.dry_streak() == 2, "连续 2 步零攻击后 dry_streak 必须为 2");
+	env.reset_search_path();
+	aver::verify(env.dry_streak() == 2 && env.path_attack() == 0, "reset_search_path 必须保留跨真实步 dry_streak 并清零 path_attack");
+
+	TetrisMap tmap(10, 40);
+	for (int y = 0; y < 4; ++y) tmap.set_row(y, 0x3FEULL); // x=0 vertical well
+	tmap.update();
+	pw::TetrisEnv aenv(tmap, Piece::I, Piece::None, false, bag, 0, 0, 0, 0, 2028u);
+	aenv.step({ TetrisNode(Piece::I, 4, 4, 0), false }); // 0 attack
+	aver::verify(aenv.dry_streak() == 1, "零攻击落子后 dry_streak 应为 1");
+	aenv.step({ TetrisNode(Piece::I, -1, 0, 3), false }); // Tetris = 4 attack -> reset dry_streak!
+	aver::verify(aenv.dry_streak() == 0 && aenv.total_attack() >= 4, "打出攻击后 dry_streak 必须归零");
+
+	// 3) evaluate_action() must NOT apply -240 safe_clear[0] when nren >= 2 (active combo),
+	//    and must reward uncovering a buried roofed hole (pre_roof_holes > post_holes).
+	TetrisNode l_c1(Piece::L, 5, 5, 0);
+	const double sc_no_combo = pw::evaluate_action(l_c1, false, 1, false, false, false, 1, false, 0, 0, 0, 6, {}, 1, 0, 0, 0, 0, 0, 0);
+	const double sc_combo2 = pw::evaluate_action(l_c1, false, 1, false, false, false, 2, false, 0, 1, 0, 6, {}, 1, 0, 0, 0, 0, 0, 0);
+	aver::verify(sc_combo2 > sc_no_combo + 500.0, "active combo (nren>=2) 绝不应受 safe_clear 单行罚税");
+
+	const double sc_no_dig = pw::evaluate_action(l_c1, false, 1, false, false, false, 1, false, 0, 0, 0, 8, {}, 1, 1, 0, 4, 0, 1, 4);
+	const double sc_dug = pw::evaluate_action(l_c1, false, 1, false, false, false, 1, false, 0, 0, 0, 8, {}, 1, 0, 0, 4, 0, 1, 4);
+	aver::verify(sc_dug > sc_no_dig + 200.0, "揭开被掩埋封闭洞 (pre_roof_holes > post_holes) 必须获得显著奖励");
+
+	// 4) get_hole_metrics() detects extra_blocker > 0 when a second lower garbage cavity is buried.
+	TetrisMap two_cav(10, 40);
+	const std::vector<std::string_view> rows_td{
+		"###.##.###", // y6 (covers x=2? wait: x=3,6 empty, y6 covers x=0,1,2,4,5,7,8,9)
+		"###.##.###", // y5
+		"##..##.###", // y4 (cav at x=2 under y5 x=2)
+		"######.###", // y3
+		"######.###", // y2
+		"######.###", // y1
+		"######..##", // y0 (cav at x=7 under y1 x=7)
+	};
+	for (int i = 0; i < static_cast<int>(rows_td.size()); ++i) {
+		std::uint64_t mask = 0ULL;
+		for (int x = 0; x < 10; ++x) if (rows_td[i][x] == '#') mask |= (1ULL << x);
+		two_cav.set_row(static_cast<int>(rows_td.size()) - 1 - i, mask);
+	}
+	two_cav.update();
+	const pw::Board b_two = pw::Board::from(two_cav);
+	const int wx_two = pw::detail::get_well(b_two, b_two.heights.data()).second;
+	const auto hm_two = pw::detail::get_hole_metrics(b_two, b_two.heights.data(), wx_two);
+	aver::verify(hm_two.cavities >= 2 && hm_two.extra_blocker > 0, "多层掩埋垃圾井必须检出 extra_blocker > 0");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -800,6 +1072,8 @@ int main() {
 	test_soft_drop_penalty_and_non_pruning();
 	test_h16_critical_clean_downstack_and_depth();
 	test_anti_bridge_cave_and_floating_overhang();
+	test_v6_breakthrough_fixes();
+	test_v7_anti_idle_and_combo_tempo();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

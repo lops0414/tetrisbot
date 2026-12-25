@@ -167,11 +167,11 @@ body {
 /* Board Card */
 .board-layout {
   flex: 1 1 auto; min-height: 0;
-  display: flex; gap: 12px; align-items: stretch; justify-content: center;
+  display: flex; gap: 12px; align-items: center; justify-content: center;
 }
 .board-stage {
   position: relative; display: flex; align-items: center; justify-content: center;
-  flex: 1 1 auto; min-width: 0; min-height: 360px;
+  flex: 0 0 auto; min-width: 0;
 }
 .board-frame { display: inline-flex; gap: 6px; align-items: stretch; }
 .garb-rail {
@@ -183,22 +183,26 @@ body {
   background: var(--err); transition: height .2s ease;
 }
 #boardCanvas {
+  box-sizing: content-box;
   border: 1px solid var(--border); border-radius: 6px; background: var(--canvas-bg);
   display: block; flex-shrink: 0;
 }
 .side-pieces {
   width: 82px; flex: 0 0 82px;
-  display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
+  display: flex; flex-direction: column; gap: 5px;
 }
-.p-group { display: flex; flex-direction: column; gap: 4px; }
-.p-group-next { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
-.p-label { font-size: 10px; font-weight: 600; letter-spacing: 0.06em; color: var(--fg-muted); text-transform: uppercase; line-height: 1.1; }
+.p-label {
+  flex: 0 0 auto;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.06em;
+  color: var(--fg-muted); text-transform: uppercase; line-height: 1;
+}
+.p-label-gap { margin-top: 5px; }
+.p-next { display: contents; }
 .p-box {
-  height: 44px; border: 1px solid var(--border); border-radius: 6px;
+  flex: 1 1 0; min-height: 0;
+  border: 1px solid var(--border); border-radius: 6px;
   background: var(--bg-muted); display: grid; place-items: center;
 }
-.p-next { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; gap: 6px; }
-.p-next .p-box { flex: 1 1 0; height: auto; min-height: 40px; }
 .mini-grid { display: grid; gap: 1.5px; }
 .mini-sq { width: 8px; height: 8px; border-radius: 1.5px; }
 .board-foot {
@@ -345,8 +349,8 @@ tbody tr:hover { background: var(--bg-muted); }
   .card { padding: 14px; }
   .card-head-history { flex-direction: column; align-items: stretch; }
   .tabs-shell { width: 100%; }
-  .board-stage { min-height: 320px; }
-  .side-pieces { width: 70px; flex-basis: 70px; }
+  .side-pieces { width: 70px; flex-basis: 70px; gap: 4px; }
+  .p-label-gap { margin-top: 4px; }
   .kpi-v { font-size: 19px; }
   .sub-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .train-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -401,26 +405,20 @@ tbody tr:hover { background: var(--bg-muted); }
         <h2 class="card-title">Battlefield</h2>
         <span class="card-sub mono" id="boardMeta">10×20 Vis · 40 Buf · Spawn y=20 · Crit H16</span>
       </div>
-      <div class="board-layout">
+      <div class="board-layout" id="boardLayout">
         <div class="board-stage" id="boardStage">
           <div class="board-frame">
             <div class="garb-rail" title="Pending Garbage"><div id="garbFill" class="garb-fill"></div></div>
             <canvas id="boardCanvas"></canvas>
           </div>
         </div>
-        <aside class="side-pieces">
-          <div class="p-group">
-            <span class="p-label">Hold</span>
-            <div id="holdSlot" class="p-box"></div>
-          </div>
-          <div class="p-group">
-            <span class="p-label">Current</span>
-            <div id="curSlot" class="p-box"></div>
-          </div>
-          <div class="p-group p-group-next">
-            <span class="p-label">Next</span>
-            <div id="nextList" class="p-next"></div>
-          </div>
+        <aside class="side-pieces" id="sidePieces">
+          <span class="p-label">Hold</span>
+          <div id="holdSlot" class="p-box"></div>
+          <span class="p-label p-label-gap">Current</span>
+          <div id="curSlot" class="p-box"></div>
+          <span class="p-label p-label-gap">Next</span>
+          <div id="nextList" class="p-next"><div class="p-box"></div><div class="p-box"></div><div class="p-box"></div><div class="p-box"></div><div class="p-box"></div></div>
         </aside>
       </div>
       <div class="board-foot mono">
@@ -679,21 +677,27 @@ tbody tr:hover { background: var(--bg-muted); }
 
   // Crisp Square-Cell Exact-DPI Flat Canvas Battlefield (matches side pieces 1:1, ZERO DPI distortion!)
   const canvas = $('boardCanvas');
+  const boardLayout = $('boardLayout');
   const boardStage = $('boardStage');
+  const sidePieces = $('sidePieces');
   const ctx = canvas.getContext('2d');
   function drawBoard(liveObj) {
     const rows = (liveObj && liveObj.rows) ? liveObj.rows : (Array.isArray(liveObj) ? liveObj : []);
     const cells = (liveObj && typeof liveObj.cells === 'string' && liveObj.cells.length >= 200) ? liveObj.cells : '';
     const pad = 4;
-    const stageRect = boardStage ? boardStage.getBoundingClientRect() : canvas.getBoundingClientRect();
-    const maxBoardW = Math.max(120, Math.min(248, (stageRect.width || 256) - 16));
-    const maxBoardH = Math.max(240, Math.min(488, (stageRect.height || 488)));
+    const layoutRect = boardLayout ? boardLayout.getBoundingClientRect() : canvas.getBoundingClientRect();
+    const sideW = sidePieces ? (sidePieces.getBoundingClientRect().width || 82) : 82;
+    const isNarrow = window.innerWidth <= 767;
+    const availW = (layoutRect.width || 338) - sideW - 28; // matches original (stageWidth - 16) + 12px layout gap
+    const maxBoardW = Math.max(120, Math.min(248, availW));
+    const maxBoardH = isNarrow ? 448 : 488;
     // Exact integer square cell -> cw === ch === cell (mathematically zero aspect-ratio distortion!)
     const cell = Math.max(10, Math.floor(Math.min((maxBoardW - pad * 2) / 10, (maxBoardH - pad * 2) / 20)));
     const w = cell * 10 + pad * 2;
     const h = cell * 20 + pad * 2;
     canvas.style.width = `${w}px`;
     canvas.style.height = `${h}px`;
+    if (sidePieces) sidePieces.style.height = `${h + 2}px`;
 
     const dpr = window.devicePixelRatio || 1;
     const bwPx = Math.round(w * dpr);
@@ -954,8 +958,18 @@ tbody tr:hover { background: var(--bg-muted); }
 
     // Training Progress
     const ep = tr.epoch ?? 0, tot = tr.epochs ?? 0;
-    $('trainEp').textContent = tot ? `Epoch ${ep} / ${tot}` : 'Epoch - / -';
-    $('trainBar').style.width = (tot ? Math.min(100, (ep / tot) * 100) : 0).toFixed(1) + '%';
+    const isDone = Boolean(tr.done);
+    const isES = Boolean(tr.early_stopped);
+    if (tot) {
+      if (isDone && isES) $('trainEp').textContent = `EarlyStop ${ep}/${tot} · Best #${tr.best_epoch ?? ep}`;
+      else if (isDone) $('trainEp').textContent = `Epoch ${ep} / ${tot} · Done`;
+      else $('trainEp').textContent = `Epoch ${ep} / ${tot}`;
+    } else {
+      $('trainEp').textContent = 'Epoch - / -';
+    }
+    const barPct = tot ? (isDone ? 100 : Math.min(100, (ep / tot) * 100)) : 0;
+    $('trainBar').style.width = barPct.toFixed(1) + '%';
+    $('trainBar').style.background = isDone ? 'var(--ok)' : 'var(--primary)';
     $('tValLoss').textContent = tr.val_loss !== undefined ? Number(tr.val_loss).toFixed(4) : '-';
     $('tSubLoss').textContent = (tr.pol_loss !== undefined && tr.v_loss !== undefined)
       ? `${Number(tr.pol_loss).toFixed(3)} / ${Number(tr.v_loss).toFixed(3)}` : '-';
@@ -1133,26 +1147,37 @@ tbody tr:hover { background: var(--bg-muted); }
       setConn(false, 'Polling');
     }
   }
+  drawBoard({});
   connectSSE();
   setInterval(() => {
     if (!gotAny) fetch('/api/state').then(r => r.json()).then(render).catch(() => {});
   }, 1500);
   window.addEventListener('resize', () => {
+    drawBoard(state ? (state.live || {}) : {});
     if (state) {
-      drawBoard(state.live || {});
       renderChart(state.rounds || [], state.targets || {});
     }
     updateAllScrollFades();
   });
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => {
-      if (state) {
-        drawBoard(state.live || {});
-        renderChart(state.rounds || [], state.targets || {});
+    let lastLayoutW = 0;
+    const ro = new ResizeObserver(entries => {
+      let shouldDrawBoard = false;
+      for (const entry of entries) {
+        if (entry.target === boardLayout) {
+          const w = Math.round(entry.contentRect.width);
+          if (w !== lastLayoutW) {
+            lastLayoutW = w;
+            shouldDrawBoard = true;
+          }
+        }
       }
+      if (shouldDrawBoard) drawBoard(state ? (state.live || {}) : {});
+      if (state) renderChart(state.rounds || [], state.targets || {});
       updateAllScrollFades();
     });
     ro.observe($('chartWrap'));
+    if (boardLayout) ro.observe(boardLayout);
   }
 })();
 </script>

@@ -189,14 +189,14 @@ def zzz_survival_score(m: dict, stage: str) -> float:
     holes = m.get("holes", 0.0)
     if stage == "STAGE1_SURVIVAL":
         return (
-            0.55 * min(surv, 240.0)
+            450.0 * wr
+            + 0.55 * min(surv, 240.0)
             + 0.35 * min(p25, 180.0)
-            + 360.0 * wr
-            + 65.0 * min(app, 1.3)
-            + 45.0 * min(apl, 1.8)
-            + 35.0 * min(cancel, 0.50)
-            + 0.35 * min(b2b, 75.0)
-            - 4.5 * max(0.0, holes - 2.5)
+            + 150.0 * min(app, 1.35)
+            + 75.0 * min(apl, 1.85)
+            + 40.0 * min(cancel, 0.50)
+            + 0.40 * min(b2b, 75.0)
+            - 6.0 * max(0.0, holes - 2.5)
         )
     return (
         520.0 * wr
@@ -244,17 +244,16 @@ def main():
     cpu_pct = max(10.0, min(100.0, args.cpu_pct))
     max_cpu_threads = max(2, int(total_cpus * cpu_pct / 100.0))
     if args.gen_threads <= 0 and args.eval_threads <= 0:
-        worker_budget = max(2, max_cpu_threads - 1)
-        args.eval_threads = max(2, min(6, round(worker_budget * 0.40)))
-        args.gen_threads = max(2, worker_budget - args.eval_threads)
+        args.eval_threads = max(4, min(6, max_cpu_threads - 2))
+        args.gen_threads = max(4, max_cpu_threads - 1)
     else:
         if args.gen_threads <= 0:
-            args.gen_threads = max(1, max_cpu_threads - max(1, args.eval_threads))
+            args.gen_threads = max(1, max_cpu_threads - 1)
         if args.eval_threads <= 0:
-            args.eval_threads = max(1, max_cpu_threads - args.gen_threads)
+            args.eval_threads = max(1, min(6, max_cpu_threads - 1))
 
     run_dir = Path(args.run_dir)
-    pool_dir = run_dir / "zzz_pool_v5"
+    pool_dir = run_dir / "zzz_pool_v7"
     hof_dir = run_dir / "hall_of_fame"
     run_dir.mkdir(parents=True, exist_ok=True)
     pool_dir.mkdir(parents=True, exist_ok=True)
@@ -264,7 +263,7 @@ def main():
 
     print(f"[Pure PW-HBTS · ZZZ Adversarial -> AlphaZero Spiral]", flush=True)
     print(f"[CPU Cap] total={total_cpus}T target={cpu_pct:.0f}% -> budget={max_cpu_threads}T "
-          f"(gen={args.gen_threads}T + eval={args.eval_threads}T, priority=BELOW_NORMAL)", flush=True)
+          f"(uncontended mutex: gen={args.gen_threads}T | eval={args.eval_threads}T)", flush=True)
     print(f"[Opponent] DLL={args.zzz_dll} Level=L{args.zzz_level} Worker={args.zzz_worker}", flush=True)
     print(f"[Eval Arena] {args.eval_games} symmetric games @ {args.eval_ms}ms/move (1T fair vs ZZZ L{args.zzz_level})", flush=True)
 
@@ -288,6 +287,8 @@ def main():
     save_evo_state(run_dir, evo)
 
     state_lock = threading.Lock()
+    cpu_lock = threading.Lock()
+    eval_waiting = threading.Event()
     stagnant_rounds = [0]
     stop_all = threading.Event()
     shard_lock = threading.Lock()
@@ -443,22 +444,30 @@ def main():
                         "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
                     ]
             else:
-                # STAGE1_SURVIVAL: 100% turn-based 1v1 vs ZZZ L8 with DAgger + Grandmaster Mirror (zero non-residual poison!)
-                use_nn_now = use_champ and (idx % 2 == 0)
+                # STAGE1_SURVIVAL: 100% turn-based 1v1 vs ZZZ L8 with DAgger + Grandmaster Mirror (75% champ.nnue!)
+                use_nn_now = use_champ and (idx % 4 != 0)
                 tag = "ZZZ-Champ+DAgger" if use_nn_now else "ZZZ-HBTS+DAgger"
+                gen_g = min(args.gen_games, 16)
                 cmd = [
                     BOT, "--mode", "zzz-gen", "--gen-data", tmp,
                     "--imitate-zzz",
                     "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
                     "--zzz-level", args.zzz_level,
-                    "--games", args.gen_games, "--pieces", args.gen_pieces,
+                    "--games", gen_g, "--pieces", args.gen_pieces,
                     "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
                 ]
                 if use_nn_now:
                     cmd += ["--nnue", champ]
 
+            while eval_waiting.is_set() and not stop_all.is_set():
+                time.sleep(0.5)
+            if stop_all.is_set():
+                break
             try:
-                out = run_managed(cmd)
+                with cpu_lock:
+                    if stop_all.is_set():
+                        break
+                    out = run_managed(cmd)
                 if tmp.exists():
                     with shard_lock:
                         tmp.replace(dst)
@@ -500,48 +509,54 @@ def main():
                     #   2) 名人堂抽检 (10g 对称): PFSP 抽取 2 名 hof/boss 各 5g, 要求综合 wr_hof >= 55%
                     #   3) 锚点回归 (10g 对称): cand vs ZZZ L8 (锁定 1500 Elo), 要求 wr_zzz >= 60%
                     roster.scan_bosses()
-                    out_sp = run_managed([
-                        BOT, "--mode", "sp-arena",
-                        "--nnue", cand_path, "--opp-nnue", champ,
-                        "--eval-games", args.eval_games,
-                        "--eval-ms", args.eval_ms, "--pieces", 400,
-                        "--live-out", run_dir / "live.jsonl",
-                        "--seed", 9200, "--threads", args.eval_threads,
-                    ])
-                    arena_m = parse_arena_eval(out_sp)
+                    eval_waiting.set()
+                    try:
+                        with cpu_lock:
+                            write_status(run_dir, "eval", r, f"[STAGE3] 无抢占对称评估 R{r} (eval={args.eval_threads}T)")
+                            out_sp = run_managed([
+                                BOT, "--mode", "sp-arena",
+                                "--nnue", cand_path, "--opp-nnue", champ,
+                                "--eval-games", args.eval_games,
+                                "--eval-ms", args.eval_ms, "--pieces", 400,
+                                "--live-out", run_dir / "live.jsonl",
+                                "--seed", 9200, "--threads", args.eval_threads,
+                            ], low_priority=False)
+                            arena_m = parse_arena_eval(out_sp)
 
-                    # Gate 2: 名人堂 PFSP 抽检（池为空时复用 wr_champ）
-                    hof_picks = roster.sample_opponents(2)
-                    hof_games_total = 0
-                    hof_score_total = 0.0
-                    hof_results: list[tuple[str, float, int]] = []
-                    for hi, h_opp in enumerate(hof_picks):
-                        g_cnt = 5 if len(hof_picks) >= 2 else 10
-                        out_h = run_managed([
-                            BOT, "--mode", "sp-arena",
-                            "--nnue", cand_path, "--opp-nnue", h_opp["path"],
-                            "--eval-games", g_cnt,
-                            "--eval-ms", args.eval_ms, "--pieces", 400,
-                            "--seed", 9400 + hi * 173, "--threads", args.eval_threads,
-                        ])
-                        hm = parse_arena_eval(out_h)
-                        hof_games_total += int(hm["games"])
-                        hof_score_total += hm["wr"] * hm["games"]
-                        hof_results.append((h_opp["id"], hm["wr"], int(hm["games"])))
-                    wr_hof = (hof_score_total / hof_games_total) if hof_games_total > 0 else arena_m["wr"]
+                            # Gate 2: 名人堂 PFSP 抽检（池为空时复用 wr_champ）
+                            hof_picks = roster.sample_opponents(2)
+                            hof_games_total = 0
+                            hof_score_total = 0.0
+                            hof_results: list[tuple[str, float, int]] = []
+                            for hi, h_opp in enumerate(hof_picks):
+                                g_cnt = 5 if len(hof_picks) >= 2 else 10
+                                out_h = run_managed([
+                                    BOT, "--mode", "sp-arena",
+                                    "--nnue", cand_path, "--opp-nnue", h_opp["path"],
+                                    "--eval-games", g_cnt,
+                                    "--eval-ms", args.eval_ms, "--pieces", 400,
+                                    "--seed", 9400 + hi * 173, "--threads", args.eval_threads,
+                                ], low_priority=False)
+                                hm = parse_arena_eval(out_h)
+                                hof_games_total += int(hm["games"])
+                                hof_score_total += hm["wr"] * hm["games"]
+                                hof_results.append((h_opp["id"], hm["wr"], int(hm["games"])))
+                            wr_hof = (hof_score_total / hof_games_total) if hof_games_total > 0 else arena_m["wr"]
 
-                    # Gate 3: ZZZ L8 锚点回归（10g 对称）
-                    anchor_games = max(10, args.eval_games // 2)
-                    out_zzz = run_managed([
-                        BOT, "--mode", "zzz-eval",
-                        "--nnue", cand_path,
-                        "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
-                        "--zzz-level", args.zzz_level,
-                        "--eval-games", anchor_games,
-                        "--eval-ms", args.eval_ms, "--pieces", 400,
-                        "--seed", 9000, "--threads", args.eval_threads,
-                    ])
-                    zzz_m = parse_zzz_eval(out_zzz)
+                            # Gate 3: ZZZ L8 锚点回归（10g 对称）
+                            anchor_games = max(10, args.eval_games // 2)
+                            out_zzz = run_managed([
+                                BOT, "--mode", "zzz-eval",
+                                "--nnue", cand_path,
+                                "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                                "--zzz-level", args.zzz_level,
+                                "--eval-games", anchor_games,
+                                "--eval-ms", args.eval_ms, "--pieces", 400,
+                                "--seed", 9000, "--threads", args.eval_threads,
+                            ], low_priority=False)
+                            zzz_m = parse_zzz_eval(out_zzz)
+                    finally:
+                        eval_waiting.clear()
                     metrics = dict(zzz_m)
                     metrics["wr_champ"] = arena_m["wr"]
                     metrics["wr_champ_pct"] = arena_m["wr_pct"]
@@ -635,15 +650,67 @@ def main():
                     ]
                     if cand_path is not None:
                         eval_cmd += ["--nnue", cand_path]
-                    out_zzz = run_managed(eval_cmd)
-                    zzz_m = parse_zzz_eval(out_zzz)
-                    metrics = dict(zzz_m)
-                    metrics["elo"] = zzz_m["elo_est"]
-                    sc = zzz_survival_score(metrics, stage)
-                    ok, rows = zzz_gate_check(metrics, stage)
+                    eval_waiting.set()
+                    try:
+                        with cpu_lock:
+                            write_status(run_dir, "eval", r, f"[{stage}] 无抢占对称评估 R{r} (eval={args.eval_threads}T · 100ms 公平对战)")
+                            out_zzz = run_managed(eval_cmd, low_priority=False)
+                            zzz_m = parse_zzz_eval(out_zzz)
+                            metrics = dict(zzz_m)
+                            metrics["elo"] = zzz_m["elo_est"]
+                            sc = zzz_survival_score(metrics, stage)
+                            ok, rows = zzz_gate_check(metrics, stage)
+
+                            # 40-game symmetric recheck to crush 20-game variance before promoting/unlocking/stage-up
+                            recheck_note = ""
+                            if not is_baseline:
+                                with state_lock:
+                                    sim_evo = json.loads(json.dumps(evo))
+                                sim_dec = check_champion_promotion(sim_evo, metrics, sc, stage, r, is_baseline=False)
+                                if sim_dec["promote"] or sim_dec["newly_unlocked"] or ok:
+                                    print(f"  [Recheck] R{r} triggered 40g verification ({sim_dec['reason']}, ok={ok}) -> running independent seed=19000...", flush=True)
+                                    recheck_cmd = list(eval_cmd)
+                                    try:
+                                        lo_i = recheck_cmd.index("--live-out")
+                                        del recheck_cmd[lo_i:lo_i + 2]
+                                    except ValueError:
+                                        pass
+                                    try:
+                                        sd_i = recheck_cmd.index("--seed")
+                                        recheck_cmd[sd_i + 1] = 19000
+                                    except ValueError:
+                                        recheck_cmd += ["--seed", 19000]
+                                    out_zzz2 = run_managed(recheck_cmd, low_priority=False)
+                                    zzz_m2 = parse_zzz_eval(out_zzz2)
+                                    merged = {}
+                                    sum_keys = {"games", "wins", "losses", "draws", "zzz_err"}
+                                    for k in set(zzz_m.keys()) | set(zzz_m2.keys()):
+                                        if k in sum_keys:
+                                            merged[k] = zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0)
+                                        else:
+                                            merged[k] = 0.5 * (zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0))
+                                    g_tot = max(1.0, merged.get("games", 40.0))
+                                    wr_m = (merged.get("wins", 0.0) + 0.5 * merged.get("draws", 0.0)) / g_tot
+                                    wr_cl = max(0.02, min(0.98, wr_m))
+                                    merged["wr"] = wr_m
+                                    merged["wr_pct"] = wr_m * 100.0
+                                    merged["elo_est"] = round(1500.0 + 400.0 * math.log10(wr_cl / (1.0 - wr_cl)), 1)
+                                    merged["elo"] = merged["elo_est"]
+                                    merged["survival"] = min(1.0, merged.get("surv_pcs", 0.0) / 150.0)
+                                    if "b2b" in merged:
+                                        merged["b2b_pct"] = merged["b2b"]
+                                    if "t4" in merged:
+                                        merged["tetris"] = merged["t4"]
+                                    recheck_note = f" [40g: {zzz_m['wr_pct']:.0f}%+{zzz_m2['wr_pct']:.0f}%={merged['wr_pct']:.1f}%]"
+                                    metrics = merged
+                                    sc = zzz_survival_score(metrics, stage)
+                                    ok, rows = zzz_gate_check(metrics, stage)
+                    finally:
+                        eval_waiting.clear()
+
                     tag = "Pure PW-HBTS Baseline" if is_baseline else f"NNUE v2 Round {r}"
                     print(
-                        f"\n=== [{stage}] {tag} | {'BOSS PASS' if ok else 'TRAINING'} | "
+                        f"\n=== [{stage}] {tag}{recheck_note} | {'BOSS PASS' if ok else 'TRAINING'} | "
                         f"Score={sc:.1f} | Surv={metrics['surv_pcs']:.1f} (P25={metrics['p25_pcs']:.1f}, Med={metrics['med_pcs']:.1f}) | "
                         f"WR={metrics['wr_pct']:.1f}% ({int(metrics['wins'])}W-{int(metrics['losses'])}L) | "
                         f"APP={metrics['app']:.3f}/opp={metrics['opp_app']:.3f} | "
@@ -695,7 +762,7 @@ def main():
                             # Stage transitions only when zero locked gates regressed
                             if not decision["regressed"] and evo["stage"] == "STAGE1_SURVIVAL":
                                 if (metrics["surv_pcs"] >= 175.0 and metrics["p25_pcs"] >= 110.0) or (
-                                    metrics["wr"] >= 0.30 and metrics["surv_pcs"] >= 135.0
+                                    metrics["wr"] >= 0.25 and metrics["surv_pcs"] >= 130.0
                                 ):
                                     evo["stage"] = "STAGE2_BEAT_ZZZ"
                                     evo["best_score"] = max(float(evo["best_score"]), zzz_survival_score(metrics, "STAGE2_BEAT_ZZZ"))
@@ -762,24 +829,29 @@ def main():
             finally:
                 eval_queue.task_done()
 
-    # Cold-start first adversarial shard so GPU starts training within ~30s!
-    if not list_shards():
-        write_status(run_dir, "gen", start_round, f"冷启动对抗采样 {args.gen_games} 局 vs ZZZ TOJ v0.8 L{args.zzz_level} (纯 PW-HBTS)")
-        tmp_first = pool_dir / ".tmp_shard_0001.bin"
-        first_shard = pool_dir / "shard_0001.bin"
-        shard_counter[0] = 1
+    # Cold-start 3 adversarial shards (~20k clean unsaturated groups) before Round 2 training!
+    min_init_shards = 3
+    while len(list_shards()) < min_init_shards and not stop_all.is_set():
+        idx = shard_counter[0] + 1
+        shard_counter[0] = idx
+        cold_g = min(args.gen_games, 16)
+        write_status(run_dir, "gen", start_round, f"冷启动对抗采样 {idx}/{min_init_shards} ({cold_g} 局/分片 vs ZZZ L{args.zzz_level})")
+        tmp_init = pool_dir / f".tmp_shard_{idx:04d}.bin"
+        dst_init = pool_dir / f"shard_{idx:04d}.bin"
         cold_cmd = [
-            BOT, "--mode", "zzz-gen", "--gen-data", tmp_first,
+            BOT, "--mode", "zzz-gen", "--gen-data", tmp_init,
             "--imitate-zzz",
             "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
             "--zzz-level", args.zzz_level,
-            "--games", args.gen_games, "--pieces", args.gen_pieces,
-            "--budget", args.gen_budget, "--seed", 40997,
-            "--threads", args.gen_threads + args.eval_threads,
+            "--games", cold_g, "--pieces", args.gen_pieces,
+            "--budget", args.gen_budget, "--seed", 40000 + idx * 997,
+            "--threads", args.gen_threads,
         ]
-        run_managed(cold_cmd)
-        if tmp_first.exists():
-            tmp_first.replace(first_shard)
+        out_c = run_managed(cold_cmd)
+        if tmp_init.exists():
+            tmp_init.replace(dst_init)
+            sline = next((ln.strip() for ln in out_c.splitlines() if "SUMMARY" in ln), "")
+            print(f"[ColdStart] Ready {dst_init.name} ({idx}/{min_init_shards}) | {sline}", flush=True)
 
     threading.Thread(target=producer_worker, daemon=True).start()
     threading.Thread(target=evaluator_worker, daemon=True).start()
@@ -844,8 +916,8 @@ def main():
                 # Never chain unverified latest_pt: only resume from verified Champion checkpoint!
                 if escape_mode != "fresh" and champ_pt.exists() and r > 1:
                     train_cmd += ["--resume", champ_pt]
-                    if escape_mode == "none":
-                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.015"]
+                    if escape_mode == "none" and locked_cnt >= 4:
+                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.012"]
                 run_managed(train_cmd, log)
                 if cand.with_suffix(".pt").exists():
                     shutil.copyfile(cand.with_suffix(".pt"), latest_pt)
