@@ -220,6 +220,10 @@ class BoardColorTracker:
 class ContinuousBattlefield:
     """Isolated single-game state machine for smooth monotonic playback (zero ping-ponging)."""
 
+    FRAME_INTERVAL = 0.25      # Strict constant playback cadence (4.00 FPS, zero fast-forward)
+    END_PAUSE_COMPLETE = 0.90  # Steady pause after a completed game before next game
+    END_PAUSE_STALL = 0.25     # Short pause after a stalled incomplete stream
+
     def __init__(self, run_dir: Path, eval_live_path: Path):
         self.run_dir = run_dir
         self.eval_live_path = eval_live_path
@@ -538,14 +542,21 @@ class ContinuousBattlefield:
         return None
 
     def _playback_loop(self):
-        """Strict single-game monotonic playback: never switch mid-game or fall back to replay while waiting."""
+        """Strict single-game, constant-speed monotonic playback (zero ping-ponging, zero fast-forward)."""
+        next_emit_at = 0.0
         while True:
-            sleep_s = 0.15
+            if next_emit_at > 0.0:
+                wait_s = next_emit_at - time.monotonic()
+                if wait_s > 0.002:
+                    time.sleep(wait_s)
+                    continue
+            sleep_s = 0.0
             with self.frame_cond:
                 now = time.time()
                 if self.active_game is None:
                     if now < self.active_end_pause_until:
-                        sleep_s = min(0.10, max(0.02, self.active_end_pause_until - now))
+                        next_emit_at = 0.0
+                        sleep_s = min(0.08, max(0.02, self.active_end_pause_until - now))
                     else:
                         self.active_game = self._select_next_game_locked()
                         self.active_idx = 0
@@ -559,27 +570,41 @@ class ContinuousBattlefield:
                         self.current = frame
                         self.frame_seq += 1
                         self.frame_cond.notify_all()
-                        backlog = n - self.active_idx
-                        sleep_s = 0.13 if (not g["complete"] and backlog > 20) else 0.20
+                        now_m = time.monotonic()
+                        if next_emit_at <= 0.0 or (now_m - next_emit_at) > (self.FRAME_INTERVAL * 0.5):
+                            # First frame or recovering from idle/wait/end-of-game pause:
+                            # anchor fresh to now_m so it NEVER emits rapid catch-up burst frames.
+                            next_emit_at = now_m + self.FRAME_INTERVAL
+                        else:
+                            # Steady continuous playback: exact fixed cadence without clock drift.
+                            next_emit_at += self.FRAME_INTERVAL
+                        sleep_s = max(0.0, next_emit_at - time.monotonic())
                     else:
                         stall_limit = 6.0 if g["source"] == "eval" else 15.0
                         if g["complete"] or (now - g["last_rx"]) >= stall_limit:
-                            if not g["complete"]:
+                            was_complete = g["complete"]
+                            if not was_complete:
                                 g["complete"] = True
                                 if g["source"] == "eval" and n >= 8:
                                     self.last_completed_eval = list(g["frames"])
                                 elif g["source"] == "demo" and n >= 8:
                                     self.last_completed_demo = list(g["frames"])
-                                self.active_end_pause_until = now + 0.25
+                                self.active_end_pause_until = now + self.END_PAUSE_STALL
                             else:
-                                self.active_end_pause_until = now + 0.90
+                                self.active_end_pause_until = now + self.END_PAUSE_COMPLETE
                             self.active_game = None
                             self.active_idx = 0
-                            sleep_s = 0.10
+                            next_emit_at = 0.0
+                            sleep_s = 0.05
                         else:
                             # Game still in flight; hold steady on current frame.
-                            sleep_s = 0.08
-            time.sleep(sleep_s)
+                            next_emit_at = 0.0
+                            sleep_s = 0.05
+                elif sleep_s <= 0.0:
+                    next_emit_at = 0.0
+                    sleep_s = 0.15
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
 
     def start(self):
         self._ingest_eval_file(initial=True)
