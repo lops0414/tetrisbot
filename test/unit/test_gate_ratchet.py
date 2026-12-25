@@ -17,6 +17,7 @@ def _make_metrics(**overrides) -> dict:
         "p25_pcs": 70.0,
         "cancel": 0.25,
         "holes": 5.5,
+        "clear_dist": 1.45,
         "wr": 0.10,
         "wr_pct": 10.0,
         "app": 0.80,
@@ -85,7 +86,7 @@ class TestGateRatchet(unittest.TestCase):
 
     def test_stage3_blocks_regression_even_when_league_passes(self):
         evo = {"best_score": -1e18}
-        base_m = _make_metrics(surv_pcs=195.0, p25_pcs=120.0, cancel=0.40, holes=3.2,
+        base_m = _make_metrics(surv_pcs=195.0, p25_pcs=120.0, cancel=0.40, holes=3.2, clear_dist=1.24,
                                wr=0.65, app=1.00, apl=1.45, b2b_pct=62.0)
         check_champion_promotion(evo, base_m, 500.0, "STAGE2_BEAT_ZZZ", round_no=1, is_baseline=True)
 
@@ -109,6 +110,7 @@ class TestGateRatchet(unittest.TestCase):
                 p25_pcs=rng.uniform(60, 140),
                 cancel=rng.uniform(0.20, 0.55),
                 holes=rng.uniform(2.5, 6.5),
+                clear_dist=rng.uniform(1.10, 1.65),
                 wr=rng.uniform(0.05, 0.80),
                 app=rng.uniform(0.75, 1.15),
                 apl=rng.uniform(1.10, 1.70),

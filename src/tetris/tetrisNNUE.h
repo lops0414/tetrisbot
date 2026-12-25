@@ -19,6 +19,84 @@ export struct NNUEAcc {
 	alignas(32) std::array<std::int16_t, 512> v{};
 };
 
+// 精确 DP 预计算的 10-bit 缺格掩码最小横向覆盖块数表（镜像严格不变：lut[m] == lut[bitrev10(m)]）
+export inline constexpr std::array<std::uint8_t, 1024> kGeoPtcLut = []() noexcept {
+	std::array<std::uint8_t, 1024> lut{};
+	for (int mask = 1; mask < 1024; ++mask) {
+		int dp[11]{};
+		for (int i = 1; i <= 10; ++i) dp[i] = 99;
+		for (int i = 0; i < 10; ++i) {
+			if (dp[i] >= 99) continue;
+			if (((mask >> i) & 1) == 0) {
+				if (dp[i] < dp[i + 1]) dp[i + 1] = dp[i];
+			}
+			const int n3 = (i + 3 < 10) ? (i + 3) : 10;
+			if (dp[i] + 1 < dp[n3]) dp[n3] = dp[i] + 1;
+			if (i <= 6 && ((mask >> i) & 0xF) == 0xF) {
+				if (dp[i] + 1 < dp[i + 4]) dp[i + 4] = dp[i] + 1;
+			}
+		}
+		lut[static_cast<std::size_t>(mask)] = static_cast<std::uint8_t>(dp[10]);
+	}
+	return lut;
+}();
+
+// 估算当前盘面“还需要放几块才能产生至少一次消行”（clear_dist，1..6；空盘返回 3；与 train-nnue.py 100% 比特精确一致）
+export [[nodiscard]] inline int compute_clear_dist_raw(const std::uint64_t cols[10], const int h[10],
+	int roof, std::uint8_t cur_id, std::uint8_t hold_id) noexcept {
+	const int lim = (std::min)(20, roof);
+	if (lim <= 0) return 3;
+	std::uint64_t blocked_rows = 0ULL;
+	for (int x = 0; x < 10; ++x) {
+		const int hx = (std::min)(20, h[x]);
+		if (hx <= 0) continue;
+		const std::uint64_t col20 = cols[x] & 0xFFFFFULL;
+		std::uint64_t buried = (~col20) & ((1ULL << hx) - 1ULL);
+		if (hx >= 2) {
+			const int y_ov = hx - 2;
+			if (((col20 >> y_ov) & 1ULL) == 0ULL
+				&& ((x > 0 && h[x - 1] <= y_ov) || (x < 9 && h[x + 1] <= y_ov))) {
+				buried &= ~(1ULL << y_ov);
+			}
+		}
+		blocked_rows |= buried;
+	}
+	const std::uint64_t unblocked = ((1ULL << lim) - 1ULL) & ~blocked_rows;
+	const bool has_i = (cur_id == 0U || hold_id == 0U);
+	const bool has_t = (cur_id == 2U || hold_id == 2U);
+	int best = 6;
+	for (std::uint64_t um = unblocked; um; um &= um - 1ULL) {
+		const int y = std::countr_zero(um);
+		std::uint32_t miss = 0U;
+		int e_cnt = 0, overhangs = 0, tot_cells = 0;
+		for (int x = 0; x < 10; ++x) {
+			if (((cols[x] >> y) & 1ULL) == 0ULL) {
+				miss |= (1U << x);
+				++e_cnt;
+				const int hx = (std::min)(20, h[x]);
+				if (hx > y) {
+					++overhangs;
+					tot_cells += 2;
+				}
+				else {
+					tot_cells += (y - hx) + 1;
+				}
+			}
+		}
+		if (miss == 0U) return 1;
+		if (overhangs > 1) continue;
+		const int geo = static_cast<int>(kGeoPtcLut[miss]);
+		int ptc = (std::max)((tot_cells + 3) / 4, geo);
+		if (overhangs == 1) ptc = (std::max)(ptc, has_t ? 1 : 2);
+		else if (e_cnt == 4 && geo == 1 && tot_cells == 4 && !has_i) ptc = (std::max)(ptc, 2);
+		if (ptc < best) {
+			best = ptc;
+			if (best == 1) break;
+		}
+	}
+	return std::clamp(best, 1, 6);
+}
+
 export class NNUEEngine {
 public:
 	NNUEEngine();
@@ -381,7 +459,7 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 	// v2 纵向结构特征（与 tools/train-nnue.py 的 GPU 向量化提取 100% 比特级一致）
 	if (d.ver >= 2U && cols10 != nullptr) {
 		std::uint64_t col20_arr[10]{};
-		int ch[10]{}, tot_holes = 0, roofed_holes = 0, wx = 0;
+		int ch[10]{}, tot_holes = 0, roofed_holes = 0, wx = 0, max_ch = 0;
 		std::uint64_t z1 = 0ULL, z2 = 0ULL;
 		for (int x = 0; x < 10; ++x) {
 			const std::uint64_t col20 = cols10[x] & 0xFFFFFULL;
@@ -391,6 +469,7 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 			z1 |= e;
 			const int h = col20 ? (64 - std::countl_zero(col20)) : 0;
 			ch[x] = h;
+			if (h > max_ch) max_ch = h;
 			if (h < ch[wx]) wx = x;
 			const int ch_clamped = (std::min)(15, h);
 			ctx[n++] = 100 + x * 16 + ch_clamped; // 100..259
@@ -404,6 +483,9 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 			const int dh = std::clamp(ch[x + 1] - ch[x], -4, 4) + 4;
 			ctx[n++] = 316 + x * 9 + dh; // 316..396
 		}
+		// 槽 397..399：clear_dist（还需几块才能消行：1 块 / 2 块 / 3+ 块，镜像严格不变）
+		const int cd = compute_clear_dist_raw(col20_arr, ch, max_ch, cur, hold);
+		ctx[n++] = 397 + std::clamp(cd - 1, 0, 2); // 397..399
 		std::uint64_t wmask = 0xFFFFFULL;
 		for (int x = 0; x < 10; ++x) if (x != wx) wmask &= cols10[x];
 		const int wdepth = std::countr_one(wmask >> ch[wx]);

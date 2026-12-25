@@ -218,7 +218,7 @@ class BoardColorTracker:
 
 
 class ContinuousBattlefield:
-    """Endless smooth 4.5-FPS live gameplay stream (auto-reloads latest champ.nnue, <1% avg CPU)."""
+    """Isolated single-game state machine for smooth monotonic playback (zero ping-ponging)."""
 
     def __init__(self, run_dir: Path, eval_live_path: Path):
         self.run_dir = run_dir
@@ -226,11 +226,19 @@ class ContinuousBattlefield:
         self.demo_path = run_dir / "live_demo.jsonl"
         self.lock = threading.Lock()
         self.frame_cond = threading.Condition(self.lock)
-        self.frames: deque[dict] = deque()
-        self.eval_frames: deque[dict] = deque()
+        self.demo_queue: deque[dict] = deque()
+        self.live_eval_game: dict | None = None
+        self.last_played_eval_uid: str | None = None
+        self.last_completed_eval: list[dict] = []
+        self.last_completed_demo: list[dict] = []
+        self.active_game: dict | None = None
+        self.active_idx = 0
+        self.active_end_pause_until = 0.0
         self.current: dict | None = None
         self.frame_seq = 0
         self.game_seq = 0
+        self.eval_game_seq = 0
+        self.replay_seq = 0
         self.model_label = "Expert"
         self.proc: subprocess.Popen | None = None
         self.eval_tracker = BoardColorTracker()
@@ -257,12 +265,99 @@ class ContinuousBattlefield:
             return cands[-1], cands[-1].name
         return None, "Expert MCTS"
 
+    def _finalize_eval_game_locked(self, game: dict | None):
+        if game is None:
+            return
+        game["complete"] = True
+        if len(game["frames"]) >= 8:
+            self.last_completed_eval = list(game["frames"])
+
+    def _ingest_eval_file(self, initial: bool = False):
+        try:
+            now = time.time()
+            if self.eval_live_path.exists():
+                st = self.eval_live_path.stat()
+                if st.st_size < self.eval_read_pos:
+                    with self.lock:
+                        self._finalize_eval_game_locked(self.live_eval_game)
+                        self.live_eval_game = None
+                    self.eval_read_pos = 0
+                    self.eval_last_move = -1
+                    self.eval_tracker.reset()
+                if st.st_size > self.eval_read_pos:
+                    with self.eval_live_path.open("rb") as f:
+                        f.seek(self.eval_read_pos)
+                        chunk = f.read()
+                    file_stale = (now - st.st_mtime) >= 6.0
+                    if initial and file_stale:
+                        slice_bytes = chunk
+                        self.eval_read_pos += len(chunk)
+                    else:
+                        last_nl = chunk.rfind(b"\n")
+                        if last_nl >= 0:
+                            slice_bytes = chunk[:last_nl + 1]
+                            self.eval_read_pos += last_nl + 1
+                        else:
+                            slice_bytes = b""
+                    if slice_bytes:
+                        added_any = False
+                        rx_ts = st.st_mtime if initial else now
+                        for line in slice_bytes.decode("utf-8", "replace").splitlines():
+                            line = line.strip()
+                            if not line.startswith("{"):
+                                continue
+                            try:
+                                d = json.loads(line)
+                                mv = int(d.get("move", 0))
+                                if self.live_eval_game is None or mv <= 1 or mv < self.eval_last_move:
+                                    with self.lock:
+                                        self._finalize_eval_game_locked(self.live_eval_game)
+                                        self.eval_game_seq += 1
+                                        self.live_eval_game = {
+                                            "uid": f"eval-{self.eval_game_seq}",
+                                            "source": "eval",
+                                            "model": "Eval Stream",
+                                            "frames": [],
+                                            "complete": False,
+                                            "last_rx": rx_ts,
+                                            "is_replay": False,
+                                        }
+                                    self.eval_tracker.reset()
+                                    self.eval_last_move = -1
+                                if mv == self.eval_last_move:
+                                    continue
+                                self.eval_last_move = mv
+                                d["source"] = "eval"
+                                d["model"] = "Eval Stream"
+                                if "cells" not in d:
+                                    d["cells"] = self.eval_tracker.update(d)
+                                with self.lock:
+                                    g = self.live_eval_game
+                                    if g is not None and len(g["frames"]) < 2000:
+                                        g["frames"].append(d)
+                                        g["last_rx"] = rx_ts
+                                added_any = True
+                            except Exception:
+                                pass
+                        if added_any and (now - st.st_mtime) < 6.0:
+                            with self.lock:
+                                self.eval_active_until = now + 4.0
+            with self.lock:
+                if (
+                    self.live_eval_game is not None
+                    and not self.live_eval_game["complete"]
+                    and (now - self.live_eval_game["last_rx"]) >= 6.0
+                ):
+                    self._finalize_eval_game_locked(self.live_eval_game)
+        except Exception:
+            pass
+
     def _produce_loop(self):
         seed = int(time.time()) % 100000
         while True:
             with self.lock:
-                buffered = len(self.frames)
-            if buffered > 60:
+                queued_games = len(self.demo_queue)
+            if queued_games >= 2:
                 time.sleep(0.5)
                 continue
             if not BOT_EXE.exists():
@@ -278,7 +373,7 @@ class ContinuousBattlefield:
             if not eval_busy:
                 try:
                     sp = self.run_dir / "status.json"
-                    if sp.exists():
+                    if sp.exists() and (time.time() - sp.stat().st_mtime) < 240.0:
                         st = json.loads(sp.read_text(encoding="utf-8"))
                         if str(st.get("phase", "")).lower() == "eval":
                             eval_busy = True
@@ -290,7 +385,8 @@ class ContinuousBattlefield:
             model_path, label = self._pick_model()
             seed += 17
             self.game_seq += 1
-            game_file = self.run_dir / f".demo_{os.getpid()}_{self.game_seq}.jsonl"
+            demo_seq = self.game_seq
+            game_file = self.run_dir / f".demo_{os.getpid()}_{demo_seq}.jsonl"
             if ZZZ_WORKER.exists() and ZZZ_DLL.exists():
                 cmd = [
                     str(BOT_EXE), "--mode", "zzz-eval", "--eval-games", "1", "--pieces", "300",
@@ -306,123 +402,187 @@ class ContinuousBattlefield:
                 ]
             if model_path is not None:
                 cmd += ["--nnue", str(model_path)]
+
+            demo_game = {
+                "uid": f"demo-{demo_seq}",
+                "source": "demo",
+                "model": label,
+                "frames": [],
+                "complete": False,
+                "last_rx": time.time(),
+                "is_replay": False,
+            }
+            enqueued = False
+            last_mv = -1
+            read_pos = 0
+            demo_tracker = BoardColorTracker()
+
+            def _drain_file(eof: bool = False):
+                nonlocal read_pos, enqueued, last_mv
+                if not game_file.exists():
+                    return
+                try:
+                    with game_file.open("rb") as f:
+                        f.seek(read_pos)
+                        chunk = f.read()
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                if eof:
+                    slice_bytes = chunk
+                    read_pos += len(chunk)
+                else:
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl < 0:
+                        return
+                    slice_bytes = chunk[:last_nl + 1]
+                    read_pos += last_nl + 1
+                new_frames = []
+                for line in slice_bytes.decode("utf-8", "replace").splitlines():
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        d = json.loads(line)
+                        mv = int(d.get("move", 0))
+                        if mv <= last_mv:
+                            continue
+                        last_mv = mv
+                        d["game"] = demo_seq
+                        d["source"] = "demo"
+                        d["model"] = label
+                        if "cells" not in d:
+                            d["cells"] = demo_tracker.update(d)
+                        new_frames.append(d)
+                    except Exception:
+                        pass
+                if new_frames:
+                    with self.lock:
+                        self.model_label = label
+                        demo_game["frames"].extend(new_frames)
+                        demo_game["last_rx"] = time.time()
+                        if not enqueued:
+                            self.demo_queue.append(demo_game)
+                            enqueued = True
+
             try:
                 popen_kw = dict(cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if BELOW_NORMAL:
                     popen_kw["creationflags"] = BELOW_NORMAL
                 self.proc = subprocess.Popen(cmd, **popen_kw)
-                read_pos = 0
                 start_t = time.time()
-                demo_tracker = BoardColorTracker()
-                while True:
-                    if game_file.exists():
-                        with game_file.open("rb") as f:
-                            f.seek(read_pos)
-                            chunk = f.read()
-                            if chunk:
-                                last_nl = chunk.rfind(b"\n")
-                                if last_nl >= 0:
-                                    read_pos += last_nl + 1
-                                    text = chunk[:last_nl + 1].decode("utf-8", "replace")
-                                    new_frames = []
-                                    for line in text.splitlines():
-                                        line = line.strip()
-                                        if not line.startswith("{"):
-                                            continue
-                                        try:
-                                            d = json.loads(line)
-                                            d["game"] = self.game_seq
-                                            d["source"] = "demo"
-                                            d["model"] = label
-                                            if "cells" not in d:
-                                                d["cells"] = demo_tracker.update(d)
-                                            new_frames.append(d)
-                                        except Exception:
-                                            pass
-                                    if new_frames:
-                                        with self.lock:
-                                            self.model_label = label
-                                            self.frames.extend(new_frames)
-                    if self.proc.poll() is not None:
-                        break
-                    if time.time() - start_t > 120:
-                        self._cleanup()
-                        break
-                    time.sleep(0.20)
                 try:
-                    game_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    while True:
+                        _drain_file(eof=False)
+                        if self.proc.poll() is not None:
+                            break
+                        if time.time() - start_t > 120:
+                            self._cleanup()
+                            break
+                        time.sleep(0.15)
+                finally:
+                    _drain_file(eof=True)
+                    with self.lock:
+                        demo_game["complete"] = True
+                        if len(demo_game["frames"]) >= 8:
+                            self.last_completed_demo = list(demo_game["frames"])
+                    try:
+                        game_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
             except Exception:
                 self._cleanup()
                 time.sleep(1.0)
 
     def _eval_tail_loop(self):
-        """Dedicated 50ms tailer that enqueues EVERY single move from runs/live.jsonl strictly 1-by-1."""
+        """Dedicated 50ms tailer that appends eval moves into isolated immutable GameStream records."""
         while True:
-            try:
-                if self.eval_live_path.exists():
-                    st = self.eval_live_path.stat()
-                    if st.st_size < self.eval_read_pos:
-                        self.eval_read_pos = 0
-                        self.eval_last_move = -1
-                        self.eval_tracker.reset()
-                        with self.lock:
-                            self.eval_frames.clear()
-                    if st.st_size > self.eval_read_pos:
-                        with self.eval_live_path.open("rb") as f:
-                            f.seek(self.eval_read_pos)
-                            chunk = f.read()
-                        last_nl = chunk.rfind(b"\n")
-                        if last_nl >= 0:
-                            self.eval_read_pos += last_nl + 1
-                            added = []
-                            for line in chunk[:last_nl + 1].decode("utf-8", "replace").splitlines():
-                                line = line.strip()
-                                if not line.startswith("{"):
-                                    continue
-                                try:
-                                    d = json.loads(line)
-                                    mv = int(d.get("move", 0))
-                                    if mv <= 1 or mv < self.eval_last_move:
-                                        self.eval_tracker.reset()
-                                        added.clear()
-                                        with self.lock:
-                                            self.eval_frames.clear()
-                                    self.eval_last_move = mv
-                                    d["source"] = "eval"
-                                    d["model"] = "Eval Stream"
-                                    if "cells" not in d:
-                                        d["cells"] = self.eval_tracker.update(d)
-                                    added.append(d)
-                                except Exception:
-                                    pass
-                            if added:
-                                with self.lock:
-                                    self.eval_frames.extend(added)
-                                    self.eval_active_until = time.time() + 4.0
-            except Exception:
-                pass
+            self._ingest_eval_file(initial=False)
             time.sleep(0.05)
 
+    def _select_next_game_locked(self) -> dict | None:
+        if (
+            self.live_eval_game is not None
+            and self.live_eval_game["uid"] != self.last_played_eval_uid
+            and len(self.live_eval_game["frames"]) > 0
+        ):
+            self.last_played_eval_uid = self.live_eval_game["uid"]
+            return self.live_eval_game
+        while self.demo_queue:
+            g = self.demo_queue.popleft()
+            if len(g["frames"]) > 0:
+                return g
+        if self.last_completed_eval:
+            self.replay_seq += 1
+            return {
+                "uid": f"replay-eval-{self.replay_seq}",
+                "source": "eval",
+                "model": "Eval Replay",
+                "frames": [dict(f, source="eval", model="Eval Replay") for f in self.last_completed_eval],
+                "complete": True,
+                "last_rx": time.time(),
+                "is_replay": True,
+            }
+        if self.last_completed_demo:
+            self.replay_seq += 1
+            return {
+                "uid": f"replay-demo-{self.replay_seq}",
+                "source": "demo",
+                "model": "Demo Replay",
+                "frames": [dict(f, source="demo", model="Demo Replay") for f in self.last_completed_demo],
+                "complete": True,
+                "last_rx": time.time(),
+                "is_replay": True,
+            }
+        return None
+
     def _playback_loop(self):
-        """Strict FIFO 1-move-per-tick playback for BOTH eval and demo streams (zero skipped moves!)."""
+        """Strict single-game monotonic playback: never switch mid-game or fall back to replay while waiting."""
         while True:
-            sleep_s = 0.20
+            sleep_s = 0.15
             with self.frame_cond:
-                if self.eval_frames:
-                    self.current = self.eval_frames.popleft()
-                    self.frame_seq += 1
-                    self.frame_cond.notify_all()
-                    sleep_s = 0.11 if len(self.eval_frames) > 15 else 0.17
-                elif time.time() >= self.eval_active_until and self.frames:
-                    self.current = self.frames.popleft()
-                    self.frame_seq += 1
-                    self.frame_cond.notify_all()
-                    sleep_s = 0.20
+                now = time.time()
+                if self.active_game is None:
+                    if now < self.active_end_pause_until:
+                        sleep_s = min(0.10, max(0.02, self.active_end_pause_until - now))
+                    else:
+                        self.active_game = self._select_next_game_locked()
+                        self.active_idx = 0
+                if self.active_game is not None:
+                    g = self.active_game
+                    n = len(g["frames"])
+                    if self.active_idx < n:
+                        frame = dict(g["frames"][self.active_idx])
+                        frame["stream_id"] = g["uid"]
+                        self.active_idx += 1
+                        self.current = frame
+                        self.frame_seq += 1
+                        self.frame_cond.notify_all()
+                        backlog = n - self.active_idx
+                        sleep_s = 0.13 if (not g["complete"] and backlog > 20) else 0.20
+                    else:
+                        stall_limit = 6.0 if g["source"] == "eval" else 15.0
+                        if g["complete"] or (now - g["last_rx"]) >= stall_limit:
+                            if not g["complete"]:
+                                g["complete"] = True
+                                if g["source"] == "eval" and n >= 8:
+                                    self.last_completed_eval = list(g["frames"])
+                                elif g["source"] == "demo" and n >= 8:
+                                    self.last_completed_demo = list(g["frames"])
+                                self.active_end_pause_until = now + 0.25
+                            else:
+                                self.active_end_pause_until = now + 0.90
+                            self.active_game = None
+                            self.active_idx = 0
+                            sleep_s = 0.10
+                        else:
+                            # Game still in flight; hold steady on current frame.
+                            sleep_s = 0.08
             time.sleep(sleep_s)
 
     def start(self):
+        self._ingest_eval_file(initial=True)
         threading.Thread(target=self._eval_tail_loop, daemon=True).start()
         threading.Thread(target=self._produce_loop, daemon=True).start()
         threading.Thread(target=self._playback_loop, daemon=True).start()
@@ -435,13 +595,7 @@ class ContinuousBattlefield:
 
     def get_frame(self):
         with self.lock:
-            if self.current is not None:
-                return dict(self.current)
-        eval_frame = last_jsonl(self.eval_live_path)
-        if eval_frame is not None:
-            eval_frame["source"] = "eval"
-            eval_frame["model"] = "Last Eval"
-        return eval_frame
+            return dict(self.current) if self.current is not None else None
 
 
 BATTLEFIELD: ContinuousBattlefield | None = None

@@ -187,6 +187,8 @@ def zzz_survival_score(m: dict, stage: str) -> float:
     cancel = m.get("cancel", 0.0)
     b2b = m.get("b2b_pct", 0.0)
     holes = m.get("holes", 0.0)
+    cd = m.get("clear_dist", 0.0)
+    cd_pen = 60.0 * max(0.0, cd - 1.22) if cd > 0.0 else 0.0
     if stage == "STAGE1_SURVIVAL":
         return (
             450.0 * wr
@@ -196,7 +198,8 @@ def zzz_survival_score(m: dict, stage: str) -> float:
             + 75.0 * min(apl, 1.85)
             + 40.0 * min(cancel, 0.50)
             + 0.40 * min(b2b, 75.0)
-            - 6.0 * max(0.0, holes - 2.5)
+            - 18.0 * max(0.0, holes - 2.8)
+            - cd_pen
         )
     return (
         520.0 * wr
@@ -206,7 +209,8 @@ def zzz_survival_score(m: dict, stage: str) -> float:
         + 45.0 * min(apl, 1.8)
         + 35.0 * min(cancel, 0.50)
         + 0.30 * min(b2b, 75.0)
-        - 4.0 * max(0.0, holes - 2.5)
+        - 12.0 * max(0.0, holes - 2.8)
+        - 0.7 * cd_pen
     )
 
 
@@ -467,6 +471,7 @@ def main():
                 with cpu_lock:
                     if stop_all.is_set():
                         break
+                    write_status(run_dir, "gen", idx, f"[{stage}] 采集对抗分片 shard_{idx:04d} ({tag}) || CPU ≤ {cpu_pct:.0f}%")
                     out = run_managed(cmd)
                 if tmp.exists():
                     with shard_lock:
@@ -557,6 +562,7 @@ def main():
                             zzz_m = parse_zzz_eval(out_zzz)
                     finally:
                         eval_waiting.clear()
+                        write_status(run_dir, "gen", r, f"[{stage}] R{r} 评估完成，继续采样训练 || CPU ≤ {cpu_pct:.0f}%")
                     metrics = dict(zzz_m)
                     metrics["wr_champ"] = arena_m["wr"]
                     metrics["wr_champ_pct"] = arena_m["wr_pct"]
@@ -707,6 +713,7 @@ def main():
                                     ok, rows = zzz_gate_check(metrics, stage)
                     finally:
                         eval_waiting.clear()
+                        write_status(run_dir, "gen", r, f"[{stage}] R{r} 评估完成，继续采样训练 || CPU ≤ {cpu_pct:.0f}%")
 
                     tag = "Pure PW-HBTS Baseline" if is_baseline else f"NNUE v2 Round {r}"
                     print(
@@ -717,6 +724,7 @@ def main():
                         f"APL={metrics['apl']:.2f}/opp={metrics['opp_apl']:.2f} | "
                         f"T2={metrics['t2_100']:.1f} T3={metrics['t3_100']:.1f} B2B={metrics['b2b_pct']:.1f}% "
                         f"Holes={metrics.get('holes', 0.0):.2f} (self={metrics.get('self_holes', 0.0):.2f}/opp={metrics.get('opp_holes', 0.0):.2f}) "
+                        f"CD={metrics.get('clear_dist', 0.0):.2f}/{metrics.get('opp_clear_dist', 0.0):.2f} Gap={metrics.get('clear_gap', 0.0):.2f}/{metrics.get('opp_clear_gap', 0.0):.2f} "
                         f"SD={metrics.get('sd_rate', 0.0)*100:.1f}% "
                         f"Elo={metrics['elo']:.0f} (err={int(metrics.get('zzz_err', 0))}) ===",
                         flush=True,

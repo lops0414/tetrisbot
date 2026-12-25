@@ -443,18 +443,19 @@ inline int get_transition(const Board& cb, int mh) noexcept {
 	return get_transition_raw(cb.cols.data(), mh);
 }
 
-struct HoleMetrics { int cavities, overhangs, top_blocker, hmin, cover, hole_lines, extra_blocker = 0; };
+struct HoleMetrics { int cavities, overhangs, top_blocker, hmin, cover, hole_lines, extra_blocker = 0, garb_blk = 0; };
 
 struct FastHoleStats {
 	int roof_holes = 0;
 	int raw_holes = 0;
 	int self_holes = 0;
+	int top_hole_blk = 0;
 	std::uint16_t roof_hcols = 0U;
 	std::uint16_t empty_hcols = 0U;
 	std::uint64_t clean9_rows = 0ULL;
 };
 
-// 单遍 10 列位并行洞统计（一次产出 roof_holes / raw_holes / self_holes / roof_hcols / empty_hcols / clean9_rows）
+// 单遍 10 列位并行洞统计（一次产出 roof_holes / raw_holes / self_holes / top_hole_blk / roof_hcols / empty_hcols / clean9_rows）
 inline FastHoleStats compute_fast_hole_stats(const TetrisMap& m) noexcept {
 	std::uint64_t z1 = 0ULL, z2 = 0ULL;
 	for (int x = 0; x < kWidth; ++x) {
@@ -464,6 +465,7 @@ inline FastHoleStats compute_fast_hole_stats(const TetrisMap& m) noexcept {
 	}
 	FastHoleStats fs{};
 	fs.clean9_rows = z1 & ~z2;
+	int top_hy = -1;
 	for (int x = 0; x < kWidth; ++x) {
 		if (m.top[x] <= 1) continue;
 		const std::uint64_t col = m.data[x];
@@ -476,6 +478,10 @@ inline FastHoleStats compute_fast_hole_stats(const TetrisMap& m) noexcept {
 			if (rh) {
 				fs.roof_holes += std::popcount(rh);
 				fs.roof_hcols |= static_cast<std::uint16_t>(1U << x);
+				const int hy = 63 - std::countl_zero(rh);
+				const int blk = m.top[x] - 1 - hy;
+				if (hy > top_hy) { top_hy = hy; fs.top_hole_blk = blk; }
+				else if (hy == top_hy && blk < fs.top_hole_blk) { fs.top_hole_blk = blk; }
 			}
 			fs.self_holes += std::popcount(empty & ~fs.clean9_rows);
 		}
@@ -485,7 +491,7 @@ inline FastHoleStats compute_fast_hole_stats(const TetrisMap& m) noexcept {
 
 inline HoleMetrics get_hole_metrics_raw(const std::uint64_t cols[10], const int h[10], int wx,
 	const std::uint64_t* pre_clean9 = nullptr, std::uint16_t empty_hcols = 0x3FFU) noexcept {
-	if (empty_hcols == 0U) return { 0, 0, 0, h[wx], 0, 0, 0 };
+	if (empty_hcols == 0U) return { 0, 0, 0, h[wx], 0, 0, 0, 0 };
 	std::uint64_t clean9_rows = 0ULL;
 	if (pre_clean9) {
 		clean9_rows = *pre_clean9;
@@ -501,6 +507,7 @@ inline HoleMetrics get_hole_metrics_raw(const std::uint64_t cols[10], const int 
 	}
 
 	int cavities = 0, overhangs = 0, cov = 0, top_cav_y = -1, top_blocker = 0, sum_blk = 0;
+	int top_garb_y = -1, garb_blk = 0;
 	std::uint64_t cav_rows = 0ULL;
 	for (unsigned em = empty_hcols; em; em &= em - 1U) {
 		const int x = std::countr_zero(em);
@@ -517,6 +524,11 @@ inline HoleMetrics get_hole_metrics_raw(const std::uint64_t cols[10], const int 
 			}
 			else {
 				cav_rows |= (1ULL << y);
+				if (is_roof && (((clean9_rows >> y) & 1ULL) != 0ULL)) {
+					const int gb = (std::min)(blk, 6);
+					if (y > top_garb_y) { top_garb_y = y; garb_blk = gb; }
+					else if (y == top_garb_y && gb < garb_blk) { garb_blk = gb; }
+				}
 				const bool is_clean_garb_cont = !is_roof
 					&& (((clean9_rows >> y) & 1ULL) != 0ULL)
 					&& (((clean9_rows >> (y + 1)) & 1ULL) != 0ULL);
@@ -531,7 +543,7 @@ inline HoleMetrics get_hole_metrics_raw(const std::uint64_t cols[10], const int 
 		}
 	}
 	const int extra_blocker = (std::max)(0, sum_blk - top_blocker);
-	return { cavities, overhangs, top_blocker, h[wx], cov, std::popcount(cav_rows), extra_blocker };
+	return { cavities, overhangs, top_blocker, h[wx], cov, std::popcount(cav_rows), extra_blocker, garb_blk };
 }
 
 inline HoleMetrics get_hole_metrics(const Board& cb, const int h[10], int wx,
@@ -539,17 +551,33 @@ inline HoleMetrics get_hole_metrics(const Board& cb, const int h[10], int wx,
 	return get_hole_metrics_raw(cb.cols.data(), h, wx, pre_clean9);
 }
 
-inline std::pair<int, int> count_hole_stats(const TetrisMap& m) noexcept {
-	int roof = 0, raw = 0;
+struct PreHoleStats { int roof = 0, raw = 0, top_blk = 0; };
+
+inline PreHoleStats count_hole_stats_ext(const TetrisMap& m) noexcept {
+	PreHoleStats ps{};
+	int top_hy = -1;
 	for (int x = 0; x < kWidth; ++x) {
 		if (m.top[x] <= 1) continue;
 		const std::uint64_t col = m.data[x];
 		const std::uint64_t below = (1ULL << m.top[x]) - 1ULL;
 		const std::uint64_t empty = (~col) & below;
-		raw += std::popcount(empty);
-		roof += std::popcount(empty & (col >> 1));
+		if (!empty) continue;
+		ps.raw += std::popcount(empty);
+		const std::uint64_t rh = empty & (col >> 1);
+		if (rh) {
+			ps.roof += std::popcount(rh);
+			const int hy = 63 - std::countl_zero(rh);
+			const int blk = m.top[x] - 1 - hy;
+			if (hy > top_hy) { top_hy = hy; ps.top_blk = blk; }
+			else if (hy == top_hy && blk < ps.top_blk) { ps.top_blk = blk; }
+		}
 	}
-	return { roof, raw };
+	return ps;
+}
+
+inline std::pair<int, int> count_hole_stats(const TetrisMap& m) noexcept {
+	const auto ps = count_hole_stats_ext(m);
+	return { ps.roof, ps.raw };
 }
 
 // 统计非 9/10 满行洁净 TOJ 垃圾的封闭空洞（用于避免吃洁净垃圾误触发中盘乱消 Single）
@@ -901,7 +929,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	bool pre_b2b, bool post_b2b, bool b2b_hit, int nren, bool pc,
 	int canceled, int sent, int pre_pend, int mh, const Weights& w = {},
 	int burned_cells = 4, int post_holes = 0, int ate_garb = 0, int post_raw_holes = 0,
-	int post_self_holes = -1, int pre_roof_holes = -1, int pre_raw_holes = -1) noexcept {
+	int post_self_holes = -1, int pre_roof_holes = -1, int pre_raw_holes = -1,
+	int pre_top_blk = -1, int post_top_blk = -1, int post_clear_dist = 1) noexcept {
 	const int spin = (land.lastRotate && land.spin) ? (land.mini ? 1 : 2) : 0;
 	const int tier = detail::tier_of(mh, pre_pend, w);
 	const int sh = (post_self_holes >= 0) ? post_self_holes : post_holes;
@@ -960,6 +989,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	if (tot_atk >= 4) acc += 220;
 	if (tot_atk >= 6) acc += 360;
 	if (tot_atk >= 10) acc += w.burst10_bonus; // 单发爆发 >= 10 行强激励（助推 Burst>=10 门禁）
+	// 攻击后防御反打准备度：仅在真正高危压顶期 (mh >= 11) 发出攻击后陷入 3+ 块无消行真空期时重罚！
+	if (sent >= 2 && mh >= 11 && post_clear_dist >= 3) acc -= 85 * (post_clear_dist - 2);
 	if (clear > 0 && b2b_hit) acc += (tier >= 1 ? w.b2b_hit_cheese : w.b2b_hit_safe);
 	if (tier < 2 && clear > 0 && pre_b2b && !post_b2b && !pc) {
 		// 承受大爆发高危压顶、高连击续航或真实解封垃圾井时放开 B2B 断链罚分，干净盘面严禁白断 B2B
@@ -1006,9 +1037,11 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 
 	const int t_supply = (hold_p == Piece::T ? 1 : 0) + ((has_t_next || ((bag_mask & (1u << piece_id(Piece::T))) != 0u)) ? 1 : 0);
 	const int ts_iters = (tier == 2) ? 0 : (std::min)(max_ts_iters, (tier == 1 ? 2 : 3));
+	const int cur_id = piece_id(cur_p), hold_id = piece_id(hold_p);
+	const std::uint8_t cur_nid = (cur_id < 0) ? 7U : static_cast<std::uint8_t>(cur_id);
+	const std::uint8_t hold_nid = (hold_id < 0) ? 7U : static_cast<std::uint8_t>(hold_id);
 	int pc_need = 0;
 	if (tier == 0 && eff_mh <= 4 && rem_garb == 0) {
-		const int cur_id = piece_id(cur_p), hold_id = piece_id(hold_p);
 		std::array<int, 5> next_ids{};
 		for (int i = 0; i < 5; ++i) next_ids[i] = piece_id(next_q[i]);
 		pc_need = detail::compute_pc_need_raw(nm.data, nm.count, nm.top, rem_garb, cur_id, next_ids, hold_id);
@@ -1020,7 +1053,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 			| (std::uint64_t((std::min)(31, rem_garb)) << 5) | (std::uint64_t(t_supply) << 10)
 			| (std::uint64_t(pc_need) << 13) | (std::uint64_t((std::min)(31, eff_mh)) << 17)
 			| (std::uint64_t(tier) << 22) | (std::uint64_t((std::min)(31, crit_h)) << 24)
-			| (std::uint64_t(ts_iters & 3) << 29);
+			| (std::uint64_t(ts_iters & 3) << 29)
+			| (std::uint64_t(cur_nid == 0U || hold_nid == 0U) << 31)
+			| (std::uint64_t(cur_nid == 2U || hold_nid == 2U) << 32);
 		key = nm.hash64(ctx);
 		int cached = 0;
 		if (detail::tls_tt.probe(key, cached)) {
@@ -1030,6 +1065,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	}
 
 	double score = 0.0;
+	double paper_ts_bonus = 0.0;
 	std::uint16_t roof_hcols = 0U;
 	if (ts_iters > 0 && nm.roof >= 2) {
 		if (pre_hs) {
@@ -1053,18 +1089,19 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		ts_info = detail::scan_tslots_impl(nm, work_copy, ts_iters, roof_hcols);
 		if (ts_info.count > 0) work_ptr = &work_copy;
 		const int* tab = (tier == 1) ? w.tslot_cheese : w.tslot_safe;
-		score += double(ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3]);
-		if (ts_info.partial_roof > 0) score += double(tab[std::clamp(ts_info.partial_lines, 0, 1)]);
+		paper_ts_bonus += double(ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3]);
+		if (ts_info.partial_roof > 0) paper_ts_bonus += double(tab[std::clamp(ts_info.partial_lines, 0, 1)]);
 		// SwiGLU 自门控复合 T-Slot 奖励：高度相对动态危急线越安全，复合结构（STSD/Imperial Cross/DT/BT/C-Spin）激励越强
 		const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
 		if (ts_info.compound > 0) {
 			const double swiglu = detail::silu(double(ts_info.compound)) * safe_gate;
-			score += double(w.compound_tslot_bonus) * swiglu;
+			paper_ts_bonus += double(w.compound_tslot_bonus) * swiglu;
 		}
 		else if (ts_info.count >= 1 && ts_info.partial_roof > 0) {
-			score += double(w.compound_bridge_bonus) * safe_gate;
+			paper_ts_bonus += double(w.compound_bridge_bonus) * safe_gate;
 		}
-		if (t_supply > 0 && ts_info.count > 0) score += 55.0 * double((std::min)(t_supply, ts_info.count));
+		if (t_supply > 0 && ts_info.count > 0) paper_ts_bonus += 55.0 * double((std::min)(t_supply, ts_info.count));
+		score += paper_ts_bonus;
 	}
 
 	const TetrisMap& work = *work_ptr;
@@ -1119,7 +1156,8 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 
 	auto [well, wx] = detail::get_well_raw(work.data, h);
 	const int ew = (tier == 0) ? (std::min)(well, 4) : (tier == 1 ? (std::min)(well, 2) : 0);
-	score += double(ew * (tier == 0 ? w.well_safe : w.well_cheese) + ((ew > 0 && tier == 0) ? w.well_mask[wx] : 0));
+	const double well_bonus = double(ew * (tier == 0 ? w.well_safe : w.well_cheese) + ((ew > 0 && tier == 0) ? w.well_mask[wx] : 0));
+	score += well_bonus;
 	score += bump_scale * double((tier == 2 ? w.bump_critical : w.bump) * detail::get_bump(h, wx));
 	score += trans_scale * double((tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w));
 
@@ -1133,6 +1171,19 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	score += double((tier == 2 ? w.extra_blocker_critical : (tier == 1 ? w.extra_blocker_cheese : w.extra_blocker_safe)) * hm.extra_blocker);
 	score += double((tier == 2 ? w.hmin_critical : (tier == 1 ? w.hmin_cheese : w.hmin_safe)) * hm.hmin);
 	score += cover_scale * double((tier == 2 ? w.cover_critical : (tier == 1 ? w.cover_cheese : w.cover_safe)) * hm.cover);
+	// clear_dist 防御反打准备度：严格限定在真正高危压顶期 (mh >= 11 || rem_garb >= 3)，零干扰常规 T2/T3/Well 火力！
+	if (mh >= 11 || rem_garb >= 3) {
+		const int cd = compute_clear_dist_raw(work.data, h, maxh_w, cur_nid, hold_nid);
+		if (cd > 1) {
+			const int ex = cd - 1;
+			const int base_w = (tier == 2) ? 140 : 75;
+			const int quad_w = (tier == 2) ? 45 : 30;
+			score -= double(base_w * ex + quad_w * ex * (ex - 1));
+		}
+		else {
+			score += (tier == 2 ? 75.0 : 35.0);
+		}
+	}
 
 	if (pc_need > 0 && hm.cavities == 0) score += double(w.pc_runway[std::clamp(pc_need, 0, 8)]);
 	if (tier < 2 && b2b && hm.cavities < 5) score += double(tier == 1 ? w.b2b_cheese : w.b2b_safe);
@@ -1380,7 +1431,8 @@ public:
 		const bool high_up_danger = under_up && (map_.roof + up_att_ >= spawn_lim - 1);
 		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= 2);
 		const int max_ts_iters = (node_depth <= 1) ? 3 : 1;
-		const auto [pre_roof_h, pre_raw_h] = detail::count_hole_stats(map_);
+		const auto pre_hs = detail::count_hole_stats_ext(map_);
+		const int pre_roof_h = pre_hs.roof, pre_raw_h = pre_hs.raw, pre_top_blk = pre_hs.top_blk;
 		// 预先提取 uh=0/1 两种出块队列上下文，消除循环内 60× 重复调用 next_preview_after()
 		Piece pre_nh_p[2]{}, pre_ncur_p[2]{};
 		std::array<Piece, 5> pre_nq_p[2]{};
@@ -1393,7 +1445,7 @@ public:
 			MoveDefenseInfo def{};
 			const int uh = raw[i].use_hold ? 1 : 0;
 			const auto [v, sp, is_tspin_clear] = eval_action_preview_ex(raw[i], check_ts, check_pc, &def, nullptr, false,
-				pre_roof_h, pre_raw_h, max_ts_iters, pre_nh_p[uh], pre_ncur_p[uh], &pre_nq_p[uh], use_eval_tt);
+				pre_roof_h, pre_raw_h, max_ts_iters, pre_nh_p[uh], pre_ncur_p[uh], &pre_nq_p[uh], use_eval_tt, pre_top_blk);
 			const bool survival_keep = is_tspin_clear
 				|| (def.clear >= 4 && !def.lethal_now)
 				|| (def.attack >= 4 && !def.lethal_now)
@@ -1661,23 +1713,38 @@ public:
 			else nnue_refresh();
 		}
 
-		int pre_roof_h = -1, pre_raw_h = -1, post_roof_h = 0, post_raw_h = 0, post_self_h = 0;
+		int pre_roof_h = -1, pre_raw_h = -1, pre_top_blk = -1;
+		int post_roof_h = 0, post_raw_h = 0, post_self_h = 0, post_top_blk = 0;
 		if (clear > 0) {
-			pre_roof_h = 0; pre_raw_h = 0;
+			pre_roof_h = 0; pre_raw_h = 0; pre_top_blk = 0;
+			int top_hy = -1;
 			for (int x = 0; x < kWidth; ++x) {
 				if (pre_top[x] <= 1) continue;
 				const std::uint64_t col = pre_cols[x];
 				const std::uint64_t empty = (~col) & ((1ULL << pre_top[x]) - 1ULL);
+				if (!empty) continue;
 				pre_raw_h += std::popcount(empty);
-				pre_roof_h += std::popcount(empty & (col >> 1));
+				const std::uint64_t rh = empty & (col >> 1);
+				if (rh) {
+					pre_roof_h += std::popcount(rh);
+					const int hy = 63 - std::countl_zero(rh);
+					const int blk = pre_top[x] - 1 - hy;
+					if (hy > top_hy) { top_hy = hy; pre_top_blk = blk; }
+					else if (hy == top_hy && blk < pre_top_blk) { pre_top_blk = blk; }
+				}
 			}
 			const auto post_hs = detail::compute_fast_hole_stats(map_);
 			post_roof_h = post_hs.roof_holes;
 			post_raw_h = post_hs.raw_holes;
 			post_self_h = post_hs.self_holes;
+			post_top_blk = post_hs.top_hole_blk;
 		}
+		const int post_cd = (sent >= 2 && mh >= 11)
+			? compute_clear_dist_raw(map_.data, map_.top, map_.roof, nnue_piece(cur_), nnue_piece(hold_))
+			: 1;
 		double step_acc = evaluate_action(act.land, act.use_hold, clear,
-			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh, weights_, burned, post_roof_h, rose_lines, post_raw_h, post_self_h, pre_roof_h, pre_raw_h);
+			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh, weights_, burned,
+			post_roof_h, rose_lines, post_raw_h, post_self_h, pre_roof_h, pre_raw_h, pre_top_blk, post_top_blk, post_cd);
 		// 轻微正收益时间折扣（仅折扣正向动作分，不折扣危险惩罚），防止深搜把已就绪攻击/抵消拖延到更深层
 		if (step_acc > 0.0 && search_depth_ > 0) {
 			static constexpr double kDisc[10] = { 1.0, 0.97, 0.94, 0.91, 0.88, 0.86, 0.83, 0.81, 0.78, 0.76 };
@@ -1819,7 +1886,8 @@ public:
 		int n_safe = 0, n_any = 0;
 		double best_safe = -1e30, best_any = -1e30;
 		bool any_safe = false, any_alive = false;
-		const auto [pre_roof_h, pre_raw_h] = detail::count_hole_stats(map_);
+		const auto pre_hs_h = detail::count_hole_stats_ext(map_);
+		const int pre_roof_h = pre_hs_h.roof, pre_raw_h = pre_hs_h.raw, pre_top_blk = pre_hs_h.top_blk;
 		for (int i = 0; i < rn; ++i) {
 			const Action& act = raw[i];
 			TetrisMap nm = map_;
@@ -1859,9 +1927,12 @@ public:
 			any_alive = true;
 			const bool safe_up = !under_up || (clear > 0 || (nm.roof + risen_garb_ + rem <= kVisibleH + 1 && sroof + risen_garb_ + rem <= spawn_y()));
 			const auto hs = detail::compute_fast_hole_stats(nm);
+			const int post_cd = (sent >= 2 && eff_mh >= 11)
+				? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
+				: 1;
 			double step_acc = evaluate_action(act.land, act.use_hold, clear,
 				b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
-				hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_h, pre_raw_h);
+				hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_h, pre_raw_h, pre_top_blk, hs.top_hole_blk, post_cd);
 			if (step_acc > 0.0) step_acc *= disc;
 
 			const int next_chain_atk = path_attack_ + st.attack;
@@ -1951,7 +2022,8 @@ public:
 				static_cast<std::uint8_t>((std::min)(9, c.rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
 			const double nn_val = std::clamp(double(out.value) * 3.5, -4.5, 4.5);
-			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.35 : 1.0;
+			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.35
+				: ((c.eff_mh >= weights_.critical_height - 3) ? 0.65 : 1.0);
 			double leaf_b = c.heur_leaf_b + w_nn * nn_val;
 			if (c.tot_risen >= 3 && c.eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(c.tot_risen));
 			const double v = fair_node_score(c.acc_eff, leaf_b, root_board, next_d, prior_rate);
@@ -1986,7 +2058,8 @@ public:
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_);
 			const double nn_val = std::clamp(double(out.value) * 3.5, -4.5, 4.5);
 			const int blend_start = weights_.critical_height - 1;
-			const double w_nn = (eff_mh >= blend_start) ? 0.35 : 1.0;
+			const double w_nn = (eff_mh >= blend_start) ? 0.35
+				: ((eff_mh >= weights_.critical_height - 3) ? 0.65 : 1.0);
 			return heur_v + w_nn * nn_val;
 		}
 		return heur_v;
@@ -2115,6 +2188,10 @@ public:
 		for (int x = 0; x < kWidth; ++x)
 			if (map_.top[x] > 1) h += std::popcount((~map_.data[x]) & ((1ULL << map_.top[x]) - 1ULL));
 		return h;
+	}
+
+	[[nodiscard]] int clear_dist() const noexcept {
+		return compute_clear_dist_raw(map_.data, map_.top, map_.roof, nnue_piece(cur_), nnue_piece(hold_));
 	}
 
 	// 自造洞统计：仅计入非 9/10 满行洁净 TOJ 垃圾的封闭空洞，用于区分自造洞与吃垃圾
@@ -2322,7 +2399,7 @@ private:
 		MoveDefenseInfo* out_def = nullptr, const NNUEAcc* pre_q_acc = nullptr, bool allow_nn = true,
 		int pre_roof_holes = -1, int pre_raw_holes = -1, int max_ts_iters = 3,
 		Piece pre_nh = Piece::None, Piece pre_ncur = Piece::None, const std::array<Piece, 5>* pre_nq = nullptr,
-		bool use_tt = true) const noexcept {
+		bool use_tt = true, int pre_top_blk = -1) const noexcept {
 		TetrisMap nm = map_;
 		int touched[4]{ -1, -1, -1, -1 }, tn = 0;
 		if (allow_nn && full_nnue_) {
@@ -2391,10 +2468,13 @@ private:
 
 		const auto hs = detail::compute_fast_hole_stats(nm);
 		bool has_sp = false;
+		const int post_cd = (sent >= 2 && eff_mh >= 11)
+			? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
+			: 1;
 		// 1-ply 候选排序：零拷贝 2D 几何/TSlot 启发式基座 +（若加载）Residual NNUE 策略/价值残差修正
 		const double step_acc = evaluate_action(act.land, act.use_hold, clear,
 			b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
-			hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_holes, pre_raw_holes);
+			hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_holes, pre_raw_holes, pre_top_blk, hs.top_hole_blk, post_cd);
 		double leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, nq, bag_mask_, weights_, &has_sp, max_ts_iters, &hs, use_tt);
 		if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 		const double heur_1ply = (step_acc + leaf_b) / 100.0;
@@ -2426,7 +2506,8 @@ private:
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), meta, use_pre);
 			const double nn_val_res = std::clamp(double(out.value) * 4.0, -4.0, 4.0);
 			const double nn_pol = std::clamp(double(out.policy_logit), -4.0, 4.0);
-			const double w_nn = (eff_mh >= weights_.critical_height - 1) ? 0.35 : 0.85;
+			const double w_nn = (eff_mh >= weights_.critical_height - 1) ? 0.35
+				: ((eff_mh >= weights_.critical_height - 3) ? 0.55 : 0.85);
 			double pv = heur_1ply + w_nn * (1.50 * nn_pol + 0.65 * nn_val_res);
 			if (up_att_ > 0 && nm.roof + up_att_ >= spawn_y() - 1 && clear > 0)
 				pv += 1.5 + 0.6 * double(canceled);

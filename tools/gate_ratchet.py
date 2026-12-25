@@ -12,6 +12,7 @@ SURVIVAL_GATES: list[tuple[str, str, str, float]] = [
     ("survival", "p25_pcs", ">=", 115.0),
     ("survival", "cancel", ">=", 0.30),
     ("survival", "holes", "<=", 3.8),
+    ("survival", "clear_dist", "<=", 1.30),
 ]
 
 BOSS_GATES: list[tuple[str, str, str, float]] = [
@@ -50,6 +51,11 @@ def _metric_value(metrics: dict, key: str) -> float:
         if "wr_hof_pct" in metrics and metrics["wr_hof_pct"] is not None:
             return float(metrics["wr_hof_pct"])
         return float(metrics.get("wr_hof", 0.0) or 0.0) * 100.0
+    if key == "clear_dist":
+        val = metrics.get("clear_dist")
+        if val is None or float(val) <= 0.0:
+            return 9.99
+        return float(val)
     return float(metrics.get(key, 0.0) or 0.0)
 
 

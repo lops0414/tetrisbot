@@ -504,6 +504,7 @@ tbody tr:hover { background: var(--bg-muted); }
           <button class="tab" data-key="t3_100">T3/100</button>
           <button class="tab" data-key="cancel">Cancel</button>
           <button class="tab" data-key="holes">Holes</button>
+          <button class="tab" data-key="clear_dist">Clear Dist</button>
         </div>
       </div>
     </div>
@@ -512,7 +513,7 @@ tbody tr:hover { background: var(--bg-muted); }
       <table>
         <thead>
           <tr id="roundsHead">
-            <th>Round</th><th>Stage</th><th>Surv</th><th>P25</th><th>Win% ZZZ</th><th>Elo</th><th>APP</th><th>Opp APP</th><th>APL</th><th>B2B%</th><th>T2/100</th><th>T3/100</th><th>Cancel</th><th>Holes</th>
+            <th>Round</th><th>Stage</th><th>Surv</th><th>P25</th><th>Win% ZZZ</th><th>Elo</th><th>APP</th><th>Opp APP</th><th>APL</th><th>B2B%</th><th>T2/100</th><th>T3/100</th><th>Cancel</th><th>Holes</th><th>CD</th>
           </tr>
         </thead>
         <tbody id="roundsBody"></tbody>
@@ -584,6 +585,7 @@ tbody tr:hover { background: var(--bg-muted); }
         ['p25_pcs', 'P25 Surv Pcs', '>=', 1, 115],
         ['cancel', 'Cancel Rate', '>=', 2, 0.30],
         ['holes', 'Avg Holes', '<=', 2, 3.8],
+        ['clear_dist', 'Clear Dist (Pcs)', '<=', 2, 1.30],
       ],
     },
     {
@@ -609,7 +611,7 @@ tbody tr:hover { background: var(--bg-muted); }
     },
   ];
   const ZZZ_CHART_TARGETS = {
-    surv_pcs: 185, wr_pct: 60, elo: 1500, app: 0.95, apl: 1.35, b2b_pct: 55, t2_100: 5.5, t3_100: 1.0, cancel: 0.30, holes: 3.8,
+    surv_pcs: 185, wr_pct: 60, elo: 1500, app: 0.95, apl: 1.35, b2b_pct: 55, t2_100: 5.5, t3_100: 1.0, cancel: 0.30, holes: 3.8, clear_dist: 1.30,
   };
   const TOTAL_GATES = GATE_GROUPS.reduce((n, g) => n + g.items.length, 0);
 
@@ -920,7 +922,7 @@ tbody tr:hover { background: var(--bg-muted); }
     else { passEl.textContent = 'PENDING'; passEl.className = 'badge muted'; }
 
     const oppBit = l.opp_name ? ` · vs ${l.opp_name} (H${l.opp_mh ?? '-'} · APP ${fmt(l.opp_app, 2)})` : '';
-    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'}${oppBit}`;
+    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'} · CD ${l.cd ?? '-'}${oppBit}`;
     $('statusNote').textContent = st.note || '就绪';
     $('pendVal').textContent = l.pend ?? 0;
     const g = s.gpu || {};
@@ -1120,7 +1122,7 @@ tbody tr:hover { background: var(--bg-muted); }
           <td>${fmt(rm.app, 3)}</td><td>${fmt(rm.opp_app, 3)}</td>
           <td>${fmt(rm.apl, 2)}</td><td>${fmt(rm.b2b_pct, 1)}%</td>
           <td>${fmt(rm.t2_100, 1)}</td><td>${fmt(rm.t3_100, 1)}</td>
-          <td>${fmt(rm.cancel, 2)}</td><td>${fmt(rm.holes, 1)}</td>
+          <td>${fmt(rm.cancel, 2)}</td><td>${fmt(rm.holes, 1)}</td><td>${fmt(rm.clear_dist, 2)}</td>
         </tr>`;
     }).join('');
     updateAllScrollFades();

@@ -60,6 +60,29 @@ def build_mask_basis() -> torch.Tensor:
 MASK_BASIS = build_mask_basis()  # (1024, 57)
 
 
+def build_geo_ptc_lut() -> torch.Tensor:
+    """Exact DP min pieces to cover any 10-bit missing mask with width-3 or 4-consecutive spans (mirror-invariant)."""
+    lut = [0] * 1024
+    for mask in range(1, 1024):
+        dp = [99] * 11
+        dp[0] = 0
+        for i in range(10):
+            if dp[i] >= 99:
+                continue
+            if ((mask >> i) & 1) == 0 and dp[i] < dp[i + 1]:
+                dp[i + 1] = dp[i]
+            n3 = i + 3 if i + 3 < 10 else 10
+            if dp[i] + 1 < dp[n3]:
+                dp[n3] = dp[i] + 1
+            if i <= 6 and ((mask >> i) & 0xF) == 0xF and dp[i] + 1 < dp[i + 4]:
+                dp[i + 4] = dp[i] + 1
+        lut[mask] = dp[10]
+    return torch.tensor(lut, dtype=torch.long)
+
+
+GEO_PTC_LUT = build_geo_ptc_lut()
+
+
 def ste_quant(x: torch.Tensor, scale: float, lo: float, hi: float) -> torch.Tensor:
     q = torch.round(torch.clamp(x, lo, hi) * scale) / scale
     return x + (q - x).detach()
@@ -171,11 +194,11 @@ class ModelEMA:
 
 
 def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, max_h, act_meta,
-                           col_bits, row_1_20, row_0_19, col_idx10, diff_off9):
-    """Bit-exact GPU vectorized extraction of 15 game context + 41 vertical/tactical features = 56 slots."""
+                           col_bits, row_1_20, row_0_19, col_idx10, diff_off9, geo_ptc_lut):
+    """Bit-exact GPU vectorized extraction of 15 game context + 42 vertical/tactical/clear_dist features = 57 slots."""
     N = rows_flat.shape[0]
     device = rows_flat.device
-    ctx = torch.full((N, 56), CTX_FEATS, dtype=torch.long, device=device)
+    ctx = torch.full((N, 57), CTX_FEATS, dtype=torch.long, device=device)
 
     ctx[:, 0] = torch.where(cur < 7, cur.clamp(0, 6), CTX_FEATS)
     ctx[:, 1] = 7 + hold.clamp(0, 7)
@@ -246,6 +269,34 @@ def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, ma
     ctx[:, 54] = torch.where(wdepth >= 3, 510, CTX_FEATS)
     spawn_ch = ch[:, 3:7].amax(dim=1)
     ctx[:, 55] = torch.where(spawn_ch >= 14, 511, CTX_FEATS)
+
+    # Slot 56: clear_dist (pieces needed to next line clear) in unused slots 397..399 (bit-exact with C++)
+    roof = ch.amax(dim=1)
+    miss_bool = (occ == 0)
+    buried = miss_bool & below_top
+    is_sh_ov = (row_0_19.unsqueeze(-1) == y_ov.unsqueeze(1)) & (has_h2 & (occ_at_yov == 0) & (left_open | right_open)).unsqueeze(1)
+    row_blocked = (buried & (~is_sh_ov)).any(dim=2)
+    ov_per_row = (buried & is_sh_ov).long().sum(dim=2)
+    row_valid = (row_0_19 < roof.unsqueeze(1)) & (~row_blocked) & (ov_per_row <= 1)
+    cell_need = torch.where(
+        miss_bool,
+        torch.where(below_top, torch.full_like(occ, 2), (row_0_19.unsqueeze(-1) - ch.unsqueeze(1) + 1).clamp(min=1)),
+        torch.zeros_like(occ),
+    )
+    tot_cells = cell_need.sum(dim=2)
+    e_cnt = miss_bool.long().sum(dim=2)
+    miss_mask = (~rows_flat) & 0x3FF
+    geo = geo_ptc_lut[miss_mask]
+    ptc = torch.maximum((tot_cells + 3) // 4, geo)
+    has_t = ((cur == 2) | (hold == 2)).unsqueeze(1)
+    has_i = ((cur == 0) | (hold == 0)).unsqueeze(1)
+    ptc = torch.where(ov_per_row == 1, torch.maximum(ptc, torch.where(has_t, 1, 2)), ptc)
+    need_i_bump = (ov_per_row == 0) & (e_cnt == 4) & (geo == 1) & (tot_cells == 4) & (~has_i)
+    ptc = torch.where(need_i_bump, torch.maximum(ptc, torch.full_like(ptc, 2)), ptc)
+    ptc = torch.where(miss_mask == 0, torch.ones_like(ptc), ptc)
+    ptc = torch.where(row_valid, ptc, torch.full_like(ptc, 6))
+    cd = torch.where(roof > 0, ptc.amin(dim=1).clamp(1, 6), torch.full_like(roof, 3))
+    ctx[:, 56] = 397 + (cd - 1).clamp(0, 2)
     return ctx
 
 
@@ -435,6 +486,7 @@ def main():
     row_0_19 = torch.arange(0, 20, device=device, dtype=torch.long).view(1, 20)
     col_idx10 = torch.arange(10, device=device, dtype=torch.long).view(1, 10)
     diff_off9 = (316 + torch.arange(9, device=device, dtype=torch.long) * 9).view(1, 9)
+    geo_ptc_lut = GEO_PTC_LUT.to(device)
 
     model = TetrisNNUEv2(dropout=args.dropout, h1=args.h1, h2=args.h2, h3=args.h3).to(device)
     loaded = False
@@ -525,12 +577,12 @@ def main():
         flat_ctx = build_ctx_and_vertical(
             raw_flat, cur.reshape(-1), hold.reshape(-1), nq.reshape(-1, 5),
             b2b.reshape(-1), cmb.reshape(-1), pend.reshape(-1), mh.reshape(-1), meta.reshape(-1),
-            col_bits, row_1_20, row_0_19, col_idx10, diff_off9
+            col_bits, row_1_20, row_0_19, col_idx10, diff_off9, geo_ptc_lut
         )
-        # Mild feature dropout on vertical/row/tactical context during training to prevent co-adaptation
+        # Mild feature dropout on vertical/row/tactical/clear_dist context during training to prevent co-adaptation
         if augment:
-            drop_m = torch.rand((B * K, 41), device=device) < 0.06
-            flat_ctx[:, 15:56] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:56])
+            drop_m = torch.rand((B * K, 42), device=device) < 0.06
+            flat_ctx[:, 15:57] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:57])
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             vp, pl = net(flat_rows, flat_ctx, qat=True)

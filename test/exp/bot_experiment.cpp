@@ -944,6 +944,11 @@ struct AdvStepRec {
 	std::size_t chosen = 0;
 	std::size_t step_idx = 0;
 	float reward = 0.0f;
+	bool did_clear = false;
+	int post_sent = 0;
+	int post_holes = 0;
+	int post_mh = 0;
+	int post_clear_dist = 1;
 };
 
 float compute_adv_step_reward(const pw::TetrisEnv& env,
@@ -958,6 +963,18 @@ float compute_adv_step_reward(const pw::TetrisEnv& env,
 	const float burst_eff = (step_atk > 0.0f && step_burned > 0) ? (step_atk / static_cast<float>(step_burned)) : 0.0f;
 	const int dry = env.dry_streak();
 	const float dry_pen = (dry >= 5) ? (0.28f * static_cast<float>(dry - 4) + 0.08f * static_cast<float>((dry - 4) * (dry - 4))) : 0.0f;
+	const float hole_lvl_pen = (post_holes >= 3) ? (0.14f * static_cast<float>(post_holes - 2)) : 0.0f;
+	const int step_sent = static_cast<int>(env.total_sent() - pre_sent);
+	const int cd = env.clear_dist();
+	float cd_term = 0.0f;
+	if (env.max_height() >= 7 || env.pending_garbage() >= 2 || post_holes >= 3) {
+		if (cd <= 1) cd_term += 0.18f;
+		else {
+			const float ex = static_cast<float>(cd - 1);
+			cd_term -= 0.30f * ex + 0.14f * ex * (ex - 1.0f);
+			if (step_sent >= 2) cd_term -= 0.35f * ex;
+		}
+	}
 	// Stage 3 AlphaZero 自博弈自动将中间过程分衰减至 0.25x，使终局击杀 (+32/-32) 压倒性高于单发 T3 (~+3.6)，杜绝贪分浪输！
 	const float scale = kill_focus ? 0.25f : 1.0f;
 	return scale * (0.25f
@@ -975,6 +992,7 @@ float compute_adv_step_reward(const pw::TetrisEnv& env,
 		+ 0.20f * (std::min)(burst_eff, 6.0f)
 		- (post_holes > pre_holes ? 0.45f * static_cast<float>(post_holes - pre_holes) : 0.0f)
 		+ (post_holes < pre_holes ? 0.35f * static_cast<float>(pre_holes - post_holes) : 0.0f)
+		- hole_lvl_pen + cd_term
 		- (env.waste_t() > pre_wt ? 0.70f : 0.0f)
 		- (env.waste_i() > pre_wi ? 0.20f : 0.0f)
 		- dry_pen);
@@ -1004,20 +1022,39 @@ float compute_adv_terminal(bool self_dead, bool opp_dead, std::size_t self_pcs, 
 
 void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float /*g_div*/ = 6.5f,
-	int start_step = 0, const std::vector<float>* ext_V = nullptr) {
+	int start_step = 0, const std::vector<float>* ext_V = nullptr,
+	bool self_dead = false, bool kill_focus = false) {
 	const int begin_t = (std::max)(0, start_step);
 	const bool is_teacher = (anchor_blend <= 1e-6f);
+	const int T = static_cast<int>(traj.size());
+	std::vector<int> step_gap(static_cast<std::size_t>(T), 0);
+	{
+		int next_clr_t = -1;
+		for (int t = T - 1; t >= 0; --t) {
+			step_gap[static_cast<std::size_t>(t)] = (next_clr_t > t)
+				? (next_clr_t - t)
+				: (self_dead ? (std::min)(8, (T - 1 - t) + 3) : 0);
+			if (traj[static_cast<std::size_t>(t)].did_clear) next_clr_t = t;
+		}
+	}
+	const float g_scale = kill_focus ? 0.25f : 1.0f;
 	const float win_end = std::clamp(terminal / 18.0f, -1.0f, 1.0f);
 	float g_future = 0.0f;
 	float win_dec = win_end;
-	for (int t = static_cast<int>(traj.size()) - 1; t >= 0; --t) {
+	for (int t = T - 1; t >= 0; --t) {
 		// Post-move snapshot s_{t+1}: value depends strictly on FUTURE rewards (t+1, t+2, ...) + game outcome
 		const float v_future = std::tanh(g_future / 5.5f);
 		const float v_local = std::clamp(0.80f * v_future + 0.40f * win_dec, -1.5f, 1.5f);
-		g_future = (traj[static_cast<std::size_t>(t)].reward - 1.55f) + 0.78f * g_future;
+		const auto& rec = traj[static_cast<std::size_t>(t)];
+		float eff_r = rec.reward;
+		const int gap = step_gap[static_cast<std::size_t>(t)];
+		if (gap >= 4 && (rec.post_mh >= 8 || rec.post_holes >= 3 || rec.post_sent >= 2)) {
+			const float over = static_cast<float>((std::min)(gap, 8) - 3);
+			eff_r -= g_scale * (0.25f * over + (rec.post_sent >= 2 ? 0.15f * over : 0.0f));
+		}
+		g_future = (eff_r - 1.55f) + 0.78f * g_future;
 		win_dec *= 0.97f;
 		if (t < begin_t) continue;
-		const auto& rec = traj[static_cast<std::size_t>(t)];
 		const auto& cs = rec.cands;
 		if (cs.size() < 2) continue;
 		const float v_state = (ext_V && rec.step_idx < ext_V->size()) ? (*ext_V)[rec.step_idx] : v_local;
@@ -1064,6 +1101,7 @@ void emit_live_1v1(std::ofstream& live, std::mutex& live_mtx, int game, const pw
 		<< ",\"pc\":" << self.pc_count()
 		<< ",\"burst\":" << self.max_attack() << ",\"combo\":" << self.max_combo()
 		<< ",\"holes\":" << self.holes() << ",\"mh\":" << self.max_height()
+		<< ",\"cd\":" << self.clear_dist()
 		<< ",\"crit_h\":" << self.critical_height() << ",\"spawn_y\":" << self.spawn_y()
 		<< ",\"pend\":" << self.pending_garbage()
 		<< ",\"opp_name\":\"" << opp_name << "\",\"opp_mh\":" << opp.max_height()
@@ -1175,7 +1213,7 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 	const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits(),
 		pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
 		pre_pc = env.pc_count(), pre_wt = env.waste_t(), pre_wi = env.waste_i(),
-		pre_cts = env.compound_tslots(), pre_atk = env.total_attack();
+		pre_cts = env.compound_tslots(), pre_atk = env.total_attack(), pre_lines = env.lines();
 	const bool pre_b2b_on = env.b2b_active();
 	const int pre_holes = env.holes();
 	const bool was_empty_hold = (env.hold_piece() == Piece::None);
@@ -1184,6 +1222,11 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 	qpos += (exec_act.use_hold && was_empty_hold) ? 2u : 1u;
 
 	if (traj) {
+		rec.did_clear = (env.lines() > pre_lines);
+		rec.post_sent = sent;
+		rec.post_holes = env.holes();
+		rec.post_mh = env.max_height();
+		rec.post_clear_dist = env.clear_dist();
 		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
 			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes, kill_focus);
 		traj->push_back(std::move(rec));
@@ -1270,7 +1313,7 @@ int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std
 	const auto pre_sent = env.total_sent(), pre_can = env.total_canceled(), pre_b2b = env.b2b_hits(),
 		pre_t1 = env.t1(), pre_t2 = env.t2(), pre_t3 = env.t3(), pre_t4 = env.tetrises(),
 		pre_pc = env.pc_count(), pre_wt = env.waste_t(), pre_wi = env.waste_i(),
-		pre_cts = env.compound_tslots(), pre_atk = env.total_attack();
+		pre_cts = env.compound_tslots(), pre_atk = env.total_attack(), pre_lines = env.lines();
 	const bool pre_b2b_on = env.b2b_active();
 	const int pre_holes = env.holes();
 	const bool was_empty_hold = (env.hold_piece() == Piece::None);
@@ -1279,6 +1322,11 @@ int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std
 	qpos += (act.use_hold && was_empty_hold) ? 2u : 1u;
 
 	if (imitate_traj && recorded) {
+		rec.did_clear = (env.lines() > pre_lines);
+		rec.post_sent = sent;
+		rec.post_holes = env.holes();
+		rec.post_mh = env.max_height();
+		rec.post_clear_dist = env.clear_dist();
 		rec.reward = compute_adv_step_reward(env, pre_sent, pre_can, pre_b2b,
 			pre_t1, pre_t2, pre_t3, pre_t4, pre_pc, pre_wt, pre_wi, pre_cts, pre_atk, pre_b2b_on, pre_holes);
 		imitate_traj->push_back(std::move(rec));
@@ -1340,11 +1388,11 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 					const auto before = gid.load(std::memory_order_relaxed);
 					if (keep1 && !tr1.empty()) {
 						const float term1 = compute_adv_terminal(d1, d2, p1.pieces(), p1.net(), p2.net());
-						flush_adv_episode(writer, gid, tr1, term1, 0.0f, 6.5f, 0);
+						flush_adv_episode(writer, gid, tr1, term1, 0.0f, 6.5f, 0, nullptr, d1, false);
 					}
 					if (keep2 && !tr2.empty()) {
 						const float term2 = compute_adv_terminal(d2, d1, p2.pieces(), p2.net(), p1.net());
-						flush_adv_episode(writer, gid, tr2, term2, 0.0f, 6.5f, 0);
+						flush_adv_episode(writer, gid, tr2, term2, 0.0f, 6.5f, 0, nullptr, d2, false);
 					}
 					const auto added = gid.load(std::memory_order_relaxed) - before;
 					zzz_groups.fetch_add(added, std::memory_order_relaxed);
@@ -1420,12 +1468,28 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				const float term_s = compute_adv_terminal(s_dead, o_dead, env_self.pieces(), env_self.net(), env_opp.net());
 				std::vector<float> self_V(tr_self.size(), 0.0f);
 				{
+					const int TS = static_cast<int>(tr_self.size());
+					std::vector<int> s_gap(static_cast<std::size_t>(TS), 0);
+					int next_clr_t = -1;
+					for (int ti = TS - 1; ti >= 0; --ti) {
+						s_gap[static_cast<std::size_t>(ti)] = (next_clr_t > ti)
+							? (next_clr_t - ti)
+							: (s_dead ? (std::min)(8, (TS - 1 - ti) + 3) : 0);
+						if (tr_self[static_cast<std::size_t>(ti)].did_clear) next_clr_t = ti;
+					}
 					float g_future = 0.0f;
 					float win_dec = std::clamp(term_s / 18.0f, -1.0f, 1.0f);
-					for (int ti = static_cast<int>(tr_self.size()) - 1; ti >= 0; --ti) {
+					for (int ti = TS - 1; ti >= 0; --ti) {
 						const float v_future = std::tanh(g_future / 5.5f);
 						self_V[static_cast<std::size_t>(ti)] = std::clamp(0.80f * v_future + 0.40f * win_dec, -1.5f, 1.5f);
-						g_future = (tr_self[static_cast<std::size_t>(ti)].reward - 1.55f) + 0.78f * g_future;
+						const auto& srec = tr_self[static_cast<std::size_t>(ti)];
+						float eff_r = srec.reward;
+						const int gap = s_gap[static_cast<std::size_t>(ti)];
+						if (gap >= 4 && (srec.post_mh >= 8 || srec.post_holes >= 3 || srec.post_sent >= 2)) {
+							const float over = static_cast<float>((std::min)(gap, 8) - 3);
+							eff_r -= 0.25f * over + (srec.post_sent >= 2 ? 0.15f * over : 0.0f);
+						}
+						g_future = (eff_r - 1.55f) + 0.78f * g_future;
 						win_dec *= 0.97f;
 					}
 				}
@@ -1433,7 +1497,7 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 					// 1) 100% DAgger 专家标签（融合未饱和短期战术优势 self_V 与温和零中心 Margin 先验，直接覆盖我方真实踩坑状态）
 					if (!tr_dagger.empty()) {
 						const auto before = gid.load(std::memory_order_relaxed);
-						flush_adv_episode(writer, gid, tr_dagger, term_s, 0.0f, 6.5f, 0, &self_V);
+						flush_adv_episode(writer, gid, tr_dagger, term_s, 0.0f, 6.5f, 0, &self_V, s_dead, false);
 						const auto added = gid.load(std::memory_order_relaxed) - before;
 						zzz_groups.fetch_add(added, std::memory_order_relaxed);
 						dagger_groups.fetch_add(added, std::memory_order_relaxed);
@@ -1442,18 +1506,18 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 					if (!tr_opp.empty() && ((s_dead && !o_dead) || env_opp.app() >= 0.85)) {
 						const auto before = gid.load(std::memory_order_relaxed);
 						const float term_o = compute_adv_terminal(o_dead, s_dead, env_opp.pieces(), env_opp.net(), env_self.net());
-						flush_adv_episode(writer, gid, tr_opp, term_o, 0.0f, 6.5f, 0);
+						flush_adv_episode(writer, gid, tr_opp, term_o, 0.0f, 6.5f, 0, nullptr, o_dead, false);
 						zzz_groups.fetch_add(gid.load(std::memory_order_relaxed) - before, std::memory_order_relaxed);
 					}
 					// 3) 保留己方胜局或高质量 7 层 PW-HBTS 轨迹，避免弱局污染同时引入搜索信号
 					const bool self_elite = (!s_dead && o_dead)
 						|| (env_self.pieces() >= 110 && env_self.app() >= 0.82 && env_self.apl() >= 1.32);
 					if (self_elite && !tr_self.empty()) {
-						flush_adv_episode(writer, gid, tr_self, term_s, 0.55f, 6.5f, 0);
+						flush_adv_episode(writer, gid, tr_self, term_s, 0.55f, 6.5f, 0, nullptr, s_dead, false);
 					}
 				}
 				else {
-					flush_adv_episode(writer, gid, tr_self, term_s, 0.55f, 6.5f, 0);
+					flush_adv_episode(writer, gid, tr_self, term_s, 0.55f, 6.5f, 0, nullptr, s_dead, false);
 				}
 			}
 		}));
@@ -1476,6 +1540,7 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 		std::size_t pcs = 0, opp_pcs = 0, atk = 0, sent = 0, opp_atk = 0;
 		std::size_t s1 = 0, s2 = 0, s3 = 0, t4 = 0, t0 = 0, t1 = 0, t2 = 0, t3 = 0, wt = 0, wi = 0, ctslot = 0, pc = 0, combo = 0, burst = 0;
 		double app = 0, opp_app = 0, apl = 0, opp_apl = 0, apbc = 0, b2b = 0, cancel = 0, holes = 0, self_holes = 0, opp_holes = 0, sd_rate = 0;
+		double clear_dist = 0, opp_clear_dist = 0, clear_gap = 0, opp_clear_gap = 0;
 		int mh = 0;
 		int outcome = 0; // +1 win, -1 loss, 0 draw
 	};
@@ -1518,7 +1583,10 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 					static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), nullptr);
 
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
-				double sum_step_holes = 0.0, sum_step_self_holes = 0.0, sum_step_opp_holes = 0.0;
+				double sum_step_holes = 0.0, sum_step_self_holes = 0.0, sum_step_opp_holes = 0.0, sum_step_cd = 0.0, sum_step_opp_cd = 0.0;
+				std::vector<std::uint8_t> self_clrs, opp_clrs;
+				self_clrs.reserve(static_cast<std::size_t>(o.pieces));
+				opp_clrs.reserve(static_cast<std::size_t>(o.pieces));
 				int step_cnt = 0, opp_step_cnt = 0, sd_moves = 0;
 				LiveColorBoard lcb{};
 				for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
@@ -1528,39 +1596,61 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 						TetrisMap pre_m;
 						pw::TetrisEnv::Action act{};
 						if (g == 0 && live) pre_m = env_self.board_map();
+						const auto pre_sl = env_self.lines();
 						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh, false, &act);
+						self_clrs.push_back(env_self.lines() > pre_sl ? 1U : 0U);
 						if (g == 0 && live) lcb.apply_action(act, pre_m, env_self.board_map(), env_self.last_rise());
 						if (act.land.step > 0 && !(act.land.type == Piece::T && act.land.lastRotate && act.land.spin)) ++sd_moves;
 						sum_step_holes += static_cast<double>(env_self.holes());
 						sum_step_self_holes += static_cast<double>(env_self.self_holes());
+						sum_step_cd += static_cast<double>(env_self.clear_dist());
 						++step_cnt;
 						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
 						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name, &lcb);
 						if (env_self.is_terminal() || env_opp.is_terminal()) break;
+						const auto pre_ol = env_opp.lines();
 						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 1, o.can180, nullptr, zzz_err);
+						opp_clrs.push_back(env_opp.lines() > pre_ol ? 1U : 0U);
 						sum_step_opp_holes += static_cast<double>(env_opp.holes());
+						sum_step_opp_cd += static_cast<double>(env_opp.clear_dist());
 						++opp_step_cnt;
 						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
 					}
 					else {
+						const auto pre_ol = env_opp.lines();
 						const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 0, o.can180, nullptr, zzz_err);
+						opp_clrs.push_back(env_opp.lines() > pre_ol ? 1U : 0U);
 						sum_step_opp_holes += static_cast<double>(env_opp.holes());
+						sum_step_opp_cd += static_cast<double>(env_opp.clear_dist());
 						++opp_step_cnt;
 						if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
 						if (env_self.is_terminal() || env_opp.is_terminal()) break;
 						TetrisMap pre_m;
 						pw::TetrisEnv::Action act{};
 						if (g == 0 && live) pre_m = env_self.board_map();
+						const auto pre_sl = env_self.lines();
 						const int s1 = hbts_arena_step(tree, env_self, b_self, q_self, bgt, o.eval_ms, sseed, false, nullptr, total_sims, &inh, false, &act);
+						self_clrs.push_back(env_self.lines() > pre_sl ? 1U : 0U);
 						if (g == 0 && live) lcb.apply_action(act, pre_m, env_self.board_map(), env_self.last_rise());
 						if (act.land.step > 0 && !(act.land.type == Piece::T && act.land.lastRotate && act.land.spin)) ++sd_moves;
 						sum_step_holes += static_cast<double>(env_self.holes());
 						sum_step_self_holes += static_cast<double>(env_self.self_holes());
+						sum_step_cd += static_cast<double>(env_self.clear_dist());
 						++step_cnt;
 						if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
 						if (g == 0) emit_live_1v1(live, live_mtx, g, env_self, env_opp, inh, opp_name, &lcb);
 					}
 				}
+				auto avg_realized_gap = [](const std::vector<std::uint8_t>& clrs) noexcept -> double {
+					int next_clr = -1;
+					double sum = 0.0;
+					int cnt = 0;
+					for (int i = static_cast<int>(clrs.size()) - 1; i >= 0; --i) {
+						if (next_clr > i) { sum += double(next_clr - i); ++cnt; }
+						if (clrs[static_cast<std::size_t>(i)]) next_clr = i;
+					}
+					return (cnt > 0) ? (sum / double(cnt)) : 0.0;
+				};
 				MatchRes mr{};
 				mr.pcs = env_self.pieces(); mr.opp_pcs = env_opp.pieces();
 				mr.atk = env_self.total_attack(); mr.sent = env_self.total_sent(); mr.opp_atk = env_opp.total_attack();
@@ -1575,6 +1665,10 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 				mr.self_holes = (step_cnt > 0) ? (sum_step_self_holes / static_cast<double>(step_cnt)) : static_cast<double>(env_self.self_holes());
 				mr.opp_holes = (opp_step_cnt > 0) ? (sum_step_opp_holes / static_cast<double>(opp_step_cnt)) : static_cast<double>(env_opp.holes());
 				mr.sd_rate = (step_cnt > 0) ? (static_cast<double>(sd_moves) / static_cast<double>(step_cnt)) : 0.0;
+				mr.clear_dist = (step_cnt > 0) ? (sum_step_cd / static_cast<double>(step_cnt)) : static_cast<double>(env_self.clear_dist());
+				mr.opp_clear_dist = (opp_step_cnt > 0) ? (sum_step_opp_cd / static_cast<double>(opp_step_cnt)) : static_cast<double>(env_opp.clear_dist());
+				mr.clear_gap = avg_realized_gap(self_clrs);
+				mr.opp_clear_gap = avg_realized_gap(opp_clrs);
 				mr.mh = env_self.max_height();
 				if (!env_self.is_terminal() && env_opp.is_terminal()) mr.outcome = 1;
 				else if (env_self.is_terminal() && !env_opp.is_terminal()) mr.outcome = -1;
@@ -1590,6 +1684,7 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	pcs_list.reserve(static_cast<std::size_t>(n_games));
 	double sum_pcs = 0, sum_app = 0, sum_oapp = 0, sum_apl = 0, sum_oapl = 0, sum_apbc = 0, sum_b2b = 0;
 	double sum_t2_100 = 0, sum_t3_100 = 0, sum_t4 = 0, sum_can = 0, sum_holes = 0, sum_self_holes = 0, sum_opp_holes = 0, sum_sd_rate = 0, sum_mh = 0;
+	double sum_cd = 0, sum_ocd = 0, sum_cgap = 0, sum_ogap = 0;
 	double sum_s1 = 0, sum_s2 = 0, sum_s3 = 0, sum_t0 = 0, sum_t1 = 0, sum_t2r = 0, sum_t3r = 0, sum_wt = 0, sum_wi = 0, sum_cts = 0, sum_pc = 0, sum_cmb = 0, sum_burst = 0;
 	for (int g = 0; g < n_games; ++g) {
 		const auto& r = res[static_cast<std::size_t>(g)];
@@ -1604,13 +1699,14 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 		sum_t3_100 += r.pcs ? 100.0 * double(r.t3) / double(r.pcs) : 0.0;
 		sum_t4 += double(r.t4); sum_can += r.cancel; sum_holes += double(r.holes);
 		sum_self_holes += r.self_holes; sum_opp_holes += r.opp_holes; sum_sd_rate += r.sd_rate; sum_mh += double(r.mh);
+		sum_cd += r.clear_dist; sum_ocd += r.opp_clear_dist; sum_cgap += r.clear_gap; sum_ogap += r.opp_clear_gap;
 		sum_s1 += double(r.s1); sum_s2 += double(r.s2); sum_s3 += double(r.s3);
 		sum_t0 += double(r.t0); sum_t1 += double(r.t1); sum_t2r += double(r.t2); sum_t3r += double(r.t3);
 		sum_wt += double(r.wt); sum_wi += double(r.wi); sum_cts += double(r.ctslot);
 		sum_pc += double(r.pc); sum_cmb += double(r.combo); sum_burst += double(r.burst);
-		utils::console("ZZZ_GAME g={} res={} pcs={} app={:.3f}/opp={:.3f} apl={:.2f}/opp={:.2f} b2b={:.1f} t2={} t3={} t4={} s1={} cancel={:.2f} holes={:.2f}(self={:.2f}/opp={:.2f}) sd={:.1f}%\n",
+		utils::console("ZZZ_GAME g={} res={} pcs={} app={:.3f}/opp={:.3f} apl={:.2f}/opp={:.2f} b2b={:.1f} t2={} t3={} t4={} s1={} cancel={:.2f} holes={:.2f}(self={:.2f}/opp={:.2f}) cd={:.2f}(opp={:.2f}) gap={:.2f}(opp={:.2f}) sd={:.1f}%\n",
 			g, r.outcome > 0 ? "W" : (r.outcome < 0 ? "L" : "D"), r.pcs, r.app, r.opp_app, r.apl, r.opp_apl,
-			r.b2b, r.t2, r.t3, r.t4, r.s1, r.cancel, r.holes, r.self_holes, r.opp_holes, r.sd_rate * 100.0);
+			r.b2b, r.t2, r.t3, r.t4, r.s1, r.cancel, r.holes, r.self_holes, r.opp_holes, r.clear_dist, r.opp_clear_dist, r.clear_gap, r.opp_clear_gap, r.sd_rate * 100.0);
 	}
 	std::sort(pcs_list.begin(), pcs_list.end());
 	const double p25_pcs = static_cast<double>(pcs_list[pcs_list.size() / 4]);
@@ -1621,11 +1717,12 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	// ZZZ L8 绝对基准标尺锚定为 1500.0 Elo（对齐 Stage 3 PFSP 名人堂联赛规格）
 	const double elo_est = 1500.0 + 400.0 * std::log10(wr_clamped / (1.0 - wr_clamped));
 	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-	utils::console("ZZZ_EVAL_SUMMARY games={} wins={} losses={} draws={} wr={:.4f} surv_pcs={:.1f} p25_pcs={:.1f} med_pcs={:.1f} app={:.4f} opp_app={:.4f} apl={:.3f} opp_apl={:.3f} apbc={:.3f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} t4={:.2f} combo={:.2f} pc={:.2f} burst={:.2f} cancel={:.3f} holes={:.2f} self_holes={:.2f} opp_holes={:.2f} sd_rate={:.3f} mh={:.2f} s1={:.2f} s2={:.2f} s3={:.2f} t0={:.2f} t1={:.2f} t2={:.2f} t3={:.2f} wt={:.2f} wi={:.2f} ctslot={:.2f} elo_est={:.1f} zzz_err={} time={:.2f}s sims/s={:.0f}\n",
+	utils::console("ZZZ_EVAL_SUMMARY games={} wins={} losses={} draws={} wr={:.4f} surv_pcs={:.1f} p25_pcs={:.1f} med_pcs={:.1f} app={:.4f} opp_app={:.4f} apl={:.3f} opp_apl={:.3f} apbc={:.3f} b2b={:.2f} t2_100={:.2f} t3_100={:.2f} t4={:.2f} combo={:.2f} pc={:.2f} burst={:.2f} cancel={:.3f} holes={:.2f} self_holes={:.2f} opp_holes={:.2f} clear_dist={:.2f} opp_clear_dist={:.2f} clear_gap={:.2f} opp_clear_gap={:.2f} sd_rate={:.3f} mh={:.2f} s1={:.2f} s2={:.2f} s3={:.2f} t0={:.2f} t1={:.2f} t2={:.2f} t3={:.2f} wt={:.2f} wi={:.2f} ctslot={:.2f} elo_est={:.1f} zzz_err={} time={:.2f}s sims/s={:.0f}\n",
 		n_games, wins, losses, draws, wr, sum_pcs / n, p25_pcs, med_pcs,
 		sum_app / n, sum_oapp / n, sum_apl / n, sum_oapl / n, sum_apbc / n, sum_b2b / n,
 		sum_t2_100 / n, sum_t3_100 / n, sum_t4 / n, sum_cmb / n, sum_pc / n, sum_burst / n,
-		sum_can / n, sum_holes / n, sum_self_holes / n, sum_opp_holes / n, sum_sd_rate / n, sum_mh / n,
+		sum_can / n, sum_holes / n, sum_self_holes / n, sum_opp_holes / n,
+		sum_cd / n, sum_ocd / n, sum_cgap / n, sum_ogap / n, sum_sd_rate / n, sum_mh / n,
 		sum_s1 / n, sum_s2 / n, sum_s3 / n, sum_t0 / n, sum_t1 / n, sum_t2r / n, sum_t3r / n,
 		sum_wt / n, sum_wi / n, sum_cts / n, elo_est, zzz_err.load(), sec,
 		sec > 0 ? double(total_sims.load()) / sec : 0.0);
@@ -1694,10 +1791,10 @@ int run_sp_gen(const Options& o, const NNUEEngine* nn, const NNUEEngine* opp_nn)
 				else draws.fetch_add(1, std::memory_order_relaxed);
 				sum_pcs.fetch_add(p1.pieces() + (hetero ? 0 : p2.pieces()), std::memory_order_relaxed);
 
-				flush_adv_episode(writer, gid, tr1, compute_adv_terminal(d1, d2, p1.pieces(), p1.net(), p2.net(), true), 0.65f, 9.5f);
+				flush_adv_episode(writer, gid, tr1, compute_adv_terminal(d1, d2, p1.pieces(), p1.net(), p2.net(), true), 0.65f, 9.5f, 0, nullptr, d1, true);
 				// 同构互搏双方全入池；异构名人堂/踢馆战中，仅在对手获胜时吸收其克制策略！
 				if (!hetero || (d1 && !d2)) {
-					flush_adv_episode(writer, gid, tr2, compute_adv_terminal(d2, d1, p2.pieces(), p2.net(), p1.net(), true), 0.65f, 9.5f);
+					flush_adv_episode(writer, gid, tr2, compute_adv_terminal(d2, d1, p2.pieces(), p2.net(), p1.net(), true), 0.65f, 9.5f, 0, nullptr, d2, true);
 				}
 			}
 		}));
