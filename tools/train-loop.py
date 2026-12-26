@@ -142,7 +142,7 @@ def load_evo_state(run_dir: Path, zzz_level: int) -> dict:
     p = run_dir / "evolution_state.json"
     default = {
         "arena_mode": "zzz",
-        "stage": "STAGE1_SURVIVAL",
+        "stage": "STAGE2_BEAT_ZZZ",
         "zzz_level": zzz_level,
         "boss_streak": 0,
         "anchor_fail_streak": 0,
@@ -172,46 +172,15 @@ def load_evo_state(run_dir: Path, zzz_level: int) -> dict:
     return default
 
 
-def zzz_survival_score(m: dict, stage: str) -> float:
-    """
-    Low-variance composite score aligned with user's philosophy:
-      - Stage 1 (Survival Endurance): heavily prioritizes smooth avg/p25 pieces survived + cancel/APL/APP,
-        eliminating noisy 0/1 win-rate variance while still rewarding every win!
-      - Stage 2 (Beat ZZZ): emphasizes stable Win Rate vs ZZZ + APL/APP + survival consistency.
-    """
-    surv = m.get("surv_pcs", 0.0)
-    p25 = m.get("p25_pcs", 0.0)
-    wr = m.get("wr", 0.0)
-    app = m.get("app", 0.0)
-    apl = m.get("apl", 0.0)
-    cancel = m.get("cancel", 0.0)
-    b2b = m.get("b2b_pct", 0.0)
-    holes = m.get("holes", 0.0)
-    cd = m.get("clear_dist", 0.0)
-    cd_pen = 60.0 * max(0.0, cd - 1.22) if cd > 0.0 else 0.0
-    if stage == "STAGE1_SURVIVAL":
-        return (
-            480.0 * wr
-            + 0.50 * min(surv, 250.0)
-            + 0.30 * min(p25, 190.0)
-            + 120.0 * min(app, 1.35)
-            + 65.0 * min(apl, 1.85)
-            + 40.0 * min(cancel, 0.50)
-            + 0.35 * min(b2b, 75.0)
-            - 15.0 * max(0.0, holes - 2.8)
-            - cd_pen
-        )
-    return (
-        520.0 * wr
-        + 0.45 * min(surv, 260.0)
-        + 0.28 * min(p25, 200.0)
-        + 110.0 * min(app, 1.35)
-        + 60.0 * min(apl, 1.85)
-        + 40.0 * min(cancel, 0.50)
-        + 0.35 * min(b2b, 75.0)
-        - 14.0 * max(0.0, holes - 2.8)
-        - 0.85 * cd_pen
-    )
+def zzz_survival_score(m: dict, stage: str = "STAGE2_BEAT_ZZZ") -> float:
+    """Win-Rate-First composite score: Win Rate strictly dominates; aux metrics break exact WR ties only."""
+    wr = float(m.get("wr", 0.0) or 0.0)
+    surv = float(m.get("surv_pcs", 0.0) or 0.0)
+    app = float(m.get("app", 0.0) or 0.0)
+    opp_app = float(m.get("opp_app", 1.15) or 1.15)
+    holes = float(m.get("holes", 4.5) or 4.5)
+    tiebreak = 0.12 * min(surv, 300.0) + 20.0 * app - 1.5 * max(0.0, holes - 2.5)
+    return round(10000.0 * wr + tiebreak, 2)
 
 
 def zzz_gate_check(m: dict, stage: str) -> tuple[bool, list]:
@@ -296,7 +265,7 @@ def main():
     cpu_lock = threading.Lock()
     eval_waiting = threading.Event()
     stagnant_rounds = [0]
-    best_nn_score = [-1e18]
+    best_nn_key = [(-1.0, -1e18)]
     stop_all = threading.Event()
     shard_lock = threading.Lock()
 
@@ -670,51 +639,50 @@ def main():
                             sc = zzz_survival_score(metrics, stage)
                             ok, rows = zzz_gate_check(metrics, stage)
 
-                            # 40-game symmetric recheck to crush 20-game variance before promoting/unlocking/stage-up
+                            # Fair 40-game symmetric verification for BOTH Baseline and any WR-tying/beating contender
                             recheck_note = ""
-                            if not is_baseline:
-                                with state_lock:
-                                    sim_evo = json.loads(json.dumps(evo))
-                                sim_dec = check_champion_promotion(sim_evo, metrics, sc, stage, r, is_baseline=False)
-                                wr_jump = metrics["wr"] >= float(evo.get("best_wr_zzz", 0.0)) + 0.05
-                                if sim_dec["promote"] or sim_dec["newly_unlocked"] or ok or (wr_jump and not sim_dec["regressed"]):
-                                    print(f"  [Recheck] R{r} triggered 40g verification ({sim_dec['reason']}, ok={ok}) -> running independent seed=19000...", flush=True)
-                                    recheck_cmd = list(eval_cmd)
-                                    try:
-                                        lo_i = recheck_cmd.index("--live-out")
-                                        del recheck_cmd[lo_i:lo_i + 2]
-                                    except ValueError:
-                                        pass
-                                    try:
-                                        sd_i = recheck_cmd.index("--seed")
-                                        recheck_cmd[sd_i + 1] = 19000
-                                    except ValueError:
-                                        recheck_cmd += ["--seed", 19000]
-                                    out_zzz2 = run_managed(recheck_cmd, low_priority=False)
-                                    zzz_m2 = parse_zzz_eval(out_zzz2)
-                                    merged = {}
-                                    sum_keys = {"games", "wins", "losses", "draws", "zzz_err"}
-                                    for k in set(zzz_m.keys()) | set(zzz_m2.keys()):
-                                        if k in sum_keys:
-                                            merged[k] = zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0)
-                                        else:
-                                            merged[k] = 0.5 * (zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0))
-                                    g_tot = max(1.0, merged.get("games", 40.0))
-                                    wr_m = (merged.get("wins", 0.0) + 0.5 * merged.get("draws", 0.0)) / g_tot
-                                    wr_cl = max(0.02, min(0.98, wr_m))
-                                    merged["wr"] = wr_m
-                                    merged["wr_pct"] = wr_m * 100.0
-                                    merged["elo_est"] = round(1500.0 + 400.0 * math.log10(wr_cl / (1.0 - wr_cl)), 1)
-                                    merged["elo"] = merged["elo_est"]
-                                    merged["survival"] = min(1.0, merged.get("surv_pcs", 0.0) / 150.0)
-                                    if "b2b" in merged:
-                                        merged["b2b_pct"] = merged["b2b"]
-                                    if "t4" in merged:
-                                        merged["tetris"] = merged["t4"]
-                                    recheck_note = f" [40g: {zzz_m['wr_pct']:.0f}%+{zzz_m2['wr_pct']:.0f}%={merged['wr_pct']:.1f}%]"
-                                    metrics = merged
-                                    sc = zzz_survival_score(metrics, stage)
-                                    ok, rows = zzz_gate_check(metrics, stage)
+                            with state_lock:
+                                champ_wr_cur = float(evo.get("best_wr_zzz", 0.0) or 0.0)
+                            do_recheck = is_baseline or ok or (metrics["wr"] >= champ_wr_cur - 1e-6)
+                            if do_recheck:
+                                re_why = "baseline_40g" if is_baseline else f"wr={metrics['wr_pct']:.1f}%>=champ={champ_wr_cur*100:.1f}%"
+                                print(f"  [Recheck] R{r} triggered 40g verification ({re_why}, ok={ok}) -> running independent seed=19000...", flush=True)
+                                recheck_cmd = list(eval_cmd)
+                                try:
+                                    lo_i = recheck_cmd.index("--live-out")
+                                    del recheck_cmd[lo_i:lo_i + 2]
+                                except ValueError:
+                                    pass
+                                try:
+                                    sd_i = recheck_cmd.index("--seed")
+                                    recheck_cmd[sd_i + 1] = 19000
+                                except ValueError:
+                                    recheck_cmd += ["--seed", 19000]
+                                out_zzz2 = run_managed(recheck_cmd, low_priority=False)
+                                zzz_m2 = parse_zzz_eval(out_zzz2)
+                                merged = {}
+                                sum_keys = {"games", "wins", "losses", "draws", "zzz_err"}
+                                for k in set(zzz_m.keys()) | set(zzz_m2.keys()):
+                                    if k in sum_keys:
+                                        merged[k] = zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0)
+                                    else:
+                                        merged[k] = 0.5 * (zzz_m.get(k, 0.0) + zzz_m2.get(k, 0.0))
+                                g_tot = max(1.0, merged.get("games", 40.0))
+                                wr_m = (merged.get("wins", 0.0) + 0.5 * merged.get("draws", 0.0)) / g_tot
+                                wr_cl = max(0.02, min(0.98, wr_m))
+                                merged["wr"] = wr_m
+                                merged["wr_pct"] = wr_m * 100.0
+                                merged["elo_est"] = round(1500.0 + 400.0 * math.log10(wr_cl / (1.0 - wr_cl)), 1)
+                                merged["elo"] = merged["elo_est"]
+                                merged["survival"] = min(1.0, merged.get("surv_pcs", 0.0) / 150.0)
+                                if "b2b" in merged:
+                                    merged["b2b_pct"] = merged["b2b"]
+                                if "t4" in merged:
+                                    merged["tetris"] = merged["t4"]
+                                recheck_note = f" [40g: {zzz_m['wr_pct']:.0f}%+{zzz_m2['wr_pct']:.0f}%={merged['wr_pct']:.1f}%]"
+                                metrics = merged
+                                sc = zzz_survival_score(metrics, stage)
+                                ok, rows = zzz_gate_check(metrics, stage)
                     finally:
                         eval_waiting.clear()
                         write_status(run_dir, "gen", r, f"[{stage}] R{r} 评估完成，继续采样训练 || CPU ≤ {cpu_pct:.0f}%")
@@ -735,10 +703,11 @@ def main():
                     )
 
                     with state_lock:
-                        # Track best NNUE checkpoint separately so missing champ.pt never deadlocks training into infinite fresh init!
+                        # Track best NNUE checkpoint strictly by (WR, tiebreak_score)
                         if not is_baseline and cand_path is not None and cand_path.with_suffix(".pt").exists():
-                            if sc > best_nn_score[0] and metrics.get("app", 0.0) >= 0.90:
-                                best_nn_score[0] = sc
+                            cand_key = (float(metrics.get("wr", 0.0)), float(sc))
+                            if cand_key > best_nn_key[0]:
+                                best_nn_key[0] = cand_key
                                 try:
                                     shutil.copyfile(cand_path.with_suffix(".pt"), best_nn_pt)
                                 except Exception:
@@ -900,13 +869,13 @@ def main():
                 gen_no = evo["generation"]
                 locked_cnt = len(evo.get("locked_gates") or [])
                 resume_pt = champ_pt if champ_pt.exists() else (best_nn_pt if best_nn_pt.exists() else None)
-                fresh_lim = 10 if champ_pt.exists() else 6
+                fresh_lim = 14 if champ_pt.exists() else 10
             if (resume_pt is None) or stag >= fresh_lim:
                 escape_mode, lr_str, tag_cn = "fresh", "2.6e-3", "Fresh重铸"
                 with state_lock:
                     if stag >= fresh_lim:
                         stagnant_rounds[0] = 0
-            elif stag in (3, 6):
+            elif stag in (6, 10):
                 escape_mode, lr_str, tag_cn = "perturb", "1.8e-3", "Perturb跳出"
             else:
                 escape_mode = "none"
@@ -934,11 +903,13 @@ def main():
                     "--lr", lr_str,
                     "--escape-mode", escape_mode,
                 ]
-                # Resume from verified Champion if available, otherwise best evaluated NNUE checkpoint
+                # Resume from verified Champion if available, otherwise best WR NNUE checkpoint
+                # Never anchor to a Champion whose WR is still below the 0-NNUE baseline!
                 if escape_mode != "fresh" and resume_pt is not None and r > 1:
                     train_cmd += ["--resume", resume_pt]
-                    if escape_mode == "none" and champ_pt.exists() and locked_cnt >= 4:
-                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.012"]
+                    if (escape_mode == "none" and champ_pt.exists()
+                            and float(evo.get("best_wr_zzz", 0.0)) >= float(evo.get("baseline_wr_zzz", 0.0))):
+                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.010"]
                 for attempt in range(1, 4):
                     try:
                         run_managed(train_cmd, log)

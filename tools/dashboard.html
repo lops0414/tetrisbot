@@ -494,8 +494,8 @@ tbody tr:hover { background: var(--bg-muted); }
       </div>
       <div class="tabs-shell">
         <div class="tabs scroll-fade" id="chartTabs" data-fade="none">
-          <button class="tab active" data-key="surv_pcs">Surv Pcs</button>
-          <button class="tab" data-key="wr_pct">Win% ZZZ</button>
+          <button class="tab" data-key="surv_pcs">Surv Pcs</button>
+          <button class="tab active" data-key="wr_pct">Win% ZZZ</button>
           <button class="tab" data-key="elo">Elo</button>
           <button class="tab" data-key="app">APP</button>
           <button class="tab" data-key="apl">APL</button>
@@ -578,26 +578,27 @@ tbody tr:hover { background: var(--bg-muted); }
   ];
   const ZZZ_GATE_GROUPS = [
     {
-      id: 'survival',
-      title: '阶段 1 · 抗压生存 (Survival)',
+      id: 'boss',
+      title: '核心目标 · 胜率为主 (击败 ZZZ TOJ v0.8)',
       items: [
-        ['surv_pcs', 'Avg Surv Pcs', '>=', 1, 185],
-        ['p25_pcs', 'P25 Surv Pcs', '>=', 1, 115],
-        ['cancel', 'Cancel Rate', '>=', 2, 0.30],
-        ['holes', 'Avg Holes', '<=', 2, 3.8],
-        ['clear_dist', 'Clear Dist (Pcs)', '<=', 2, 1.30],
+        ['wr_pct', 'Win Rate %', '>=', 1, 60.0],
+        ['elo', 'Estimated Elo', '>=', 0, 1570],
       ],
     },
     {
-      id: 'boss',
-      title: '阶段 2 · 击败 ZZZ TOJ v0.8 (L8)',
+      id: 'telemetry',
+      title: '参考指标 · Telemetry (随胜率拉升，不阻断晋升)',
       items: [
-        ['wr_pct', 'Win Rate %', '>=', 1, 60.0],
+        ['surv_pcs', 'Avg Surv Pcs', '>=', 1, 185],
+        ['p25_pcs', 'P25 Surv Pcs', '>=', 1, 115],
         ['app', 'APP vs ZZZ', '>=', 3, 0.95],
         ['apl', 'APL Efficiency', '>=', 2, 1.35],
         ['b2b_pct', 'B2B %', '>=', 1, 55.0],
         ['t2_100', 'T2 / 100', '>=', 2, 5.5],
         ['t3_100', 'T3 / 100', '>=', 2, 1.0],
+        ['cancel', 'Cancel Rate', '>=', 2, 0.30],
+        ['holes', 'Avg Holes', '<=', 2, 3.8],
+        ['clear_dist', 'Clear Dist (Pcs)', '<=', 2, 1.30],
       ],
     },
     {
@@ -617,7 +618,7 @@ tbody tr:hover { background: var(--bg-muted); }
 
   const $ = id => document.getElementById(id);
   let state = null;
-  let chartKey = 'surv_pcs';
+  let chartKey = 'wr_pct';
   let lastChartSig = '';
 
   // Theme Toggle
@@ -984,7 +985,8 @@ tbody tr:hover { background: var(--bg-muted); }
       const zGroups = (stageStr === 'STAGE3_ALPHAZERO') ? ZZZ_GATE_GROUPS : ZZZ_GATE_GROUPS.slice(0, 2);
       const totalZ = zGroups.reduce((n, g) => n + g.items.length, 0);
       const lockedSet = new Set(s.locked_gates || []);
-      let subTxt = `Champ R${s.champ_round ?? '-'} · Locked ${lockedSet.size}/${totalZ}`;
+      const champWrVal = m.wr_pct !== undefined ? m.wr_pct : (m.wr !== undefined ? m.wr * 100 : undefined);
+      let subTxt = `Champ R${s.champ_round ?? '-'} · WR ${fmt(champWrVal, 1)}%`;
       if (s.latest_round && s.latest_round !== s.champ_round) {
         subTxt += s.latest_promoted
           ? ` · Last R${s.latest_round} ★`

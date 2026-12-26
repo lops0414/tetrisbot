@@ -344,6 +344,7 @@ def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, ma
     val_tgt = np.zeros((G, max_k), dtype=np.float32)
     pol_tgt = np.zeros((G, max_k), dtype=np.float32)
     mask = np.zeros((G, max_k), dtype=np.bool_)
+    has_pol = np.zeros((G,), dtype=np.bool_)
 
     merged_twins = 0
     for gi, (arr, s, e) in enumerate(chunks):
@@ -385,14 +386,17 @@ def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, ma
             else:
                 val_tgt[gi, j] = v_max[j]
         ps = float(p_arr.sum())
-        pol_tgt[gi, :L] = (p_arr / ps) if ps > 1e-9 else (1.0 / L)
+        if ps > 1e-6:
+            pol_tgt[gi, :L] = p_arr / ps
+            has_pol[gi] = True
         mask[gi, :L] = True
     if merged_twins > 0:
         print(f"[Data] Defensive dedup merged {merged_twins:,} duplicate candidate row(s)", flush=True)
+    print(f"[Data] Policy-labeled (winning/expert) groups: {int(has_pol.sum()):,}/{G:,} ({100.0*has_pol.mean():.1f}%)", flush=True)
 
     return {k: torch.from_numpy(v).to(device) for k, v in dict(
         rows=rows, cur=cur, hold=hold, next_q=next_q, b2b=b2b, combo=combo,
-        pending=pending, max_h=max_h, meta=meta, val_tgt=val_tgt, pol_tgt=pol_tgt, mask=mask
+        pending=pending, max_h=max_h, meta=meta, val_tgt=val_tgt, pol_tgt=pol_tgt, mask=mask, has_pol=has_pol
     ).items()}
 
 
@@ -554,7 +558,7 @@ def main():
         pend = ds["pending"][idx].long()
         mh = ds["max_h"][idx].long()
         meta = ds["meta"][idx].long()
-        vtgt, ptgt, msk = ds["val_tgt"][idx], ds["pol_tgt"][idx], ds["mask"][idx]
+        vtgt, ptgt, msk, hp = ds["val_tgt"][idx], ds["pol_tgt"][idx], ds["mask"][idx], ds["has_pol"][idx]
 
         if augment:
             flip = torch.rand(B, device=device) < 0.5
@@ -590,18 +594,22 @@ def main():
             lp = F.log_softmax(pl, dim=-1)
             cnt = msk.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
             sm = ptgt * 0.98 + (0.02 / cnt) * msk.float()
-            loss_p = -(sm * lp).sum(dim=-1).mean()
+            hp_f = hp.float()
+            hp_den = hp_f.sum().clamp_min(1.0)
+            lp_grp = -(sm * lp).sum(dim=-1)
+            loss_p = (lp_grp * hp_f).sum() / hp_den if bool(hp.any()) else torch.zeros((), device=device, dtype=lp.dtype)
 
-            # Pointwise value loss + Within-Group Relative Value Loss (sharpens sibling comparison!)
+            # Pointwise value loss + Within-Group Relative Value Loss on ALL groups (balanced win +1 / loss -1!)
             loss_v_abs = F.smooth_l1_loss(vp[msk], vtgt[msk])
             mf = msk.float()
             vp_mean = (vp * mf).sum(dim=-1, keepdim=True) / cnt
             vt_mean = (vtgt * mf).sum(dim=-1, keepdim=True) / cnt
             loss_v_rel = F.smooth_l1_loss((vp - vp_mean)[msk], (vtgt - vt_mean)[msk])
 
-            # Soft value-to-policy consistency: encourages value head ordering to agree with top MCTS moves
+            # Soft value-to-policy consistency ONLY on winning/expert policy groups
             vp_logp = F.log_softmax((vp / 0.5).masked_fill(~msk, -1e4), dim=-1)
-            loss_v_rank = -(sm * vp_logp).sum(dim=-1).mean()
+            lvr_grp = -(sm * vp_logp).sum(dim=-1)
+            loss_v_rank = (lvr_grp * hp_f).sum() / hp_den if bool(hp.any()) else torch.zeros((), device=device, dtype=vp.dtype)
 
             loss_v = 0.85 * loss_v_abs + 0.45 * loss_v_rel
             loss = loss_p + 0.80 * loss_v + 0.015 * loss_v_rank
@@ -615,9 +623,13 @@ def main():
             with torch.no_grad():
                 tgt_top1 = ptgt.argmax(dim=-1)
                 pred_top1 = pl.argmax(dim=-1)
-                acc1 = (pred_top1 == tgt_top1).float().mean()
                 top3 = pl.topk(min(3, K), dim=-1).indices
-                acc3 = (top3 == tgt_top1.unsqueeze(-1)).any(dim=-1).float().mean()
+                if bool(hp.any()):
+                    acc1 = (pred_top1[hp] == tgt_top1[hp]).float().mean()
+                    acc3 = (top3[hp] == tgt_top1[hp].unsqueeze(-1)).any(dim=-1).float().mean()
+                else:
+                    acc1 = torch.zeros((), device=device)
+                    acc3 = torch.zeros((), device=device)
                 v_top1 = vp.masked_fill(~msk, -1e4).argmax(dim=-1)
                 vacc1 = (v_top1 == vtgt.masked_fill(~msk, -1e4).argmax(dim=-1)).float().mean()
         return loss, loss_p, loss_v, acc1, acc3, vacc1
@@ -627,6 +639,7 @@ def main():
         net.eval()
         vl_s = vp_s = vv_s = a1_s = a3_s = va1_s = 0.0
         vlow_sum = vlow_cnt = vhigh_sum = vhigh_cnt = 0.0
+        vwin_sum = vwin_cnt = vloss_sum = vloss_cnt = 0.0
         vs = 0
         for i in range(0, val_n, eff_batch):
             bidx = val_idx[i : i + eff_batch]
@@ -634,7 +647,7 @@ def main():
             vl_s += float(l.item()); vp_s += float(lp.item()); vv_s += float(lv.item())
             a1_s += float(a1.item()); a3_s += float(a3.item()); va1_s += float(va1.item())
             vs += 1
-            # Height monotonicity sanity check: clean low boards (mh<=6) should score higher than danger (mh>=14)
+            # Monotonicity sanity checks: Vlow(mh<=6) > Vhigh(mh>=14) AND Vwin(vtgt>0.25) > Vloss(vtgt<-0.25)
             B_b = bidx.shape[0]
             raw_f = ds["rows"][bidx].long().reshape(B_b * K, ROWS)
             fctx = build_ctx_and_vertical(
@@ -648,18 +661,29 @@ def main():
                 vp_chk, _ = net(raw_f + row_off, fctx, qat=True)
             msk_f = ds["mask"][bidx].reshape(-1)
             mh_f = ds["max_h"][bidx].reshape(-1)
+            vt_f = ds["val_tgt"][bidx].reshape(-1)
             lo_m = msk_f & (mh_f <= 6)
             hi_m = msk_f & (mh_f >= 14)
+            win_m = msk_f & (vt_f > 0.25)
+            los_m = msk_f & (vt_f < -0.25)
             if lo_m.any():
                 vlow_sum += float(vp_chk[lo_m].float().sum().item())
                 vlow_cnt += float(lo_m.sum().item())
             if hi_m.any():
                 vhigh_sum += float(vp_chk[hi_m].float().sum().item())
                 vhigh_cnt += float(hi_m.sum().item())
+            if win_m.any():
+                vwin_sum += float(vp_chk[win_m].float().sum().item())
+                vwin_cnt += float(win_m.sum().item())
+            if los_m.any():
+                vloss_sum += float(vp_chk[los_m].float().sum().item())
+                vloss_cnt += float(los_m.sum().item())
         d = max(1, vs)
         vlow = (vlow_sum / vlow_cnt) if vlow_cnt > 0 else 0.0
         vhigh = (vhigh_sum / vhigh_cnt) if vhigh_cnt > 0 else 0.0
-        return vl_s / d, vp_s / d, vv_s / d, a1_s / d, a3_s / d, va1_s / d, vlow, vhigh
+        vwin = (vwin_sum / vwin_cnt) if vwin_cnt > 0 else 0.0
+        vlos = (vloss_sum / vloss_cnt) if vloss_cnt > 0 else 0.0
+        return vl_s / d, vp_s / d, vv_s / d, a1_s / d, a3_s / d, va1_s / d, vlow, vhigh, vwin, vlos
 
     best_val = float("inf")
     best_state = None
@@ -696,14 +720,14 @@ def main():
             ema.update(model)
             tl += float(loss.item()); tpl += float(lp.item()); tvl += float(lv.item()); ta1 += float(a1.item()); steps += 1
 
-        vlow = vhigh = 0.0
+        vlow = vhigh = vwin = vlos = 0.0
         if val_n > 0:
-            rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi = run_val(model)
-            ev, evp, evv, ea1, ea3, eva1, evlo, evhi = run_val(ema.ema)
+            rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl = run_val(model)
+            ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl = run_val(ema.ema)
             if ev <= rv:
-                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, tag, src_net = ev, evp, evv, ea1, ea3, eva1, evlo, evhi, "EMA", ema.ema
+                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, tag, src_net = ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl, "EMA", ema.ema
             else:
-                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, tag, src_net = rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, "RAW", model
+                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, tag, src_net = rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl, "RAW", model
         else:
             vloss, vpol, vval, a1, a3, va1, tag, src_net = tl / steps, tpl / steps, tvl / steps, ta1 / steps, 0.0, 0.0, "EMA", ema.ema
 
@@ -723,7 +747,7 @@ def main():
         print(
             f"Epoch {ep:2d}/{args.epochs} | Tr={tl/steps:.4f} Val={vloss:.4f}[{tag}] "
             f"(Pol={vpol:.4f} ValH={vval:.4f}) | Acc@1={a1*100:.1f}% Acc@3={a3*100:.1f}% V@1={va1*100:.1f}% "
-            f"| Vlow={vlow:+.3f} Vhigh={vhigh:+.3f} | "
+            f"| Vwin={vwin:+.3f} Vlos={vlos:+.3f} Vlow={vlow:+.3f} Vhigh={vhigh:+.3f} | "
             f"lr={cur_lr:.2e} | {bps:,.0f} b/s | {dt:.2f}s{' *' if improved else ''}",
             flush=True
         )

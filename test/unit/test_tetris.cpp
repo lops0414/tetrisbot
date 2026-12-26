@@ -984,9 +984,11 @@ void test_v7_anti_idle_and_combo_tempo() {
 	const double pen_idle4 = env.chain_tempo_penalty(4, 0, 4, 0, 6, 0, false);
 	const double pen_idle7 = env.chain_tempo_penalty(7, 0, 7, 0, 6, 0, false);
 	const double pen_atk4 = env.chain_tempo_penalty(7, 4, 0, 0, 6, 0, false);
+	const double pen_burst14 = env.chain_tempo_penalty(7, 14, 0, 0, 6, 0, false);
 	aver::verify(std::abs(pen_idle4) < 1e-9, "4-ply 干净构筑不应受到连续零攻击惩罚 (dry>=5 触发)");
 	aver::verify(pen_idle7 < -10.0, "7-ply 零攻击空摆链路必须受到强负惩罚");
-	aver::verify(std::abs(pen_atk4) < 1e-9, "7-ply 内打出 >=4 攻击的链路不应受到空摆惩罚");
+	aver::verify(std::abs(pen_atk4) < 1e-9, "7-ply 内打出 4 攻击的链路不应受到空摆惩罚");
+	aver::verify(pen_burst14 > 2.0, "7-ply 高集中爆发 (>=10 攻击) 必须获得超线性爆发激励");
 
 	// 2) dry_streak_ increments on 0-attack steps, persists across reset_search_path(), and resets to 0 on attack.
 	env.step({ TetrisNode(Piece::O, 0, 0, 0), false });

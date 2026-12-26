@@ -47,10 +47,15 @@ export [[nodiscard]] inline int compute_clear_dist_raw(const std::uint64_t cols[
 	const int lim = (std::min)(20, roof);
 	if (lim <= 0) return 3;
 	std::uint64_t blocked_rows = 0ULL;
+	std::uint64_t z1 = 0ULL, z2 = 0ULL, reach1 = 0ULL;
 	for (int x = 0; x < 10; ++x) {
 		const int hx = (std::min)(20, h[x]);
-		if (hx <= 0) continue;
 		const std::uint64_t col20 = cols[x] & 0xFFFFFULL;
+		const std::uint64_t e = (~col20) & 0xFFFFFULL;
+		z2 |= (z1 & e);
+		z1 |= e;
+		if (hx < 20) reach1 |= (0xFULL << hx);
+		if (hx <= 0) continue;
 		std::uint64_t buried = (~col20) & ((1ULL << hx) - 1ULL);
 		if (hx >= 2) {
 			const int y_ov = hx - 2;
@@ -61,7 +66,9 @@ export [[nodiscard]] inline int compute_clear_dist_raw(const std::uint64_t cols[
 		}
 		blocked_rows |= buried;
 	}
-	const std::uint64_t unblocked = ((1ULL << lim) - 1ULL) & ~blocked_rows;
+	const std::uint64_t lim_mask = (1ULL << lim) - 1ULL;
+	if (((z1 & ~z2) & reach1 & lim_mask) != 0ULL) return 1;
+	const std::uint64_t unblocked = lim_mask & ~blocked_rows;
 	const bool has_i = (cur_id == 0U || hold_id == 0U);
 	const bool has_t = (cur_id == 2U || hold_id == 2U);
 	int best = 6;
