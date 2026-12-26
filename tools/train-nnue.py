@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 NNUE_MAGIC, TDAT_MAGIC, VERSION = 0x45554E4E, 0x54414454, 2
 ROWS, ROW_MASKS, CTX_FEATS = 20, 1024, 512
-H1, H2, H3 = 256, 64, 64
+H1, H2, H3 = 128, 32, 32
 
 SAMPLE_DTYPE = np.dtype([
     ("rows", "<u2", (20,)), ("cur", "u1"), ("hold", "u1"), ("next_q", "u1", (5,)),
@@ -447,8 +447,8 @@ def main():
     ap.add_argument("--h2", type=int, default=H2, choices=[32, 64])
     ap.add_argument("--h3", type=int, default=H3, choices=[32, 64])
     ap.add_argument("--dropout", type=float, default=0.10)
-    ap.add_argument("--patience", type=int, default=6)
-    ap.add_argument("--min-epochs", type=int, default=10)
+    ap.add_argument("--patience", type=int, default=5)
+    ap.add_argument("--min-epochs", type=int, default=8)
     ap.add_argument("--escape-mode", choices=["none", "perturb", "fresh"], default="none")
     ap.add_argument("--res-freeze-epochs", type=int, default=0,
                     help="Freeze 10.5M row_res table for first N epochs so dense row_proj/ctx learn general features first")
@@ -528,7 +528,7 @@ def main():
 
     # Decoupled param groups: heavy regularization + low LR on 10.5M sparse row_res; brisk LR on dense core
     param_groups = [
-        {"params": [model.row_res], "weight_decay": 0.20, "lr": args.lr * 0.08},
+        {"params": [model.row_res], "weight_decay": 0.20, "lr": args.lr * 0.05},
         {"params": [model.row_proj, model.ctx_emb.weight, model.bias0], "weight_decay": 2e-3, "lr": args.lr},
         {"params": [p for n, p in model.named_parameters()
                     if n not in ("row_res", "row_proj", "ctx_emb.weight", "bias0")],
@@ -599,12 +599,12 @@ def main():
             lp_grp = -(sm * lp).sum(dim=-1)
             loss_p = (lp_grp * hp_f).sum() / hp_den if bool(hp.any()) else torch.zeros((), device=device, dtype=lp.dtype)
 
-            # Pointwise value loss + Within-Group Relative Value Loss on ALL groups (balanced win +1 / loss -1!)
-            loss_v_abs = F.smooth_l1_loss(vp[msk], vtgt[msk])
+            # Pointwise value loss + Within-Group Relative Value Loss on ALL groups (observable future efficiency-burst)
+            loss_v_abs = F.smooth_l1_loss(vp[msk], vtgt[msk], beta=0.5)
             mf = msk.float()
             vp_mean = (vp * mf).sum(dim=-1, keepdim=True) / cnt
             vt_mean = (vtgt * mf).sum(dim=-1, keepdim=True) / cnt
-            loss_v_rel = F.smooth_l1_loss((vp - vp_mean)[msk], (vtgt - vt_mean)[msk])
+            loss_v_rel = F.smooth_l1_loss((vp - vp_mean)[msk], (vtgt - vt_mean)[msk], beta=0.5)
 
             # Soft value-to-policy consistency ONLY on winning/expert policy groups
             vp_logp = F.log_softmax((vp / 0.5).masked_fill(~msk, -1e4), dim=-1)
@@ -612,7 +612,7 @@ def main():
             loss_v_rank = (lvr_grp * hp_f).sum() / hp_den if bool(hp.any()) else torch.zeros((), device=device, dtype=vp.dtype)
 
             loss_v = 0.85 * loss_v_abs + 0.45 * loss_v_rel
-            loss = loss_p + 0.80 * loss_v + 0.015 * loss_v_rank
+            loss = loss_p + 1.25 * loss_v + 0.015 * loss_v_rank
             if augment and anchor_params and args.anchor_lambda > 0.0:
                 anchor_pen = torch.zeros((), device=device, dtype=torch.float32)
                 for n, p in net.named_parameters():
@@ -640,6 +640,7 @@ def main():
         vl_s = vp_s = vv_s = a1_s = a3_s = va1_s = 0.0
         vlow_sum = vlow_cnt = vhigh_sum = vhigh_cnt = 0.0
         vwin_sum = vwin_cnt = vloss_sum = vloss_cnt = 0.0
+        sp_p = sp_t = sp_pp = sp_tt = sp_pt = sp_n = 0.0
         vs = 0
         for i in range(0, val_n, eff_batch):
             bidx = val_idx[i : i + eff_batch]
@@ -664,8 +665,17 @@ def main():
             vt_f = ds["val_tgt"][bidx].reshape(-1)
             lo_m = msk_f & (mh_f <= 6)
             hi_m = msk_f & (mh_f >= 14)
-            win_m = msk_f & (vt_f > 0.25)
-            los_m = msk_f & (vt_f < -0.25)
+            win_m = msk_f & (vt_f > 0.35)
+            los_m = msk_f & (vt_f < -0.35)
+            if msk_f.any():
+                pv = vp_chk[msk_f].float()
+                tv = vt_f[msk_f].float()
+                sp_p += float(pv.sum().item())
+                sp_t += float(tv.sum().item())
+                sp_pp += float((pv * pv).sum().item())
+                sp_tt += float((tv * tv).sum().item())
+                sp_pt += float((pv * tv).sum().item())
+                sp_n += float(pv.numel())
             if lo_m.any():
                 vlow_sum += float(vp_chk[lo_m].float().sum().item())
                 vlow_cnt += float(lo_m.sum().item())
@@ -683,7 +693,14 @@ def main():
         vhigh = (vhigh_sum / vhigh_cnt) if vhigh_cnt > 0 else 0.0
         vwin = (vwin_sum / vwin_cnt) if vwin_cnt > 0 else 0.0
         vlos = (vloss_sum / vloss_cnt) if vloss_cnt > 0 else 0.0
-        return vl_s / d, vp_s / d, vv_s / d, a1_s / d, a3_s / d, va1_s / d, vlow, vhigh, vwin, vlos
+        if sp_n > 1.0:
+            var_p = max(0.0, sp_pp - sp_p * sp_p / sp_n)
+            var_t = max(0.0, sp_tt - sp_t * sp_t / sp_n)
+            cov_pt = sp_pt - sp_p * sp_t / sp_n
+            vr = cov_pt / math.sqrt(var_p * var_t) if (var_p > 1e-12 and var_t > 1e-12) else 0.0
+        else:
+            vr = 0.0
+        return vl_s / d, vp_s / d, vv_s / d, a1_s / d, a3_s / d, va1_s / d, vlow, vhigh, vwin, vlos, vr
 
     best_val = float("inf")
     best_state = None
@@ -720,14 +737,14 @@ def main():
             ema.update(model)
             tl += float(loss.item()); tpl += float(lp.item()); tvl += float(lv.item()); ta1 += float(a1.item()); steps += 1
 
-        vlow = vhigh = vwin = vlos = 0.0
+        vlow = vhigh = vwin = vlos = vr = 0.0
         if val_n > 0:
-            rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl = run_val(model)
-            ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl = run_val(ema.ema)
+            rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl, rvr = run_val(model)
+            ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl, evr = run_val(ema.ema)
             if ev <= rv:
-                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, tag, src_net = ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl, "EMA", ema.ema
+                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, vr, tag, src_net = ev, evp, evv, ea1, ea3, eva1, evlo, evhi, evw, evl, evr, "EMA", ema.ema
             else:
-                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, tag, src_net = rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl, "RAW", model
+                vloss, vpol, vval, a1, a3, va1, vlow, vhigh, vwin, vlos, vr, tag, src_net = rv, rvp, rvv, ra1, ra3, rva1, rvlo, rvhi, rvw, rvl, rvr, "RAW", model
         else:
             vloss, vpol, vval, a1, a3, va1, tag, src_net = tl / steps, tpl / steps, tvl / steps, ta1 / steps, 0.0, 0.0, "EMA", ema.ema
 
@@ -747,7 +764,7 @@ def main():
         print(
             f"Epoch {ep:2d}/{args.epochs} | Tr={tl/steps:.4f} Val={vloss:.4f}[{tag}] "
             f"(Pol={vpol:.4f} ValH={vval:.4f}) | Acc@1={a1*100:.1f}% Acc@3={a3*100:.1f}% V@1={va1*100:.1f}% "
-            f"| Vwin={vwin:+.3f} Vlos={vlos:+.3f} Vlow={vlow:+.3f} Vhigh={vhigh:+.3f} | "
+            f"| Vwin={vwin:+.3f} Vlos={vlos:+.3f} Vdiff={vwin-vlos:+.3f} Vr={vr:+.3f} Vlow={vlow:+.3f} Vhigh={vhigh:+.3f} | "
             f"lr={cur_lr:.2e} | {bps:,.0f} b/s | {dt:.2f}s{' *' if improved else ''}",
             flush=True
         )

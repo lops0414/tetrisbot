@@ -199,8 +199,11 @@ def main():
     ap.add_argument("--gen-games", type=int, default=24, help="Games per adversarial shard")
     ap.add_argument("--gen-pieces", type=int, default=320)
     ap.add_argument("--gen-budget", type=int, default=450)
-    ap.add_argument("--epochs", type=int, default=32)
+    ap.add_argument("--epochs", type=int, default=24)
     ap.add_argument("--batch-groups", type=int, default=2048)
+    ap.add_argument("--h1", type=int, default=128, choices=(128, 256, 512))
+    ap.add_argument("--h2", type=int, default=32, choices=(32, 64))
+    ap.add_argument("--h3", type=int, default=32, choices=(32, 64))
     ap.add_argument("--eval-games", type=int, default=20, help="Symmetric paired-seed games vs ZZZ / Champ")
     ap.add_argument("--eval-ms", type=int, default=100, help="Fair ms/move in evaluation arena (100ms matches ZZZ L8)")
     ap.add_argument("--eval-budget", type=int, default=600)
@@ -389,36 +392,78 @@ def main():
                         "--budget", args.gen_budget,
                         "--seed", seed, "--threads", args.gen_threads,
                     ]
-            elif stage == "STAGE2_BEAT_ZZZ" and champ.exists():
-                slot = idx % 5
-                if slot in (0, 1, 2):
-                    tag = "ZZZ-Spar+Imit"
+            elif stage == "STAGE2_BEAT_ZZZ":
+                with state_lock:
+                    cur_wr = float(evo.get("best_wr_zzz", 0.0) or 0.0)
+                    base_wr = float(evo.get("baseline_wr_zzz", 0.0) or 0.0)
+                if cur_wr < 0.35 or not champ.exists():
+                    # While WR < 35%, keep 100% high-signal ZZZ-Spar+Imit (zero 99%-loss PureRL or weak SelfPlay!)
+                    use_nn_slot = champ.exists() and ((idx % 4 != 0) if cur_wr >= base_wr else (idx % 2 == 0))
+                    tag = "ZZZ-Spar+Imit(NN)" if use_nn_slot else "ZZZ-Spar+Imit(0NN)"
                     cmd = [
                         BOT, "--mode", "zzz-gen", "--gen-data", tmp,
-                        "--nnue", champ, "--imitate-zzz",
+                        "--imitate-zzz",
                         "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
                         "--zzz-level", args.zzz_level,
                         "--games", args.gen_games, "--pieces", args.gen_pieces,
                         "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
                     ]
-                elif slot == 3:
-                    tag = "ZZZ-PureRL"
-                    cmd = [
-                        BOT, "--mode", "zzz-gen", "--gen-data", tmp,
-                        "--nnue", champ, "--no-imitate-zzz",
-                        "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
-                        "--zzz-level", args.zzz_level,
-                        "--games", args.gen_games, "--pieces", args.gen_pieces,
-                        "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
-                    ]
+                    if use_nn_slot:
+                        cmd += ["--nnue", champ]
+                elif cur_wr < 0.50:
+                    # 35% <= WR < 50%: 80% ZZZ-Spar+Imit + 20% ZZZ-PureRL (still zero SelfPlay)
+                    slot = idx % 5
+                    if slot < 4:
+                        tag = "ZZZ-Spar+Imit"
+                        cmd = [
+                            BOT, "--mode", "zzz-gen", "--gen-data", tmp,
+                            "--nnue", champ, "--imitate-zzz",
+                            "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                            "--zzz-level", args.zzz_level,
+                            "--games", args.gen_games, "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                        ]
+                    else:
+                        tag = "ZZZ-PureRL"
+                        cmd = [
+                            BOT, "--mode", "zzz-gen", "--gen-data", tmp,
+                            "--nnue", champ, "--no-imitate-zzz",
+                            "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                            "--zzz-level", args.zzz_level,
+                            "--games", args.gen_games, "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                        ]
                 else:
-                    tag = "SelfPlay-Warmup"
-                    cmd = [
-                        BOT, "--mode", "sp-gen", "--gen-data", tmp,
-                        "--nnue", champ,
-                        "--games", max(16, args.gen_games), "--pieces", args.gen_pieces,
-                        "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
-                    ]
+                    # WR >= 50%: 60% ZZZ-Spar+Imit + 20% ZZZ-PureRL + 20% SelfPlay-Warmup
+                    slot = idx % 5
+                    if slot in (0, 1, 2):
+                        tag = "ZZZ-Spar+Imit"
+                        cmd = [
+                            BOT, "--mode", "zzz-gen", "--gen-data", tmp,
+                            "--nnue", champ, "--imitate-zzz",
+                            "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                            "--zzz-level", args.zzz_level,
+                            "--games", args.gen_games, "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                        ]
+                    elif slot == 3:
+                        tag = "ZZZ-PureRL"
+                        cmd = [
+                            BOT, "--mode", "zzz-gen", "--gen-data", tmp,
+                            "--nnue", champ, "--no-imitate-zzz",
+                            "--zzz-dll", args.zzz_dll, "--zzz-worker", args.zzz_worker,
+                            "--zzz-level", args.zzz_level,
+                            "--games", args.gen_games, "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                        ]
+                    else:
+                        tag = "SelfPlay-Warmup"
+                        cmd = [
+                            BOT, "--mode", "sp-gen", "--gen-data", tmp,
+                            "--nnue", champ,
+                            "--games", max(16, args.gen_games), "--pieces", args.gen_pieces,
+                            "--budget", args.gen_budget, "--seed", seed, "--threads", args.gen_threads,
+                        ]
             else:
                 # STAGE1_SURVIVAL: 100% turn-based 1v1 vs ZZZ L8 with DAgger + Grandmaster Mirror (75% champ.nnue!)
                 use_nn_now = use_champ and (idx % 4 != 0)
@@ -844,24 +889,34 @@ def main():
     threading.Thread(target=evaluator_worker, daemon=True).start()
 
     # Track 1 (Main): RTX 4060 High-Speed Training + Automatic Local-Optimum Escape Controller
+    def _shard_idx(p: Path) -> int:
+        m = re.match(r"shard_(\d+)\.bin$", p.name)
+        return int(m.group(1)) if m else 0
+
     last_trained_shards: tuple[str, ...] = ()
+    last_trained_max_shard: int = -1
     try:
         for r in range(start_round, start_round + args.rounds):
             active_shards = list_shards()[-args.replay_window:]
             shard_sig = tuple(s.name for s in active_shards)
-            if shard_sig == last_trained_shards:
+            max_shard = max((_shard_idx(s) for s in active_shards), default=0)
+            need_fresh = 2 if (last_trained_max_shard >= 0 and len(active_shards) >= 5) else 1
+            if shard_sig == last_trained_shards or (last_trained_max_shard >= 0 and max_shard < last_trained_max_shard + need_fresh):
                 with state_lock:
                     st_lbl = evo["stage"]
                 write_status(run_dir, "gen", r,
-                             f"[{st_lbl}] 等待新对抗分片 ({len(active_shards)} shards) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)")
+                             f"[{st_lbl}] 等待新对抗分片 (+{need_fresh} fresh, {len(active_shards)} shards) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)")
                 while not stop_all.is_set():
                     time.sleep(2.0)
                     cur_shards = list_shards()[-args.replay_window:]
                     cur_sig = tuple(s.name for s in cur_shards)
-                    if cur_sig != last_trained_shards and cur_shards:
-                        active_shards, shard_sig = cur_shards, cur_sig
+                    cur_max = max((_shard_idx(s) for s in cur_shards), default=0)
+                    cur_need = 2 if (last_trained_max_shard >= 0 and len(cur_shards) >= 5) else 1
+                    if cur_shards and cur_sig != last_trained_shards and (last_trained_max_shard < 0 or cur_max >= last_trained_max_shard + cur_need):
+                        active_shards, shard_sig, max_shard = cur_shards, cur_sig, cur_max
                         break
             last_trained_shards = shard_sig
+            last_trained_max_shard = max_shard
 
             with state_lock:
                 stag = stagnant_rounds[0]
@@ -889,7 +944,7 @@ def main():
                 write_status(
                     run_dir, "train", r,
                     f"[{st_lbl}{f'·Gen{gen_no}' if gen_no else ''}] RTX 4060 {tag_cn} "
-                    f"(256-64-64 · {len(active_shards)} shards · lr={lr_str}) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)",
+                    f"({args.h1}-{args.h2}-{args.h3} · {len(active_shards)} shards · lr={lr_str}) || CPU ≤ {cpu_pct:.0f}% ({args.gen_threads}+{args.eval_threads}T)",
                 )
                 train_cmd = [
                     sys.executable, TRAIN,
@@ -897,19 +952,19 @@ def main():
                     "--out", cand,
                     "--progress", run_dir / "train_progress.json",
                     "--mode", "rl",
-                    "--h1", "256", "--h2", "64", "--h3", "64",
-                    "--epochs", args.epochs,
+                    "--h1", str(args.h1), "--h2", str(args.h2), "--h3", str(args.h3),
+                    "--epochs", min(args.epochs, 24),
                     "--batch-groups", args.batch_groups,
                     "--lr", lr_str,
                     "--escape-mode", escape_mode,
                 ]
                 # Resume from verified Champion if available, otherwise best WR NNUE checkpoint
-                # Never anchor to a Champion whose WR is still below the 0-NNUE baseline!
+                # Only anchor once Champion clearly beats 0-NNUE baseline (+4% WR) to prevent anchor lock-in!
                 if escape_mode != "fresh" and resume_pt is not None and r > 1:
                     train_cmd += ["--resume", resume_pt]
                     if (escape_mode == "none" and champ_pt.exists()
-                            and float(evo.get("best_wr_zzz", 0.0)) >= float(evo.get("baseline_wr_zzz", 0.0))):
-                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.010"]
+                            and float(evo.get("best_wr_zzz", 0.0)) >= float(evo.get("baseline_wr_zzz", 0.0)) + 0.04):
+                        train_cmd += ["--anchor-ckpt", champ_pt, "--anchor-lambda", "0.008"]
                 for attempt in range(1, 4):
                     try:
                         run_managed(train_cmd, log)

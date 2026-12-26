@@ -950,6 +950,10 @@ struct AdvStepRec {
 	int post_holes = 0;
 	int post_mh = 0;
 	int post_clear_dist = 1;
+	int step_atk = 0;
+	int step_lines = 0;
+	int step_rise = 0;
+	int post_self_holes = 0;
 };
 
 float compute_adv_step_reward(const pw::TetrisEnv& env,
@@ -1039,34 +1043,48 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 		}
 	}
 	const float win_end = (terminal >= 15.0f) ? 1.0f
-		: (self_dead ? -1.0f : std::clamp(terminal / 18.0f, -0.6f, 0.6f));
-	float g_combat = 0.0f;
-	float win_dec = win_end;
+		: (self_dead ? -1.0f : std::clamp(terminal / 18.0f, -0.55f, 0.55f));
+	float g_obs = 0.0f;
 	for (int t = T - 1; t >= 0; --t) {
 		const auto& rec = traj[static_cast<std::size_t>(t)];
-		const float mh_pen = -0.04f * static_cast<float>((std::max)(0, rec.post_mh - 12));
-		const float v_combat = std::tanh(g_combat / 8.0f);
-		const float v_local = std::clamp(0.95f * win_dec + 0.20f * v_combat + mh_pen, -1.2f, 1.2f);
-		g_combat = rec.combat_net + 0.84f * g_combat;
-		win_dec *= 0.985f;
+		// Value of afterstate s_{t+1} = future observable efficiency-burst return g_obs (from t+1..T-1) + near-death cliff
+		const float v_obs = std::tanh(g_obs / 3.2f);
+		const float v_death = self_dead
+			? (-1.05f * std::exp(-static_cast<float>(T - 1 - t) / 9.0f)) : 0.0f;
+		const float mh_pen = -0.03f * static_cast<float>((std::max)(0, rec.post_mh - 12));
+		const float v_local = std::clamp(0.85f * v_obs + v_death + mh_pen + 0.15f * win_end, -1.15f, 1.15f);
+
+		// Accumulate step t's observable combat efficiency into g_obs for earlier states t-1..0
+		const float atk_f = static_cast<float>(rec.step_atk);
+		const float lin_f = static_cast<float>(rec.step_lines);
+		const float burst_b = (atk_f >= 4.0f) ? (0.25f * (atk_f - 3.0f)) : 0.0f;
+		const float r_obs = (atk_f - 0.55f * lin_f) + burst_b
+			- 0.25f * static_cast<float>(rec.step_rise)
+			- 0.07f * static_cast<float>((std::max)(0, rec.post_mh - 11))
+			- 0.14f * static_cast<float>((std::max)(0, rec.post_self_holes - 1));
+		g_obs = (r_obs - 0.42f) + 0.88f * g_obs;
+
 		if (t < begin_t) continue;
 		const auto& cs = rec.cands;
 		if (cs.size() < 2) continue;
 		const std::uint32_t my_gid = gid.fetch_add(1, std::memory_order_relaxed) + 1;
+		const float inv_others = 1.0f / static_cast<float>(cs.size() - 1);
 		for (std::size_t idx = 0; idx < cs.size(); ++idx) {
 			const auto& sn = cs[idx];
+			const float cand_hi_pen = -0.035f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - 12));
 			float vt = 0.0f;
 			if (ext_V != nullptr) {
-				const float cand_mh_pen = -0.05f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - 11));
-				vt = std::clamp(cand_mh_pen + sn.mcts_v, -1.4f, 1.4f);
+				const float base_v = (rec.step_idx < ext_V->size())
+					? std::clamp((*ext_V)[rec.step_idx], -0.80f, 0.80f) : 0.0f;
+				const float delta = (idx == rec.chosen) ? 0.30f : (-0.30f * inv_others);
+				vt = std::clamp(0.65f * base_v + delta + 0.35f * sn.mcts_v + cand_hi_pen, -1.15f, 1.15f);
 			}
 			else if (is_teacher) {
-				vt = (idx == rec.chosen)
-					? std::clamp(v_local + 0.12f + 0.25f * sn.mcts_v, -1.4f, 1.4f)
-					: std::clamp(v_local - 0.12f + 0.50f * sn.mcts_v, -1.4f, 1.4f);
+				const float delta = (idx == rec.chosen) ? 0.24f : (-0.24f * inv_others);
+				vt = std::clamp(v_local + delta + 0.35f * sn.mcts_v + cand_hi_pen, -1.15f, 1.15f);
 			}
 			else {
-				vt = std::clamp(0.35f * sn.mcts_v + 0.80f * v_local, -1.4f, 1.4f);
+				vt = std::clamp(0.80f * v_local + 0.40f * sn.mcts_v + cand_hi_pen, -1.15f, 1.15f);
 			}
 			const float out_pol = train_policy ? sn.pol : 0.0f;
 			writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, out_pol, my_gid);
@@ -1226,6 +1244,10 @@ int hbts_arena_step(TreeContext& tree, pw::TetrisEnv& env, BagStream& bag, std::
 		rec.post_holes = env.holes();
 		rec.post_mh = env.max_height();
 		rec.post_clear_dist = env.clear_dist();
+		rec.step_atk = static_cast<int>(env.total_attack() - pre_atk);
+		rec.step_lines = static_cast<int>(env.lines() - pre_lines);
+		rec.step_rise = env.last_rise();
+		rec.post_self_holes = env.self_holes();
 		const float d_sent = static_cast<float>(env.total_sent() - pre_sent);
 		const float d_can = static_cast<float>(env.total_canceled() - pre_can);
 		const float d_rise = static_cast<float>(env.last_rise());
@@ -1296,7 +1318,7 @@ bool zzz_teacher_record(const pw::TetrisEnv& env, const pw::TetrisEnv::Action& a
 		auto copy = env;
 		copy.enable_virtual_garbage();
 		copy.step(cands[i]);
-		const float mv = static_cast<float>(std::clamp((raw[i] - mean_r) / 14.0, -0.60, 0.60));
+		const float mv = static_cast<float>(std::clamp((raw[i] - mean_r) / 10.0, -0.75, 0.75));
 		rec.cands.push_back(copy.make_snap(mv, (i == match) ? 0.90f : other_pol));
 	}
 	return true;
@@ -1337,6 +1359,10 @@ int zzz_arena_step(ZzzDllClient& client, pw::TetrisEnv& env, BagStream& bag, std
 		rec.post_holes = env.holes();
 		rec.post_mh = env.max_height();
 		rec.post_clear_dist = env.clear_dist();
+		rec.step_atk = static_cast<int>(env.total_attack() - pre_atk);
+		rec.step_lines = static_cast<int>(env.lines() - pre_lines);
+		rec.step_rise = env.last_rise();
+		rec.post_self_holes = env.self_holes();
 		const float d_sent = static_cast<float>(env.total_sent() - pre_sent);
 		const float d_can = static_cast<float>(env.total_canceled() - pre_can);
 		const float d_rise = static_cast<float>(env.last_rise());
@@ -1498,20 +1524,23 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 							: (s_dead ? (std::min)(8, (TS - 1 - ti) + 3) : 0);
 						if (tr_self[static_cast<std::size_t>(ti)].did_clear) next_clr_t = ti;
 					}
-					float g_future = 0.0f;
-					float win_dec = std::clamp(term_s / 18.0f, -1.0f, 1.0f);
+					const float win_end_s = (!s_dead && o_dead) ? 1.0f : (s_dead ? -1.0f : std::clamp(term_s / 18.0f, -0.55f, 0.55f));
+					float g_obs = 0.0f;
 					for (int ti = TS - 1; ti >= 0; --ti) {
-						const float v_future = std::tanh(g_future / 5.5f);
-						self_V[static_cast<std::size_t>(ti)] = std::clamp(0.80f * v_future + 0.40f * win_dec, -1.5f, 1.5f);
 						const auto& srec = tr_self[static_cast<std::size_t>(ti)];
-						float eff_r = srec.reward;
-						const int gap = s_gap[static_cast<std::size_t>(ti)];
-						if (gap >= 4 && (srec.post_mh >= 8 || srec.post_holes >= 3 || srec.post_sent >= 2)) {
-							const float over = static_cast<float>((std::min)(gap, 8) - 3);
-							eff_r -= 0.25f * over + (srec.post_sent >= 2 ? 0.15f * over : 0.0f);
-						}
-						g_future = (eff_r - 1.55f) + 0.78f * g_future;
-						win_dec *= 0.97f;
+						const float v_obs = std::tanh(g_obs / 3.2f);
+						const float v_death = s_dead
+							? (-1.05f * std::exp(-static_cast<float>(TS - 1 - ti) / 9.0f)) : 0.0f;
+						const float mh_pen = -0.03f * static_cast<float>((std::max)(0, srec.post_mh - 12));
+						self_V[static_cast<std::size_t>(ti)] = std::clamp(0.85f * v_obs + v_death + mh_pen + 0.15f * win_end_s, -1.15f, 1.15f);
+						const float atk_f = static_cast<float>(srec.step_atk);
+						const float lin_f = static_cast<float>(srec.step_lines);
+						const float burst_b = (atk_f >= 4.0f) ? (0.25f * (atk_f - 3.0f)) : 0.0f;
+						const float r_obs = (atk_f - 0.55f * lin_f) + burst_b
+							- 0.25f * static_cast<float>(srec.step_rise)
+							- 0.07f * static_cast<float>((std::max)(0, srec.post_mh - 11))
+							- 0.14f * static_cast<float>((std::max)(0, srec.post_self_holes - 1));
+						g_obs = (r_obs - 0.42f) + 0.88f * g_obs;
 					}
 				}
 				const bool self_won = !s_dead && (o_dead || env_self.total_sent() > env_opp.total_sent());
