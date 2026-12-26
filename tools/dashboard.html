@@ -128,20 +128,64 @@ body {
 /* Main Container */
 .container { width: 100%; max-width: 1320px; margin: 0 auto; padding: 20px 20px 44px; display: flex; flex-direction: column; gap: 16px; }
 
-/* Status Strip */
+/* Status Strip (Fixed-height, zero jitter, seamless marquee overflow) */
 .status-strip {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  padding: 10px 14px; border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--bg-muted); font-size: 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: nowrap;
+  height: 44px; padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-muted); font-size: 12px; overflow: hidden;
 }
-.status-left { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.status-left {
+  display: flex; align-items: center; gap: 10px;
+  flex: 1 1 0; min-width: 0; height: 26px; flex-wrap: nowrap; overflow: hidden;
+}
 .status-pill {
-  max-width: 100%; height: auto; min-height: 24px; padding: 3px 9px;
-  white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; text-align: left;
+  flex: 0 0 auto; width: clamp(190px, 44%, 380px); height: 26px; padding: 0 10px;
+  display: inline-flex; align-items: center; justify-content: flex-start;
+  white-space: nowrap; overflow: hidden; line-height: 1; text-align: left;
 }
-.status-note { color: var(--fg-muted); min-width: 0; overflow-wrap: anywhere; }
-.status-right { display: flex; align-items: center; gap: 14px; color: var(--fg-muted); flex-wrap: wrap; }
+.status-note {
+  flex: 1 1 0; min-width: 0; height: 26px;
+  display: flex; align-items: center; overflow: hidden;
+  color: var(--fg-muted); white-space: nowrap;
+}
+.marquee-vp {
+  position: relative; overflow: hidden; white-space: nowrap;
+}
+.marquee-vp.is-scrolling {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+}
+.marquee-track {
+  display: inline-flex; align-items: center; white-space: nowrap; will-change: transform;
+}
+.mq-copy { display: inline-block; flex: none; }
+.mq-txt { display: inline-block; white-space: nowrap; }
+.mq-dup { display: none; }
+.marquee-vp.is-scrolling .mq-copy { padding-right: 36px; }
+.marquee-vp.is-scrolling .mq-dup { display: inline-block; }
+.marquee-vp.is-scrolling .marquee-track {
+  animation: tb-marquee var(--mq-dur, 12s) linear infinite;
+}
+.marquee-vp.is-scrolling:hover .marquee-track {
+  animation-play-state: paused;
+}
+@keyframes tb-marquee {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-50%, 0, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .marquee-vp.is-scrolling .marquee-track { animation: none; }
+  .marquee-vp.is-scrolling .mq-dup { display: none; }
+}
+.status-right {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+  color: var(--fg-muted); flex-wrap: nowrap; white-space: nowrap;
+}
 .status-right b { color: var(--fg); font-weight: 600; }
+#gpuInfo { display: inline-block; min-width: 22ch; text-align: left; }
+#gateScore { display: inline-block; min-width: 5ch; text-align: right; }
+#pendVal { display: inline-block; min-width: 2ch; text-align: right; }
+#updatedAt { display: inline-block; min-width: 8ch; text-align: right; }
 
 /* Bento Grid - Strict Equal-Height 3-Column Symmetry */
 .grid-top {
@@ -336,14 +380,37 @@ tbody tr:hover { background: var(--bg-muted); }
   .gates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
   .league-grid { grid-template-columns: minmax(0, 1fr); }
 }
+@media (max-width: 960px) {
+  .status-strip {
+    height: 68px; flex-direction: column; align-items: stretch; justify-content: center;
+    gap: 6px; padding: 0 14px;
+  }
+  .status-left { width: 100%; flex: 0 0 26px; }
+  .status-right { width: 100%; height: 20px; overflow: hidden; justify-content: space-between; }
+}
 @media (max-width: 767px) {
   .header-inner { padding: 10px 14px; }
   .title-wrap span { display: none; }
   .container { padding: 12px 12px 32px; gap: 12px; }
-  .status-strip { flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 12px; }
-  .status-left { flex-direction: column; align-items: flex-start; gap: 4px; width: 100%; }
-  .status-pill { padding: 0; border: none; background: transparent; border-radius: 0; font-weight: 600; color: var(--fg); min-height: 0; }
-  .status-right { gap: 8px 12px; font-size: 11.5px; }
+  .status-strip {
+    height: 84px; flex-direction: column; align-items: stretch; justify-content: center;
+    gap: 4px; padding: 0 12px;
+  }
+  .status-left {
+    flex-direction: column; align-items: stretch; gap: 4px;
+    width: 100%; flex: 0 0 auto; height: auto;
+  }
+  .status-pill {
+    flex: 0 0 22px; width: 100%; height: 22px; padding: 0; border: none; background: transparent;
+    border-radius: 0; font-weight: 600; color: var(--fg);
+  }
+  .status-note { flex: 0 0 20px; width: 100%; height: 20px; }
+  .status-right {
+    width: 100%; height: 20px; gap: 8px; font-size: 10.5px; justify-content: space-between;
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .status-right::-webkit-scrollbar { display: none; }
+  #gpuInfo, #gateScore, #pendVal, #updatedAt { min-width: 0; }
   .grid-top { grid-template-columns: minmax(0, 1fr); }
   .gates { grid-template-columns: minmax(0, 1fr); }
   .card { padding: 14px; }
@@ -387,8 +454,8 @@ tbody tr:hover { background: var(--bg-muted); }
 <main class="container">
   <section class="status-strip">
     <div class="status-left">
-      <span class="badge muted mono status-pill" id="stepInfo">Game - · Move - · H -</span>
-      <span class="status-note" id="statusNote">等待训练或评估任务启动…</span>
+      <span class="badge muted mono status-pill marquee-vp" id="stepInfo"><span class="marquee-track"><span class="mq-copy"><span class="mq-txt">Game - · Move - · H -</span></span><span class="mq-copy mq-dup" aria-hidden="true"><span class="mq-txt">Game - · Move - · H -</span></span></span></span>
+      <span class="status-note marquee-vp" id="statusNote"><span class="marquee-track"><span class="mq-copy"><span class="mq-txt">等待训练或评估任务启动…</span></span><span class="mq-copy mq-dup" aria-hidden="true"><span class="mq-txt">等待训练或评估任务启动…</span></span></span></span>
     </div>
     <div class="status-right mono">
       <span>GPU <b id="gpuInfo">-</b></span>
@@ -649,9 +716,55 @@ tbody tr:hover { background: var(--bg-muted); }
     const right = el.scrollLeft < maxScroll - 2;
     el.dataset.fade = (left && right) ? 'both' : (right ? 'right' : (left ? 'left' : 'none'));
   }
+  function refreshMarquee(vp) {
+    if (!vp) return;
+    const track = vp.querySelector('.marquee-track');
+    const txt1 = vp.querySelector('.mq-copy:not(.mq-dup) .mq-txt');
+    if (!track || !txt1) return;
+    const cs = getComputedStyle(vp);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const viewW = Math.floor(vp.clientWidth - padX);
+    const textW = Math.ceil(txt1.getBoundingClientRect().width);
+    const wasScrolling = vp.classList.contains('is-scrolling');
+    const shouldScroll = viewW > 0 && (wasScrolling ? textW > viewW - 1 : textW > viewW + 2);
+    if (shouldScroll) {
+      const dur = Math.max(6, (textW + 36) / 42);
+      const prevDur = parseFloat(vp.dataset.mqDur || '0');
+      if (!wasScrolling) {
+        vp.style.setProperty('--mq-dur', `${dur.toFixed(2)}s`);
+        vp.dataset.mqDur = dur.toFixed(2);
+        vp.classList.add('is-scrolling');
+      } else if (Math.abs(dur - prevDur) > 1.5) {
+        vp.style.setProperty('--mq-dur', `${dur.toFixed(2)}s`);
+        vp.dataset.mqDur = dur.toFixed(2);
+      }
+    } else if (wasScrolling) {
+      vp.classList.remove('is-scrolling');
+      vp.style.removeProperty('--mq-dur');
+      delete vp.dataset.mqDur;
+    }
+  }
+  function setMarqueeText(vp, text) {
+    if (!vp) return;
+    const str = String(text ?? '');
+    if (vp.dataset.rawText !== str) {
+      vp.dataset.rawText = str;
+      vp.title = str;
+      const txts = vp.querySelectorAll('.mq-txt');
+      if (txts.length) {
+        for (const el of txts) el.textContent = str;
+      } else {
+        vp.textContent = str;
+      }
+    }
+    refreshMarquee(vp);
+  }
+  const marqueeEls = [$('stepInfo'), $('statusNote')].filter(Boolean);
+  function refreshAllMarquees() { marqueeEls.forEach(refreshMarquee); }
+
   function updateAllScrollFades() { fadeEls.forEach(updateScrollFade); }
   fadeEls.forEach(el => el.addEventListener('scroll', () => updateScrollFade(el), { passive: true }));
-  requestAnimationFrame(updateAllScrollFades);
+  requestAnimationFrame(() => { updateAllScrollFades(); refreshAllMarquees(); });
 
   // Chart Tabs
   $('chartTabs').addEventListener('click', e => {
@@ -923,8 +1036,8 @@ tbody tr:hover { background: var(--bg-muted); }
     else { passEl.textContent = 'PENDING'; passEl.className = 'badge muted'; }
 
     const oppBit = l.opp_name ? ` · vs ${l.opp_name} (H${l.opp_mh ?? '-'} · APP ${fmt(l.opp_app, 2)})` : '';
-    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'} · CD ${l.cd ?? '-'}${oppBit}`;
-    $('statusNote').textContent = st.note || '就绪';
+    setMarqueeText($('stepInfo'), `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'} · CD ${l.cd ?? '-'}${oppBit}`);
+    setMarqueeText($('statusNote'), st.note || '就绪');
     $('pendVal').textContent = l.pend ?? 0;
     const g = s.gpu || {};
     $('gpuInfo').textContent = g.util !== undefined && g.util !== null
@@ -1162,6 +1275,7 @@ tbody tr:hover { background: var(--bg-muted); }
       renderChart(state.rounds || [], state.targets || {});
     }
     updateAllScrollFades();
+    refreshAllMarquees();
   });
   if (typeof ResizeObserver !== 'undefined') {
     let lastLayoutW = 0;
@@ -1179,9 +1293,12 @@ tbody tr:hover { background: var(--bg-muted); }
       if (shouldDrawBoard) drawBoard(state ? (state.live || {}) : {});
       if (state) renderChart(state.rounds || [], state.targets || {});
       updateAllScrollFades();
+      refreshAllMarquees();
     });
     ro.observe($('chartWrap'));
     if (boardLayout) ro.observe(boardLayout);
+    const statusStripEl = document.querySelector('.status-strip');
+    if (statusStripEl) ro.observe(statusStripEl);
   }
 })();
 </script>
