@@ -1042,10 +1042,11 @@ tbody tr:hover { background: var(--bg-muted); }
     // Garbage bar & Canvas
     const pendPct = Math.min(100, ((Number(l.pend ?? 0)) / 20) * 100);
     $('garbFill').style.height = pendPct + '%';
+    const isChamp = l.source === 'champ';
     const isEval = l.source === 'eval';
-    $('streamMode').textContent = isEval ? 'LIVE EVAL · Active' : 'AUTO-PLAY · Endless';
-    $('streamModel').textContent = l.model || 'Expert';
-    $('metricsSub').textContent = isEval ? 'Live Evaluation Game' : `Auto-Play · ${l.model || 'Live'}`;
+    $('streamMode').textContent = isChamp ? 'CHAMP LIVE · vs ZZZ L8' : (isEval ? 'LIVE EVAL · Active' : 'CHAMP LIVE · Starting');
+    $('streamModel').textContent = l.model || 'Champ';
+    $('metricsSub').textContent = isChamp ? `Real Champion · ${l.model || 'champ.nnue'}` : (isEval ? 'Live Evaluation Game' : `Real Champion · ${l.model || 'Live'}`);
     const spawnY = Number(l.spawn_y ?? 20);
     const critH = Number(l.crit_h ?? Math.max(4, spawnY - 4));
     $('boardMeta').textContent = `10×20 Vis · 40 Buf · Spawn y=${spawnY} · Crit H${critH}`;
