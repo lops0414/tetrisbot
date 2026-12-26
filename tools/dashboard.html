@@ -139,9 +139,7 @@ body {
   flex: 1 1 0; min-width: 0; height: 26px; flex-wrap: nowrap; overflow: hidden;
 }
 .status-pill {
-  flex: 0 0 auto; width: clamp(190px, 44%, 380px); height: 26px; padding: 0 10px;
-  display: inline-flex; align-items: center; justify-content: flex-start;
-  white-space: nowrap; overflow: hidden; line-height: 1; text-align: left;
+  flex: 0 0 auto; height: 26px; padding: 0 10px; white-space: nowrap;
 }
 .status-note {
   flex: 1 1 0; min-width: 0; height: 26px;
@@ -182,10 +180,6 @@ body {
   color: var(--fg-muted); flex-wrap: nowrap; white-space: nowrap;
 }
 .status-right b { color: var(--fg); font-weight: 600; }
-#gpuInfo { display: inline-block; min-width: 22ch; text-align: left; }
-#gateScore { display: inline-block; min-width: 5ch; text-align: right; }
-#pendVal { display: inline-block; min-width: 2ch; text-align: right; }
-#updatedAt { display: inline-block; min-width: 8ch; text-align: right; }
 
 /* Bento Grid - Strict Equal-Height 3-Column Symmetry */
 .grid-top {
@@ -401,8 +395,9 @@ tbody tr:hover { background: var(--bg-muted); }
     width: 100%; flex: 0 0 auto; height: auto;
   }
   .status-pill {
-    flex: 0 0 22px; width: 100%; height: 22px; padding: 0; border: none; background: transparent;
-    border-radius: 0; font-weight: 600; color: var(--fg);
+    flex: 0 0 auto; padding: 0; border: none; background: transparent;
+    border-radius: 0; font-weight: 600; color: var(--fg); height: auto; min-height: 0;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .status-note { flex: 0 0 20px; width: 100%; height: 20px; }
   .status-right {
@@ -410,7 +405,6 @@ tbody tr:hover { background: var(--bg-muted); }
     overflow-x: auto; scrollbar-width: none;
   }
   .status-right::-webkit-scrollbar { display: none; }
-  #gpuInfo, #gateScore, #pendVal, #updatedAt { min-width: 0; }
   .grid-top { grid-template-columns: minmax(0, 1fr); }
   .gates { grid-template-columns: minmax(0, 1fr); }
   .card { padding: 14px; }
@@ -454,7 +448,7 @@ tbody tr:hover { background: var(--bg-muted); }
 <main class="container">
   <section class="status-strip">
     <div class="status-left">
-      <span class="badge muted mono status-pill marquee-vp" id="stepInfo"><span class="marquee-track"><span class="mq-copy"><span class="mq-txt">Game - · Move - · H -</span></span><span class="mq-copy mq-dup" aria-hidden="true"><span class="mq-txt">Game - · Move - · H -</span></span></span></span>
+      <span class="badge muted mono status-pill" id="stepInfo">Game - · Move - · H -</span>
       <span class="status-note marquee-vp" id="statusNote"><span class="marquee-track"><span class="mq-copy"><span class="mq-txt">等待训练或评估任务启动…</span></span><span class="mq-copy mq-dup" aria-hidden="true"><span class="mq-txt">等待训练或评估任务启动…</span></span></span></span>
     </div>
     <div class="status-right mono">
@@ -759,7 +753,7 @@ tbody tr:hover { background: var(--bg-muted); }
     }
     refreshMarquee(vp);
   }
-  const marqueeEls = [$('stepInfo'), $('statusNote')].filter(Boolean);
+  const marqueeEls = [$('statusNote')].filter(Boolean);
   function refreshAllMarquees() { marqueeEls.forEach(refreshMarquee); }
 
   function updateAllScrollFades() { fadeEls.forEach(updateScrollFade); }
@@ -1036,7 +1030,7 @@ tbody tr:hover { background: var(--bg-muted); }
     else { passEl.textContent = 'PENDING'; passEl.className = 'badge muted'; }
 
     const oppBit = l.opp_name ? ` · vs ${l.opp_name} (H${l.opp_mh ?? '-'} · APP ${fmt(l.opp_app, 2)})` : '';
-    setMarqueeText($('stepInfo'), `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'} · CD ${l.cd ?? '-'}${oppBit}`);
+    $('stepInfo').textContent = `Game ${l.game ?? '-'} · Move ${l.move ?? '-'} · H ${l.mh ?? '-'} · CD ${l.cd ?? '-'}${oppBit}`;
     setMarqueeText($('statusNote'), st.note || '就绪');
     $('pendVal').textContent = l.pend ?? 0;
     const g = s.gpu || {};
@@ -1299,6 +1293,7 @@ tbody tr:hover { background: var(--bg-muted); }
     if (boardLayout) ro.observe(boardLayout);
     const statusStripEl = document.querySelector('.status-strip');
     if (statusStripEl) ro.observe(statusStripEl);
+    if ($('statusNote')) ro.observe($('statusNote'));
   }
 })();
 </script>
