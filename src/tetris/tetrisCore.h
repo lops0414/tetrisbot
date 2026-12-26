@@ -952,8 +952,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (clear >= 4) acc += (tier == 2 ? (w.tetris_bonus + 2 * w.clear_critical) : w.tetris_bonus);
 		else if (tier == 2) acc += clear * w.clear_critical;
 		else if (active_combo) {
-			// 连击中零 safe_clear 罚税、零人为单消贿赂，让搜索按真实攻击与盘面延续自然决策！
-			acc += 0;
+			// 浅连击 (nren<=3) 且盘面干净低压时禁止白烧 1 行低效 single；深连击/脏盘面/承压完全放开
+			if (clear == 1 && spin == 0 && nren <= 3 && tier == 0 && clean_board && !need_downstack) acc += -90;
 		}
 		else if (dug_hole) {
 			// 真实揭开被掩埋垃圾洞/封闭洞的消行：仅在承压/脏盘面/多行消行时放宽，安全浅盘面 (mh<=8 且 raw_holes<=2) 禁止用 0 攻单消烧掉洁净燃料！
@@ -992,6 +992,11 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else acc -= 180 * ate_garb * (mh - 13);
 	}
 	const int tot_atk = sent + canceled;
+	if (clear > 0 && !pc && !need_downstack && tier < 2) {
+		const int eff_delta = tot_atk * 100 - 150 * clear;
+		const double eff_w = (tier == 0) ? 0.55 : 0.25;
+		acc += static_cast<int>(std::clamp(eff_w * static_cast<double>(eff_delta), -160.0, 320.0));
+	}
 	if (tot_atk >= 4) {
 		const int ex = (std::min)(tot_atk, 14) - 3;
 		acc += 120 * ex + 38 * ex * ex;
@@ -1010,14 +1015,15 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	if (clear > 0 && b2b_hit) acc += (tier >= 1 ? w.b2b_hit_cheese : w.b2b_hit_safe);
 	if (tier < 2 && clear > 0 && pre_b2b && !post_b2b && !pc) {
 		// 承受大爆发高危压顶、高连击续航或真实解封垃圾井时放开 B2B 断链罚分，干净盘面严禁白断 B2B
-		if (active_combo && nren >= 3) acc += 0;
+		if (active_combo && nren >= 4) acc += 0;
+		else if (active_combo && nren == 3 && !need_downstack) acc += -220;
 		else if (dug_roof && (pre_raw_holes >= 4 || mh >= 9)) acc += -260;
 		else if (need_downstack) acc += (tier == 1 && mh <= 14) ? -180 : 0;
 		else if (tier == 0) acc += clean_board ? w.b2b_break_safe : (w.b2b_break_safe / 2);
 		else acc += w.b2b_break_cheese;
 	}
 	// 严格 waste-T 评估（真实统计口径保持 !(spin==2 && clear>=2) 不变，但 B2B/抗压 T1 绝不再遭 -520 误伤！）
-	const bool combo_ext_t = (clear > 0 && nren >= 3);
+	const bool combo_ext_t = (clear > 0 && nren >= 4);
 	const bool combo_ext_i = (clear > 0 && nren >= 2);
 	if (!pc && !need_downstack) {
 		if (!combo_ext_t && land.type == Piece::T) {
@@ -1881,7 +1887,7 @@ public:
 		// 2) 反空摆节奏护栏（保开局/中盘压迫力，绝不被动挨打）
 		const int holes_cut = (std::max)(0, path_start_holes_ - post_raw_holes);
 		const bool genuine_dig = (holes_cut >= 2 && eff_mh < path_start_mh_);
-		const double relief = pc_runway ? 0.25 : (genuine_dig ? 0.45 : 1.0);
+		const double relief = pc_runway ? 0.0 : (genuine_dig ? 0.45 : 1.0);
 		const double pres = 1.0 + (eff_mh >= 10 ? 0.35 : 0.0) + (rem_garb > 0 ? 0.45 : 0.0);
 		if (dry >= 5) {
 			const double over = static_cast<double>(dry - 4);
@@ -1959,11 +1965,11 @@ public:
 		std::array<Piece, 5> pre_nq_p[2]{};
 		for (int uh = 0; uh < 2; ++uh) pre_nq_p[uh] = next_preview_after(uh != 0, pre_nh_p[uh], pre_ncur_p[uh]);
 
-		// 统一 NNUE 叶节点缩放常量（Config M: Moderate-Strong；严格同时用于 best_1ply_horizon 与 leaf_board_score）
-		static constexpr double kHeurLeafScale = 0.70;
-		static constexpr double kNnPolScale = 2.4;
-		static constexpr double kNnValScale = 2.5;
-		static constexpr double kNnLeafCap = 10.5;
+		// 统一 NNUE 叶节点缩放常量（v11: 依赖单调 pol_logit，压制高度倒挂 value；严格同步于 best_1ply_horizon 与 leaf_board_score）
+		static constexpr double kHeurLeafScale = 0.72;
+		static constexpr double kNnPolScale = 2.6;
+		static constexpr double kNnValScale = 0.8;
+		static constexpr double kNnLeafCap = 9.5;
 
 		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-10 safe / any 供 Stage B Residual NNUE 精排
 		struct HCand {
@@ -2036,7 +2042,12 @@ public:
 
 			const int next_chain_atk = path_attack_ + st.attack;
 			const int next_dry = (st.attack > 0) ? 0 : (dry_streak_ + 1);
-			const bool pc_run = (eff_mh <= 4 && rem == 0 && pc);
+			bool pc_run = (eff_mh <= 4 && rem == 0 && pc);
+			if (!pc_run && eff_mh <= 4 && rem == 0 && hs.raw_holes == 0) {
+				std::array<int, 5> nids{};
+				for (int j = 0; j < 5; ++j) nids[j] = piece_id(nq[j]);
+				pc_run = detail::compute_pc_need_raw(nm.data, nm.count, nm.top, 0, piece_id(ncur), nids, piece_id(nh)) > 0;
+			}
 			const double tempo_pen = chain_tempo_penalty(next_d, next_chain_atk, next_dry, hs.raw_holes, eff_mh, rem, pc_run);
 			const double acc_eff = search_acc_ + step_acc / 100.0 + tempo_pen;
 			const double heur_leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem,
@@ -2127,7 +2138,7 @@ public:
 				static_cast<std::uint8_t>((std::min)(9, c.rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
 			const double nn_val = std::clamp(double(out.policy_logit) * kNnPolScale + double(out.value) * kNnValScale, -kNnLeafCap, kNnLeafCap);
-			const double w_nn = (nn_val <= 0.0 || c.eff_mh <= weights_.critical_height) ? 1.0 : 0.50;
+			const double w_nn = (nn_val <= 0.0 || c.eff_mh <= weights_.critical_height - 1) ? 1.0 : 0.45;
 			double leaf_b = kHeurLeafScale * c.heur_leaf_b + w_nn * nn_val;
 			if (c.tot_risen >= 3 && c.eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(c.tot_risen));
 			const double v = fair_node_score(c.acc_eff, leaf_b, root_board, next_d, prior_rate);
@@ -2154,10 +2165,10 @@ public:
 		const int eff_mh = map_.roof + risen_garb_;
 		const double heur_v = heuristic_board_score();
 		if (full_nnue_) {
-			static constexpr double kHeurLeafScale = 0.70;
-			static constexpr double kNnPolScale = 2.4;
-			static constexpr double kNnValScale = 2.5;
-			static constexpr double kNnLeafCap = 10.5;
+			static constexpr double kHeurLeafScale = 0.72;
+			static constexpr double kNnPolScale = 2.6;
+			static constexpr double kNnValScale = 0.8;
+			static constexpr double kNnLeafCap = 9.5;
 			ensure_nnue_acc();
 			const auto nq = next_ids();
 			const auto out = full_nnue_->eval(nnue_acc_, map_.data, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
@@ -2165,7 +2176,7 @@ public:
 				static_cast<std::uint8_t>((std::min)(9, up_att_)),
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_);
 			const double nn_val = std::clamp(double(out.policy_logit) * kNnPolScale + double(out.value) * kNnValScale, -kNnLeafCap, kNnLeafCap);
-			const double w_nn = (nn_val <= 0.0 || eff_mh <= weights_.critical_height) ? 1.0 : 0.50;
+			const double w_nn = (nn_val <= 0.0 || eff_mh <= weights_.critical_height - 1) ? 1.0 : 0.45;
 			return kHeurLeafScale * heur_v + w_nn * nn_val;
 		}
 		return heur_v;
@@ -2180,7 +2191,13 @@ public:
 		double horizon_smooth = kDepthFairHorizon) const noexcept {
 		if (top_out_) return -100.0 + (std::min)(10.0, 0.5 * static_cast<double>(search_depth_));
 		const int eff_mh = map_.roof + risen_garb_;
-		const double tempo_pen = chain_tempo_penalty(search_depth_, path_attack_, dry_streak_, holes(), eff_mh, up_att_, false);
+		bool pc_run = false;
+		if (eff_mh <= 4 && up_att_ == 0 && holes() == 0) {
+			std::array<int, 5> nids{};
+			for (int j = 0; j < 5; ++j) nids[j] = piece_id(q_[j]);
+			pc_run = detail::compute_pc_need_raw(map_.data, map_.count, map_.top, 0, piece_id(cur_), nids, piece_id(hold_)) > 0;
+		}
+		const double tempo_pen = chain_tempo_penalty(search_depth_, path_attack_, dry_streak_, holes(), eff_mh, up_att_, pc_run);
 		return fair_node_score(search_acc_ + tempo_pen, leaf_board_score(), root_board, search_depth_, prior_rate, horizon_smooth);
 	}
 
@@ -2870,16 +2887,16 @@ public:
 				// 5) 同等生存保障下：确定性前缀的 best_v 为物理可复现的满 7 层下界证明，直接按最优线择优；
 				//    仅在随机分支（无确定性证明）时按可靠访问量 + 置信下界防噪
 				if (a.has_best && b.has_best) {
-					const double la = 0.85 * a.best_v + 0.15 * a.ci.mean + static_cast<double>(a.root_pol_bonus);
-					const double lb = 0.85 * b.best_v + 0.15 * b.ci.mean + static_cast<double>(b.root_pol_bonus);
+					const double la = 0.65 * a.best_v + 0.35 * a.ci.mean + static_cast<double>(a.root_pol_bonus);
+					const double lb = 0.65 * b.best_v + 0.35 * b.ci.mean + static_cast<double>(b.root_pol_bonus);
 					if (std::abs(la - lb) > 1e-9) return la > lb;
 					return a.visits > b.visits;
 				}
 				const bool ra = a.visits >= min_rel, rb = b.visits >= min_rel;
 				if (ra != rb) return ra;
 				if (ra && rb) {
-					const double la = (a.has_best ? (0.85 * a.best_v + 0.15 * a.ci.mean) : (a.ci.mean - 0.15 * a.ci.std_dev)) + static_cast<double>(a.root_pol_bonus);
-					const double lb = (b.has_best ? (0.85 * b.best_v + 0.15 * b.ci.mean) : (b.ci.mean - 0.15 * b.ci.std_dev)) + static_cast<double>(b.root_pol_bonus);
+					const double la = (a.has_best ? (0.65 * a.best_v + 0.35 * a.ci.mean) : (a.ci.mean - 0.15 * a.ci.std_dev)) + static_cast<double>(a.root_pol_bonus);
+					const double lb = (b.has_best ? (0.65 * b.best_v + 0.35 * b.ci.mean) : (b.ci.mean - 0.15 * b.ci.std_dev)) + static_cast<double>(b.root_pol_bonus);
 					if (std::abs(la - lb) > 1e-9) return la > lb;
 				}
 				return a.visits > b.visits;

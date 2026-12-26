@@ -1051,7 +1051,7 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 		const float v_obs = std::tanh(g_obs / 3.2f);
 		const float v_death = self_dead
 			? (-1.05f * std::exp(-static_cast<float>(T - 1 - t) / 9.0f)) : 0.0f;
-		const float mh_pen = -0.03f * static_cast<float>((std::max)(0, rec.post_mh - 12));
+		const float mh_pen = -0.045f * static_cast<float>((std::max)(0, rec.post_mh - 8));
 		const float v_local = std::clamp(0.85f * v_obs + v_death + mh_pen + 0.15f * win_end, -1.15f, 1.15f);
 
 		// Accumulate step t's observable combat efficiency into g_obs for earlier states t-1..0
@@ -1062,7 +1062,7 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 			- 0.25f * static_cast<float>(rec.step_rise)
 			- 0.07f * static_cast<float>((std::max)(0, rec.post_mh - 11))
 			- 0.14f * static_cast<float>((std::max)(0, rec.post_self_holes - 1));
-		g_obs = (r_obs - 0.42f) + 0.88f * g_obs;
+		g_obs = (r_obs - 0.62f) + 0.88f * g_obs;
 
 		if (t < begin_t) continue;
 		const auto& cs = rec.cands;
@@ -1071,7 +1071,7 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 		const float inv_others = 1.0f / static_cast<float>(cs.size() - 1);
 		for (std::size_t idx = 0; idx < cs.size(); ++idx) {
 			const auto& sn = cs[idx];
-			const float cand_hi_pen = -0.035f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - 12));
+			const float cand_hi_pen = -0.045f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - 8));
 			float vt = 0.0f;
 			if (ext_V != nullptr) {
 				const float base_v = (rec.step_idx < ext_V->size())
@@ -1531,7 +1531,7 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 						const float v_obs = std::tanh(g_obs / 3.2f);
 						const float v_death = s_dead
 							? (-1.05f * std::exp(-static_cast<float>(TS - 1 - ti) / 9.0f)) : 0.0f;
-						const float mh_pen = -0.03f * static_cast<float>((std::max)(0, srec.post_mh - 12));
+						const float mh_pen = -0.045f * static_cast<float>((std::max)(0, srec.post_mh - 8));
 						self_V[static_cast<std::size_t>(ti)] = std::clamp(0.85f * v_obs + v_death + mh_pen + 0.15f * win_end_s, -1.15f, 1.15f);
 						const float atk_f = static_cast<float>(srec.step_atk);
 						const float lin_f = static_cast<float>(srec.step_lines);
@@ -1540,7 +1540,7 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 							- 0.25f * static_cast<float>(srec.step_rise)
 							- 0.07f * static_cast<float>((std::max)(0, srec.post_mh - 11))
 							- 0.14f * static_cast<float>((std::max)(0, srec.post_self_holes - 1));
-						g_obs = (r_obs - 0.42f) + 0.88f * g_obs;
+						g_obs = (r_obs - 0.62f) + 0.88f * g_obs;
 					}
 				}
 				const bool self_won = !s_dead && (o_dead || env_self.total_sent() > env_opp.total_sent());
