@@ -7,9 +7,9 @@ import std;
 import :Base;
 
 std::string to_string(const Oper& a) {
-	static constexpr const char* kNames[] = { "Left", "Right", "SoftDrop", "HardDrop", "Hold", "Cw", "Ccw", "DropToBottom" };
+	static constexpr const char* kNames[] = { "Left", "Right", "SoftDrop", "HardDrop", "Hold", "Cw", "Ccw", "DropToBottom", "Rot180" };
 	const int i = static_cast<int>(a);
-	return (i >= 0 && i < 8) ? kNames[i] : "None";
+	return (i >= 0 && i < 9) ? kNames[i] : "None";
 }
 
 std::string to_string(const Piece& p) {

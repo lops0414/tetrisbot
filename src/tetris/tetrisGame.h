@@ -183,6 +183,7 @@ public:
 	bool dropToBottom();
 	bool ccw();
 	bool cw();
+	bool rot180();
 	void restart() { restart(0u); }
 	void restart(unsigned seed);
 	void switchMode(std::size_t, bool = false);

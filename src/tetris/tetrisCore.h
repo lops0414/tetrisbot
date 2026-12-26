@@ -16,14 +16,14 @@ import utils.aver;
 //  Search —— 位并行落点枚举 + 精确最短路径搜索（支持 SoftDrop 与 T-Spin）
 // ============================================================================
 export struct Search {
-	static std::vector<TetrisNode> search(const TetrisNode& first, const TetrisMap& map) {
+	static std::vector<TetrisNode> search(const TetrisNode& first, const TetrisMap& map, bool can180 = true) {
 		TetrisNode buf[128];
-		const int n = movegen::enumerate(map, first, buf, 128);
+		const int n = movegen::enumerate(map, first, buf, 128, can180);
 		return std::vector<TetrisNode>(buf, buf + n);
 	}
 
 	static std::vector<Oper> make_path(const TetrisNode& startNode, const TetrisNode& landPoint,
-		const TetrisMap& map, bool NoSoftToBottom = false) {
+		const TetrisMap& map, bool NoSoftToBottom = false, bool can180 = true) {
 		struct MoveNode { int parent; TetrisNode node; Oper oper; int cost; };
 		constexpr int kYBias = 2, kXBias = 2, kVisH = 44;
 		std::array<std::uint8_t, 4 * 12 * kVisH> vis{};
@@ -68,6 +68,7 @@ export struct Search {
 			try_push(TetrisNode::shift(cur.node, map, 1, 0), Oper::Right, false, 1);
 			try_push(TetrisNode::rotate<true>(cur.node, map), Oper::Cw, true, 1);
 			try_push(TetrisNode::rotate<false>(cur.node, map), Oper::Ccw, true, 1);
+			if (can180) try_push(TetrisNode::rotate180(cur.node, map), Oper::Rot180, true, 1);
 			const int d = cur.node.getDrop(map);
 			if (d > 0) {
 				if (d > 1) {
@@ -1313,9 +1314,9 @@ public:
 	TetrisEnv(const TetrisMap& map, Piece cur, Piece hold, bool can_hold,
 		const std::vector<Piece>& known_next, int up_att, int b2b, int combo,
 		int dy_spawn, std::uint64_t seed, const NNUEEngine* nnue = nullptr,
-		bool messy_garbage = false, bool leaf_only_nnue = false) noexcept
+		bool messy_garbage = false, bool leaf_only_nnue = false, bool can180 = true) noexcept
 		: map_(map), cur_(cur), hold_(hold), can_hold_(can_hold), messy_(messy_garbage),
-		  leaf_only_nnue_(leaf_only_nnue),
+		  leaf_only_nnue_(leaf_only_nnue), can180_(can180),
 		  full_nnue_(nnue && nnue->is_ready() ? nnue : nullptr),
 		  dy_spawn_(dy_spawn), weights_(Weights::for_board(map.height, dy_spawn)),
 		  rng_(seed), up_att_((std::max)(0, up_att)), b2b_(b2b), combo_(combo) {
@@ -1344,6 +1345,7 @@ public:
 		messy_ = src.messy_;
 		prev_had_compound_ = src.prev_had_compound_;
 		leaf_only_nnue_ = src.leaf_only_nnue_;
+		can180_ = src.can180_;
 		stochastic_path_ = src.stochastic_path_;
 		virtual_garbage_ = src.virtual_garbage_;
 		full_nnue_ = src.full_nnue_;
@@ -1482,7 +1484,7 @@ public:
 			if (p == Piece::None) return;
 			const auto first = TetrisNode::spawn(p, &map_, dy_spawn_);
 			TetrisNode buf[80];
-			const int n = movegen::enumerate(map_, first, buf, 80);
+			const int n = movegen::enumerate(map_, first, buf, 80, can180_);
 			for (int i = 0; i < n && rn < 160; ++i) raw[rn++] = Action{ buf[i], uh };
 		};
 		add_for(cur_, false);
@@ -1505,7 +1507,7 @@ public:
 		const bool under_up = (up_att_ > 0);
 		const int spawn_lim = spawn_y();
 		const bool high_up_danger = under_up && (map_.roof + up_att_ >= spawn_lim - 1);
-		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= 1);
+		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= 4);
 		const int max_ts_iters = (node_depth == 0) ? 2 : 1;
 		const auto pre_hs = detail::compute_fast_hole_stats(map_);
 		const int pre_roof_h = pre_hs.roof_holes, pre_raw_h = pre_hs.raw_holes, pre_top_blk = pre_hs.top_hole_blk;
@@ -1552,8 +1554,8 @@ public:
 			return a.v > b.v;
 		};
 
-		// 选出 <= 32 决赛候选（root <= 32；depth 1..2 <= 12；depth >= 3 <= 10 以保留 ZZZ 多步构筑落点供 NNUE 精排！）
-		const int max_pick = (node_depth == 0) ? 32 : ((node_depth <= 2) ? 12 : 10);
+		// 选出 <= 32 决赛候选（root <= 32；depth 1..2 <= 14；depth >= 3 <= 10 以保留 ZZZ 多步构筑落点供 NNUE 精排！）
+		const int max_pick = (node_depth == 0) ? 32 : ((node_depth <= 2) ? 14 : 10);
 		SA picked[32];
 		int keep_n = 0;
 		if (eff_n <= max_pick) {
@@ -1571,7 +1573,7 @@ public:
 			}
 			int rem_idx[160], rem_n = 0;
 			for (int i = 0; i < eff_n; ++i) if (!taken[i]) rem_idx[rem_n++] = i;
-			const int top_k = (std::min)((node_depth == 0) ? 20 : ((node_depth <= 2) ? 10 : 8), rem_n);
+			const int top_k = (std::min)((node_depth == 0) ? 20 : ((node_depth <= 2) ? 12 : 8), rem_n);
 			std::partial_sort(rem_idx, rem_idx + top_k, rem_idx + rem_n,
 				[&](int a, int b) { return sa_better(scored[a], scored[b]); });
 			for (int i = 0; i < top_k && keep_n < max_pick; ++i) picked[keep_n++] = scored[rem_idx[i]];
@@ -1584,11 +1586,12 @@ public:
 			}
 		}
 
-		// Stage B：深度感知轻量 NNUE delta（root <= 32；depth 1 <= 12；depth >= 2 纯启发极速前瞻！）
+		// Stage B：深度感知 NNUE 策略主导重排（root <= 28; d1 <= 14; d2 <= 10; d3 <= 8; d4 <= 6）
 		if (use_full_nn && keep_n > 0) {
-			if (node_depth >= 1 && keep_n > 12) {
+			const int stage_b_cap = (node_depth == 0) ? 28 : ((node_depth == 1) ? 14 : ((node_depth == 2) ? 10 : ((node_depth == 3) ? 8 : 6)));
+			if (keep_n > stage_b_cap) {
 				std::sort(picked, picked + keep_n, sa_better);
-				keep_n = 12;
+				keep_n = stage_b_cap;
 			}
 			ensure_nnue_acc();
 			NNUEAcc pre_acc[2]{};
@@ -1596,7 +1599,7 @@ public:
 			bool pre_ready[2]{ false, false };
 			double pols[32]{}, vals[32]{};
 			int eff_mhs[32]{};
-			double sum_pol = 0.0, sum_val = 0.0;
+			double sum_pol = 0.0, sum_val = 0.0, sum_heur = 0.0;
 			for (int i = 0; i < keep_n; ++i) {
 				const int uh = picked[i].a.use_hold ? 1 : 0;
 				if (!pre_ready[uh]) {
@@ -1614,16 +1617,19 @@ public:
 				vals[i] = static_cast<double>(out.value);
 				sum_pol += pols[i];
 				sum_val += vals[i];
+				sum_heur += picked[i].v;
 			}
 			const double inv_k = 1.0 / static_cast<double>(keep_n);
 			const double mean_pol = sum_pol * inv_k;
 			const double mean_val = sum_val * inv_k;
+			const double mean_heur = sum_heur * inv_k;
 			for (int i = 0; i < keep_n; ++i) {
-				const double rel_pol = std::clamp(pols[i] - mean_pol, -4.0, 4.0);
-				const double rel_val = std::clamp((vals[i] - mean_val) * 2.0, -2.8, 2.8);
-				const double w_nn = (eff_mhs[i] >= weights_.critical_height - 1) ? 0.35 : 1.0;
-				picked[i].v += w_nn * (1.10 * rel_pol + 0.65 * rel_val);
-				picked[i].pol_bonus = static_cast<float>(w_nn * std::clamp(0.12 * rel_pol, -0.45, 0.45));
+				const double rel_heur = std::clamp((picked[i].v - mean_heur) * 0.25, -4.0, 4.0);
+				const double rel_pol = std::clamp(pols[i] - mean_pol, -4.5, 4.5);
+				const double rel_val = std::clamp((vals[i] - mean_val) * 2.5, -3.0, 3.0);
+				const double w_nn = (eff_mhs[i] >= weights_.critical_height + 1) ? 0.50 : 1.0;
+				picked[i].v = (1.0 - 0.55 * w_nn) * rel_heur + w_nn * (1.65 * rel_pol + 0.50 * rel_val);
+				picked[i].pol_bonus = static_cast<float>(w_nn * std::clamp(0.15 * rel_pol, -0.50, 0.50));
 			}
 		}
 
@@ -1953,23 +1959,29 @@ public:
 		std::array<Piece, 5> pre_nq_p[2]{};
 		for (int uh = 0; uh < 2; ++uh) pre_nq_p[uh] = next_preview_after(uh != 0, pre_nh_p[uh], pre_ncur_p[uh]);
 
-		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-4 safe / any 供 Stage B Residual NNUE 精排
+		// 统一 NNUE 叶节点缩放常量（Config M: Moderate-Strong；严格同时用于 best_1ply_horizon 与 leaf_board_score）
+		static constexpr double kHeurLeafScale = 0.70;
+		static constexpr double kNnPolScale = 2.4;
+		static constexpr double kNnValScale = 2.5;
+		static constexpr double kNnLeafCap = 10.5;
+
+		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-10 safe / any 供 Stage B Residual NNUE 精排
 		struct HCand {
 			int idx = 0;
 			double heur_v = -1e30, acc_eff = 0.0, heur_leaf_b = 0.0;
 			int eff_mh = 0, tot_risen = 0, clear = 0, spin = 0, b2b = 0, combo = 0, rem_after = 0;
 			bool pc = false;
 		};
-		auto insert_top4 = [](HCand arr[4], int& cnt, const HCand& c) noexcept {
-			if (cnt == 4 && c.heur_v <= arr[3].heur_v) return;
-			int pos = (cnt < 4) ? cnt++ : 3;
+		auto insert_top10 = [](HCand arr[10], int& cnt, const HCand& c) noexcept {
+			if (cnt == 10 && c.heur_v <= arr[9].heur_v) return;
+			int pos = (cnt < 10) ? cnt++ : 9;
 			while (pos > 0 && c.heur_v > arr[pos - 1].heur_v) {
 				arr[pos] = arr[pos - 1];
 				--pos;
 			}
 			arr[pos] = c;
 		};
-		HCand top_safe[4]{}, top_any[4]{};
+		HCand top_safe[10]{}, top_any[10]{};
 		int n_safe = 0, n_any = 0;
 		double best_safe = -1e30, best_any = -1e30;
 		bool any_safe = false, any_alive = false;
@@ -2029,13 +2041,13 @@ public:
 			const double acc_eff = search_acc_ + step_acc / 100.0 + tempo_pen;
 			const double heur_leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem,
 				nh, ncur, nq, bag_mask_, weights_, nullptr, 1, &hs, false) / 100.0;
-			double leaf_b = heur_leaf_b;
+			double leaf_b = use_full_nn ? (kHeurLeafScale * heur_leaf_b) : heur_leaf_b;
 			if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 			const double v = fair_node_score(acc_eff, leaf_b, root_board, next_d, prior_rate);
 			if (use_full_nn) {
 				const HCand cand{ i, v, acc_eff, heur_leaf_b, eff_mh, tot_risen, clear, spin, st.b2b > 0 ? 1 : 0, st.combo, rem_after, pc };
-				insert_top4(top_any, n_any, cand);
-				if (safe_up) { any_safe = true; insert_top4(top_safe, n_safe, cand); }
+				insert_top10(top_any, n_any, cand);
+				if (safe_up) { any_safe = true; insert_top10(top_safe, n_safe, cand); }
 			}
 			else {
 				if (safe_up) {
@@ -2057,9 +2069,7 @@ public:
 			return res_v;
 		}
 
-		// Stage B：仅对 Top-4 终层决赛候选运行 Residual NNUE value-only 修正（惰性构建累加器 + 精确分支定界剪枝）
-		static constexpr double kNnValScale = 2.0;
-		static constexpr double kNnValCap = 2.8;
+		// Stage B：仅对 Top-10 终层决赛候选运行 MaxEnt-IRL Residual NNUE 修正（惰性累加器 + 精确分支定界剪枝）
 		NNUEAcc pre_acc[2]{};
 		std::uint8_t pre_ncur[2]{}, pre_nh[2]{}, pre_nq[2][5]{};
 		for (int uh = 0; uh < 2; ++uh) {
@@ -2074,7 +2084,7 @@ public:
 		double best_nn = -1e30;
 		for (int k = 0; k < cnt; ++k) {
 			const HCand& c = arr[k];
-			if (k > 0 && c.heur_v + kNnValCap <= best_nn) break;
+			if (k > 0 && c.heur_v + kNnLeafCap <= best_nn) break;
 			const Action& act = raw[c.idx];
 			TetrisMap nm = map_;
 			int touched[4]{ -1, -1, -1, -1 }, tn = 0;
@@ -2116,10 +2126,9 @@ public:
 				static_cast<std::uint8_t>(c.b2b), static_cast<std::uint8_t>((std::min)(7, c.combo)),
 				static_cast<std::uint8_t>((std::min)(9, c.rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
-			const double nn_val = std::clamp(double(out.value) * kNnValScale, -kNnValCap, kNnValCap);
-			const double w_nn = (c.eff_mh >= weights_.critical_height - 1) ? 0.30
-				: ((c.eff_mh >= weights_.critical_height - 3) ? 0.60 : 1.0);
-			double leaf_b = c.heur_leaf_b + w_nn * nn_val;
+			const double nn_val = std::clamp(double(out.policy_logit) * kNnPolScale + double(out.value) * kNnValScale, -kNnLeafCap, kNnLeafCap);
+			const double w_nn = (nn_val <= 0.0 || c.eff_mh <= weights_.critical_height) ? 1.0 : 0.50;
+			double leaf_b = kHeurLeafScale * c.heur_leaf_b + w_nn * nn_val;
 			if (c.tot_risen >= 3 && c.eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(c.tot_risen));
 			const double v = fair_node_score(c.acc_eff, leaf_b, root_board, next_d, prior_rate);
 			if (v > best_nn) best_nn = v;
@@ -2145,17 +2154,19 @@ public:
 		const int eff_mh = map_.roof + risen_garb_;
 		const double heur_v = heuristic_board_score();
 		if (full_nnue_) {
+			static constexpr double kHeurLeafScale = 0.70;
+			static constexpr double kNnPolScale = 2.4;
+			static constexpr double kNnValScale = 2.5;
+			static constexpr double kNnLeafCap = 10.5;
 			ensure_nnue_acc();
 			const auto nq = next_ids();
 			const auto out = full_nnue_->eval(nnue_acc_, map_.data, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
 				b2b_ ? 1 : 0, static_cast<std::uint8_t>((std::min)(7, combo_)),
 				static_cast<std::uint8_t>((std::min)(9, up_att_)),
 				static_cast<std::uint8_t>((std::min)(19, eff_mh)), nnue_meta_);
-			const double nn_val = std::clamp(double(out.value) * 2.0, -2.8, 2.8);
-			const int blend_start = weights_.critical_height - 1;
-			const double w_nn = (eff_mh >= blend_start) ? 0.30
-				: ((eff_mh >= weights_.critical_height - 3) ? 0.60 : 1.0);
-			return heur_v + w_nn * nn_val;
+			const double nn_val = std::clamp(double(out.policy_logit) * kNnPolScale + double(out.value) * kNnValScale, -kNnLeafCap, kNnLeafCap);
+			const double w_nn = (nn_val <= 0.0 || eff_mh <= weights_.critical_height) ? 1.0 : 0.50;
+			return kHeurLeafScale * heur_v + w_nn * nn_val;
 		}
 		return heur_v;
 	}
@@ -2267,7 +2278,7 @@ public:
 		auto add_for = [&](Piece p, bool uh) {
 			if (p == Piece::None) return;
 			TetrisNode buf[80];
-			const int n = movegen::enumerate(map_, TetrisNode::spawn(p, &map_, dy_spawn_), buf, 80);
+			const int n = movegen::enumerate(map_, TetrisNode::spawn(p, &map_, dy_spawn_), buf, 80, can180_);
 			for (int i = 0; i < n && rn < cap; ++i) out[rn++] = Action{ buf[i], uh };
 		};
 		add_for(cur_, false);
@@ -2625,7 +2636,7 @@ private:
 
 	TetrisMap map_;
 	Piece cur_ = Piece::None, hold_ = Piece::None;
-	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false, messy_ = false, prev_had_compound_ = false, leaf_only_nnue_ = false, stochastic_path_ = false, virtual_garbage_ = false;
+	bool can_hold_ = true, top_out_ = false, dead_from_rise_ = false, messy_ = false, prev_had_compound_ = false, leaf_only_nnue_ = false, can180_ = true, stochastic_path_ = false, virtual_garbage_ = false;
 	const NNUEEngine* full_nnue_ = nullptr;
 	mutable NNUEAcc nnue_acc_{};
 	mutable std::array<std::uint16_t, 20> nnue_rows_{};
@@ -3551,6 +3562,7 @@ public:
 		bool b2b = false;
 		std::size_t combo = 0;
 		bool path_sd = false;
+		bool can180 = true;
 	};
 
 	struct OutInfo {
@@ -3653,7 +3665,7 @@ public:
 		if (known.size() > 6) known.resize(6);
 		pw::TetrisEnv env(field, start.type, state.hold, state.canHold, known,
 			state.upAtt, state.b2b ? 1 : 0, static_cast<int>(state.combo), state.dySpawn,
-			cfg.search_seed, cfg.nnue, false, cfg.leaf_only_nnue);
+			cfg.search_seed, cfg.nnue, false, cfg.leaf_only_nnue, state.can180);
 
 		TreeContext::Config sc{ cfg.search_budget, cfg.rollout_depth, cfg.search_seed, {} };
 		sc.schedule.pw_coef = cfg.pw_coef;
@@ -3694,13 +3706,13 @@ public:
 		if (!best_is_hold_) {
 			out.migrate = state.cur();
 			out.landpoint = *best_land_;
-			path = Search::make_path(state.cur(), *best_land_, state.field(), state.path_sd);
+			path = Search::make_path(state.cur(), *best_land_, state.field(), state.path_sd, state.can180);
 		}
 		else {
 			const auto holdNode = TetrisNode::spawn(state.hold != Piece::None ? state.hold : state.bag()[0], &state.field(), state.dySpawn);
 			out.migrate = holdNode;
 			out.landpoint = *best_land_;
-			path = Search::make_path(holdNode, *best_land_, state.field(), state.path_sd);
+			path = Search::make_path(holdNode, *best_land_, state.field(), state.path_sd, state.can180);
 			path.insert(path.begin(), Oper::Hold);
 		}
 		out.pathCost = static_cast<int>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());

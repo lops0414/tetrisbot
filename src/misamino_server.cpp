@@ -154,6 +154,7 @@ std::string oper_convert(const std::vector<Oper>& path) {
 		case Oper::Hold: out.push_back('v'); break;
 		case Oper::Cw: out.push_back('z'); break;
 		case Oper::Ccw: out.push_back('c'); break;
+		case Oper::Rot180: out.push_back('x'); break;
 		default: break;
 		}
 	}
@@ -269,6 +270,7 @@ int main() {
 					.b2b = (req.b2b > 0),
 					.combo = static_cast<std::size_t>((std::max)(0, req.combo)),
 					.path_sd = false,
+					.can180 = (req.can180spin != 0),
 				};
 				auto& bot = get_bot(req.player);
 				bot.run(state, limit_ms);

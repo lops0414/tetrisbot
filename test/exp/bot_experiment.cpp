@@ -1411,14 +1411,14 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
 				TetrisMap m_self(10, 40), m_opp(10, 40);
 
-				// 33% 宗师镜像局（ZZZ L8 vs ZZZ L8）：高质量干净对局双边零中心残差示范
-				if (o.imitate_zzz && (g % 3) == 2) {
+				// 50% 宗师镜像局（ZZZ L8 vs ZZZ L8）：高质量干净对局双边零中心残差示范
+				if (o.imitate_zzz && (g & 1) == 1) {
 					pw::TetrisEnv p1(m_self, b_self.seq[0], Piece::None, true,
 						std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
-						static_cast<std::uint64_t>(game_seed) + 17ULL, nullptr);
+						static_cast<std::uint64_t>(game_seed) + 17ULL, nullptr, false, false, o.can180);
 					pw::TetrisEnv p2(m_opp, b_opp.seq[0], Piece::None, true,
 						std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
-						static_cast<std::uint64_t>(game_seed) + 29ULL, nullptr);
+						static_cast<std::uint64_t>(game_seed) + 29ULL, nullptr, false, false, o.can180);
 					std::vector<AdvStepRec> tr1, tr2;
 					tr1.reserve(static_cast<std::size_t>(o.pieces));
 					tr2.reserve(static_cast<std::size_t>(o.pieces));
@@ -1449,10 +1449,10 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 
 				pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
 					std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
-					static_cast<std::uint64_t>(game_seed) + 17ULL, nn, false, o.leaf_only_nnue);
+					static_cast<std::uint64_t>(game_seed) + 17ULL, nn, false, o.leaf_only_nnue, o.can180);
 				pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
 					std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
-					static_cast<std::uint64_t>(game_seed) + 29ULL, nullptr);
+					static_cast<std::uint64_t>(game_seed) + 29ULL, nullptr, false, false, o.can180);
 
 				std::vector<AdvStepRec> tr_self, tr_opp, tr_dagger;
 				tr_self.reserve(static_cast<std::size_t>(o.pieces));
@@ -1628,10 +1628,10 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 				TetrisMap m_self(10, 40), m_opp(10, 40);
 				pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
 					std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
-					static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), nn, false, o.leaf_only_nnue);
+					static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), nn, false, o.leaf_only_nnue, o.can180);
 				pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
 					std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
-					static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), nullptr);
+					static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), nullptr, false, false, o.can180);
 
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
 				double sum_step_holes = 0.0, sum_step_self_holes = 0.0, sum_step_opp_holes = 0.0, sum_step_cd = 0.0, sum_step_opp_cd = 0.0;
@@ -1837,9 +1837,9 @@ int run_sp_gen(const Options& o, const NNUEEngine* nn, const NNUEEngine* opp_nn)
 				const auto i1 = b1.slice6(1), i2 = b2.slice6(1);
 				TetrisMap m1(10, 40), m2(10, 40);
 				pw::TetrisEnv p1(m1, b1.seq[0], Piece::None, true, std::vector<Piece>(i1.begin(), i1.end()),
-					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 1ULL, nn, false, o.leaf_only_nnue);
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 1ULL, nn, false, o.leaf_only_nnue, o.can180);
 				pw::TetrisEnv p2(m2, b2.seq[0], Piece::None, true, std::vector<Piece>(i2.begin(), i2.end()),
-					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 2ULL, p2_nn, false, o.leaf_only_nnue);
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(game_seed) + 2ULL, p2_nn, false, o.leaf_only_nnue, o.can180);
 
 				std::vector<AdvStepRec> tr1, tr2;
 				tr1.reserve(static_cast<std::size_t>(o.pieces));
@@ -1917,9 +1917,9 @@ int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* 
 				const auto ic = b_c.slice6(1), io = b_o.slice6(1);
 				TetrisMap mc(10, 40), mo(10, 40);
 				pw::TetrisEnv env_c(mc, b_c.seq[0], Piece::None, true, std::vector<Piece>(ic.begin(), ic.end()),
-					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), cand_nn, false, o.leaf_only_nnue);
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), cand_nn, false, o.leaf_only_nnue, o.can180);
 				pw::TetrisEnv env_o(mo, b_o.seq[0], Piece::None, true, std::vector<Piece>(io.begin(), io.end()),
-					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), opp_nn, false, o.leaf_only_nnue);
+					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), opp_nn, false, o.leaf_only_nnue, o.can180);
 
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
 				LiveColorBoard lcb{};
@@ -1990,7 +1990,7 @@ int run_bench100(const Options& o, const NNUEEngine* nn) {
 	const auto init6 = bag.slice6(1);
 	TetrisMap map(10, 40);
 	pw::TetrisEnv env(map, bag.seq[0], Piece::None, true, std::vector<Piece>(init6.begin(), init6.end()),
-		0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(o.seed) + 1ULL, nn, false, o.leaf_only_nnue);
+		0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(o.seed) + 1ULL, nn, false, o.leaf_only_nnue, o.can180);
 
 	// 1) 微基准：纯 NNUEEngine::eval() 原始单次延迟（ns/eval）
 	double raw_eval_ns = 0.0;

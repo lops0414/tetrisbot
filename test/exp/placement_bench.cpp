@@ -39,6 +39,7 @@ std::set<std::uint64_t> naive_bfs(const TetrisMap& map, Piece piece) {
 		push(TetrisNode::shift(n, map, 1, 0), false);
 		push(TetrisNode::rotate<false>(n, map), true);
 		push(TetrisNode::rotate<true>(n, map), true);
+		push(TetrisNode::rotate180(n, map), true);
 	}
 	return lands;
 }

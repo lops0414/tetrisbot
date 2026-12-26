@@ -18,7 +18,7 @@ export inline constexpr int kBoardH = 40;
 export inline constexpr int kDefaultDySpawn = -18;
 
 export enum class Piece : int { Trash = -2, None = -1, O, I, T, L, J, S, Z };
-export enum class Oper { None = -1, Left, Right, SoftDrop, HardDrop, Hold, Cw, Ccw, DropToBottom };
+export enum class Oper { None = -1, Left, Right, SoftDrop, HardDrop, Hold, Cw, Ccw, DropToBottom, Rot180 };
 export enum class TSpinType { None = -1, TSpinMini, TSpin };
 
 export std::string to_string(const Oper&);
@@ -71,6 +71,8 @@ struct SRSAll {
 	std::array<std::array<ShapeInfo, 4>, 7> shapes{};
 	// kickDatas[is_I][rs*2 + is_cw] -> 4 组 (dx,dy) 非零踢墙偏移
 	std::array<std::array<std::array<int, 8>, 8>, 2> kicks{};
+	// 标准 SRS/TOJ/TETR.IO/MisaMino 180° 旋转踢墙表 (向上为 +y, rs: 0=N, 1=E, 2=S, 3=W)
+	std::array<std::array<std::array<int, 2>, 6>, 4> kicks180{};
 };
 
 consteval SRSAll build_srs_all() {
@@ -123,6 +125,12 @@ consteval SRSAll build_srs_all() {
 		{ 2, 0, -1, 0,  2, 1, -1,-2}, // 2->3 (CW)
 		{-2, 0,  1, 0, -2,-1,  1, 2}, // 3->2 (CCW)
 		{ 1, 0, -2, 0,  1,-2, -2, 1}, // 3->0 (CW)
+	}};
+	t.kicks180 = {{
+		{{{0, 0}, {0, 1},  {1, 1},  {-1, 1},  {1, 0},  {-1, 0}}}, // 0 -> 2
+		{{{0, 0}, {1, 0},  {1, 2},  {1, 1},   {0, 2},  {0, 1}}},  // 1 -> 3
+		{{{0, 0}, {0, -1}, {-1, -1},{1, -1},  {-1, 0}, {1, 0}}},  // 2 -> 0
+		{{{0, 0}, {-1, 0}, {-1, 2}, {-1, 1},  {0, 2},  {0, 1}}},  // 3 -> 1
 	}};
 	return t;
 }
@@ -409,6 +417,7 @@ export class TetrisNode {
 public:
 	static constexpr const auto& rotateDatas = kSRSAll.shapes;
 	static constexpr const auto& kickDatas = kSRSAll.kicks;
+	static constexpr const auto& kick180Datas = kSRSAll.kicks180;
 
 	Piece type = Piece::None;
 	int x = 0, y = 0, rs = 0;
@@ -560,6 +569,23 @@ public:
 		return std::nullopt;
 	}
 
+	// 标准 SRS/TOJ/TETR.IO 180° 旋转踢墙
+	static std::optional<TetrisNode> rotate180(const TetrisNode& tn, const TetrisMap& map) noexcept {
+		if (tn.type == Piece::O) return std::nullopt;
+		const int nr = (tn.rs + 2) & 3;
+		const auto& kd = kick180Datas[tn.rs & 3];
+		for (int k = 0; k < 6; ++k) {
+			const int nx = tn.x + kd[k][0], ny = tn.y + kd[k][1];
+			if (tn.check(map, nx, ny, nr)) {
+				TetrisNode out(tn.type, nx, ny, nr);
+				out.lastRotate = true;
+				out.kick4 = false;
+				return out;
+			}
+		}
+		return std::nullopt;
+	}
+
 	// 严格 SRS T-Spin / Mini 判定：3+ 角被占；两前角全占 OR 触发第 5 组踢墙(kick4) -> 完整 T-Spin，否则 Mini
 	template <bool save = false>
 	std::tuple<bool, bool> corner3(const TetrisMap& map) noexcept {
@@ -597,7 +623,7 @@ inline std::uint64_t fill_down(std::uint64_t r, std::uint64_t v) noexcept {
 }
 
 // 写入定长缓冲区 out[0..cap-1]，返回落点数量（完全零堆分配）
-inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* out, int cap) noexcept {
+inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* out, int cap, bool can180 = true) noexcept {
 	const int p = static_cast<int>(start.type);
 	if (p < 0 || p >= 7 || map.width != kBoardW) return 0;
 	constexpr int kYBias = 2;
@@ -743,6 +769,23 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 							if (add) { reach[nr2][nix] |= fill_down(add, valid[nr2][nix]); any_change |= add; }
 						}
 					}
+					if (can180) {
+						const int nr180 = (r + 2) & 3;
+						const auto& kd180 = kSRSAll.kicks180[r];
+						std::uint64_t rem180 = frontier;
+						for (int k = 0; k < 6 && rem180; ++k) {
+							const int nx = x + kd180[k][0], dy = kd180[k][1];
+							const int nix = nx + kXBias;
+							if (static_cast<unsigned>(nix) >= 12U) continue;
+							const std::uint64_t sh = (dy >= 0) ? (rem180 << dy) : (rem180 >> -dy);
+							const std::uint64_t hit = sh & valid[nr180][nix];
+							if (!hit) continue;
+							rem180 &= ~((dy >= 0) ? (hit >> dy) : (hit << -dy));
+							if (is_t) rot_reach[nr180][nix] |= hit;
+							const std::uint64_t add = hit & ~reach[nr180][nix];
+							if (add) { reach[nr180][nix] |= fill_down(add, valid[nr180][nix]); any_change |= add; }
+						}
+					}
 				}
 			}
 			if (!any_change) break;
@@ -801,7 +844,7 @@ inline std::array<Pos, 4> cells(Piece piece, const Action& act) noexcept {
 }
 inline std::vector<Action> enumerate(const TetrisMap& map, Piece piece, bool = true, bool = false) {
 	TetrisNode buf[128];
-	const int n = movegen::enumerate(map, TetrisNode::spawn(piece, &map, 0), buf, 128);
+	const int n = movegen::enumerate(map, TetrisNode::spawn(piece, &map, 0), buf, 128, false);
 	std::vector<Action> out;
 	out.reserve(n);
 	for (int i = 0; i < n; ++i) {

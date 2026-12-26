@@ -1040,6 +1040,82 @@ void test_v7_anti_idle_and_combo_tempo() {
 	aver::verify(hm_two.cavities >= 2 && hm_two.extra_blocker > 0, "多层掩埋垃圾井必须检出 extra_blocker > 0");
 }
 
+void test_180_kick_and_pathfinding() {
+	// Verify TetrisNode::rotate180, movegen::enumerate(..., true) vs false, and Search::make_path Oper::Rot180
+	// Standard 180° kick test: L/J/T piece in a pocket where 0->2 via (dx=0, dy=0) or (0,1) works while 90° spins are blocked by a roof.
+	// Build a narrow T-spin / 180° overhang slot using RULE-10 top-down rows (LSB = x=0, MSB = x=9):
+	TetrisMap map(10, 40);
+	constexpr std::uint64_t rows_td[] = {
+		0b1111000111ULL, // y5 顶 (x=3,4,5 open corridor)
+		0b1111000111ULL, // y4
+		0b1111001111ULL, // y3 (x=3 blocked overhang, x=4,5 open)
+		0b1110000111ULL, // y2 (x=3,4,5,6 open pocket)
+		0b1111001111ULL, // y1 (floor at x=3,6; pocket x=4,5)
+		0b1111111111ULL, // y0 底
+	};
+	constexpr int top = static_cast<int>(std::size(rows_td)) - 1;
+	for (int i = 0; i <= top; ++i) map.set_row(top - i, rows_td[i]);
+	map.update();
+
+	// Also verify rotate180 API directly on open board for all non-O pieces
+	TetrisMap open_map(10, 40);
+	for (Piece p : { Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z }) {
+		const TetrisNode sp = TetrisNode::spawn(p, &open_map, kDefaultDySpawn);
+		const auto r180 = TetrisNode::rotate180(sp, open_map);
+		aver::verify(r180.has_value() && r180->rs == 2 && r180->lastRotate, "非 O 方块空盘 rotate180 必须成功且置 lastRotate");
+	}
+	aver::verify(!TetrisNode::rotate180(TetrisNode::spawn(Piece::O, &open_map, kDefaultDySpawn), open_map).has_value(),
+		"O 方块 rotate180 必须返回 nullopt");
+
+	// Directly verify a 180°-kick tuck landing unreachable by 90°-only movegen using Piece::L:
+	// In kSRSAll: L rs=0 = (0,1)(1,1)(2,1)(2,2), rs=2 = (0,1)(1,1)(2,1)(0,0).
+	// Open cells: (6,2), (4..6,1), (4,0). All other cells filled!
+	// Wait: add a top entrance shaft? Even simpler: start L at (4,0,rs=0) directly in the cavity.
+	// Neither 90° CW nor CCW (including all 4 SRS kicks) fits in {(6,2), (4..6,1), (4,0)},
+	// while 180° kick 0 (0,0) flips L(4,0,rs=0) -> L(4,0,rs=2) cleanly!
+	TetrisMap kmap(10, 40);
+	constexpr std::uint64_t krows[] = {
+		0b1111111111ULL, // y3 顶
+		0b1110111111ULL, // y2 (only x=6 open)
+		0b1110001111ULL, // y1 (x=4,5,6 open)
+		0b1111101111ULL, // y0 底 (only x=4 open)
+	};
+	constexpr int ktop = static_cast<int>(std::size(krows)) - 1;
+	for (int i = 0; i <= ktop; ++i) kmap.set_row(ktop - i, krows[i]);
+	kmap.update();
+
+	const TetrisNode start_l(Piece::L, 4, 0, 0);
+	aver::verify(start_l.check(kmap), "180° kick fixture 起始 L(4,0,rs=0) 必须合法");
+	aver::verify(!TetrisNode::rotate<true>(start_l, kmap).has_value()
+		&& !TetrisNode::rotate<false>(start_l, kmap).has_value(),
+		"Fixture 校验：90° CW/CCW 在该狭缝必须均被阻挡");
+
+	TetrisNode buf90[128]{}, buf180[128]{};
+	const int n90 = movegen::enumerate(kmap, start_l, buf90, 128, false);
+	const int n180 = movegen::enumerate(kmap, start_l, buf180, 128, true);
+	const TetrisNode target_180(Piece::L, 4, 0, 2);
+	bool found_90 = false, found_180 = false;
+	for (int i = 0; i < n90; ++i) if (buf90[i] == target_180) found_90 = true;
+	for (int i = 0; i < n180; ++i) if (buf180[i] == target_180) found_180 = true;
+	aver::verify(!found_90 && found_180, "movegen::enumerate(..., true) 必须检出 90° 无法到达的 180° 落点");
+
+	const auto path = Search::make_path(start_l, target_180, kmap, false, true);
+	aver::verify(!path.empty() && std::find(path.begin(), path.end(), Oper::Rot180) != path.end(),
+		"Search::make_path 必须生成包含 Oper::Rot180 的合法路径");
+	TetrisNode sim = start_l;
+	for (Oper op : path) {
+		if (op == Oper::Left) sim = *TetrisNode::shift(sim, kmap, -1, 0);
+		else if (op == Oper::Right) sim = *TetrisNode::shift(sim, kmap, 1, 0);
+		else if (op == Oper::SoftDrop) sim = *TetrisNode::shift(sim, kmap, 0, -1);
+		else if (op == Oper::DropToBottom) sim.y -= sim.getDrop(kmap);
+		else if (op == Oper::Cw) sim = *TetrisNode::rotate<true>(sim, kmap);
+		else if (op == Oper::Ccw) sim = *TetrisNode::rotate<false>(sim, kmap);
+		else if (op == Oper::Rot180) sim = *TetrisNode::rotate180(sim, kmap);
+		else if (op == Oper::HardDrop) sim.y -= sim.getDrop(kmap);
+	}
+	aver::verify(sim == target_180, "执行含 Oper::Rot180 路径后必须精确到达目标落点");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1076,6 +1152,7 @@ int main() {
 	test_anti_bridge_cave_and_floating_overhang();
 	test_v6_breakthrough_fixes();
 	test_v7_anti_idle_and_combo_tempo();
+	test_180_kick_and_pathfinding();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

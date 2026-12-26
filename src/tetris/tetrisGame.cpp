@@ -119,6 +119,7 @@ bool TetrisGame::opers(Oper a) {
 	case Oper::HardDrop: return hardDrop();
 	case Oper::Cw: return cw();
 	case Oper::Ccw: return ccw();
+	case Oper::Rot180: return rot180();
 	case Oper::Hold: return hold();
 	case Oper::DropToBottom: return dropToBottom();
 	default: return false;
@@ -169,6 +170,14 @@ bool TetrisGame::ccw() {
 bool TetrisGame::cw() {
 	if (auto v = TetrisNode::rotate<true>(tn, map)) {
 		if (!gd.isReplay) record.add(Oper::Cw, record.timeRecord());
+		tn = *v; return true;
+	}
+	return false;
+}
+
+bool TetrisGame::rot180() {
+	if (auto v = TetrisNode::rotate180(tn, map)) {
+		if (!gd.isReplay) record.add(Oper::Rot180, record.timeRecord());
 		tn = *v; return true;
 	}
 	return false;
