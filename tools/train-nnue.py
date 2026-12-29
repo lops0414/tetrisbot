@@ -441,12 +441,13 @@ def main():
     ap.add_argument("--epochs", type=int, default=32)
     ap.add_argument("--batch-groups", type=int, default=2048)
     ap.add_argument("--max-k", type=int, default=16)
-    ap.add_argument("--max-groups", type=int, default=360000)
+    ap.add_argument("--max-groups", type=int, default=420000)
     ap.add_argument("--lr", type=float, default=3.0e-3)
     ap.add_argument("--h1", type=int, default=H1, choices=[128, 256, 512])
     ap.add_argument("--h2", type=int, default=H2, choices=[32, 64])
     ap.add_argument("--h3", type=int, default=H3, choices=[32, 64])
     ap.add_argument("--dropout", type=float, default=0.10)
+    ap.add_argument("--val-weight", type=float, default=1.25)
     ap.add_argument("--patience", type=int, default=5)
     ap.add_argument("--min-epochs", type=int, default=8)
     ap.add_argument("--escape-mode", choices=["none", "perturb", "fresh"], default="none")
@@ -524,11 +525,11 @@ def main():
     # Freeze sparse row_res briefly on fresh/escape starts so dense row_proj + vertical ctx generalize first
     res_freeze = args.res_freeze_epochs
     if res_freeze == 0 and (not loaded or args.escape_mode in ("fresh", "perturb")):
-        res_freeze = 4
+        res_freeze = 3
 
-    # Decoupled param groups: heavy regularization + low LR on 10.5M sparse row_res; brisk LR on dense core
+    # Decoupled param groups: strong regularization on 10.5M sparse row_res; brisk LR on dense core
     param_groups = [
-        {"params": [model.row_res], "weight_decay": 0.20, "lr": args.lr * 0.05},
+        {"params": [model.row_res], "weight_decay": 0.15, "lr": args.lr * 0.08},
         {"params": [model.row_proj, model.ctx_emb.weight, model.bias0], "weight_decay": 2e-3, "lr": args.lr},
         {"params": [p for n, p in model.named_parameters()
                     if n not in ("row_res", "row_proj", "ctx_emb.weight", "bias0")],
@@ -538,12 +539,12 @@ def main():
 
     steps_per_ep = max(1, math.ceil(tr_n / eff_batch))
     warmup_steps = max(1, int(steps_per_ep * 1.5))
-    # SGDR (Cosine Annealing with Warm Restarts): Cycle 1 = 10 ep, Cycle 2 = 20 ep -> escapes local minima!
-    t0_steps = max(steps_per_ep * 10, warmup_steps + 1)
-    sched_cos = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        opt, T_0=t0_steps, T_mult=2, eta_min=args.lr * 0.04
+    total_steps = max(warmup_steps + 1, steps_per_ep * args.epochs)
+    # Smooth single-cycle Cosine Annealing across full training budget (avoids SGDR restart killing EarlyStop at ep15!)
+    sched_cos = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, total_steps - warmup_steps), eta_min=args.lr * 0.02
     )
-    ema = ModelEMA(model, decay=0.985)
+    ema = ModelEMA(model, decay=0.99)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     base_lrs = [pg["lr"] for pg in opt.param_groups]
 
@@ -613,7 +614,7 @@ def main():
 
             loss_v = 0.85 * loss_v_abs + 0.45 * loss_v_rel
             pol_mean = (pl.masked_fill(~msk, 0.0).sum() / msk.float().sum().clamp_min(1.0))
-            loss = loss_p + 1.25 * loss_v + 0.015 * loss_v_rank + 0.02 * pol_mean.pow(2)
+            loss = loss_p + args.val_weight * loss_v + 0.015 * loss_v_rank + 0.02 * pol_mean.pow(2)
             if augment and anchor_params and args.anchor_lambda > 0.0:
                 anchor_pen = torch.zeros((), device=device, dtype=torch.float32)
                 for n, p in net.named_parameters():
@@ -732,7 +733,7 @@ def main():
                 for pg, blr in zip(opt.param_groups, base_lrs):
                     pg["lr"] = blr * (0.1 + 0.9 * w)
             else:
-                sched_cos.step(global_step - warmup_steps)
+                sched_cos.step()
 
             opt.zero_grad(set_to_none=True)
             loss, lp, lv, a1, _, _ = eval_batch(model, order[i : i + eff_batch], augment=True)

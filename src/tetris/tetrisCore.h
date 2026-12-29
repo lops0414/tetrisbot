@@ -225,9 +225,9 @@ struct CredibleInterval { double mean, std_dev, lower_95, upper_95; };
 
 template <bool Cont = true>
 struct Belief {
-	double mu0 = 0.0, n0 = 0.0, var0 = 9.0, obs_n = 0.0, obs_sum = 0.0, obs_m2 = 0.0;
+	double mu0 = 0.0, n0 = 0.0, var0 = 900.0, obs_n = 0.0, obs_sum = 0.0, obs_m2 = 0.0;
 
-	void init_root() noexcept { mu0 = Cont ? 0.0 : 0.5; n0 = Cont ? 0.0 : 2.0; var0 = Cont ? 9.0 : 1.0; obs_n = obs_sum = obs_m2 = 0.0; }
+	void init_root() noexcept { mu0 = Cont ? 0.0 : 0.5; n0 = Cont ? 0.0 : 2.0; var0 = Cont ? 900.0 : 1.0; obs_n = obs_sum = obs_m2 = 0.0; }
 	void init_child(double m, double s, double pv) noexcept {
 		mu0 = Cont ? m : std::clamp(m, 1e-4, 1.0 - 1e-4);
 		n0 = (std::max)(1.0, s); var0 = (std::max)(1e-6, pv); obs_n = obs_sum = obs_m2 = 0.0;
@@ -270,7 +270,8 @@ struct Belief {
 	[[nodiscard]] double var_scale() const noexcept {
 		const double a = 2.0 + 0.5 * (n0 + obs_n);
 		const double gap = (obs_n > 0.0 && n0 > 0.0) ? (n0 * obs_n * (obs_sum - mu0) * (obs_sum - mu0)) / (2.0 * (n0 + obs_n)) : 0.0;
-		return (var0 * (1.0 + 0.5 * n0) + 0.5 * obs_m2 + gap) / (std::max)(1.0, a - 1.0);
+		const double emp = (var0 * (1.0 + 0.5 * n0) + 0.5 * obs_m2 + gap) / (std::max)(1.0, a - 1.0);
+		return (std::max)(emp, 0.25 * var0);
 	}
 	[[nodiscard]] double sample(FastRNG& rng, double tau) const noexcept {
 		const double eff = (std::max)(1.0, n0 + obs_n), vs = var_scale();
@@ -287,9 +288,9 @@ struct Belief {
 };
 
 struct Schedule {
-	double omega = 1.0, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
+	double omega = 0.65, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
 	double n0_min = 1.0, n0_max = 4.0, child_n0_cap = 2.0, pw_coef = 2.0, pw_pow = 0.42;
-	double anytime_eps_coef = 0.02;
+	double anytime_eps_coef = 0.25;
 
 	double tau(double p) const noexcept { return (std::min)(tau_max, std::pow(1.0 - p, -omega)); }
 	double kappa(double p, std::size_t n) const noexcept {
@@ -684,19 +685,19 @@ namespace detail {
 inline double sigmoid(double x) noexcept { return 1.0 / (1.0 + std::exp(-x)); }
 inline double silu(double x) noexcept { return x * sigmoid(x); }
 
-// 1) TSD 精确屋檐检测（要求真实 3 角 + 明确左/右悬檐 + 天空通路 + 物理合法占位；利用 hole_cols 位掩码无损跳剪）
+// 1) TSD 精确屋檐检测（要求真实 3 角 + 明确左/右悬檐 + 天空通路 + 物理合法占位；位迭代 hole_cols 零空转）
 inline std::optional<TetrisNode> tslot_tsd(const TetrisMap& map, std::uint16_t hole_cols = 0x3FFU) noexcept {
 	if (map.roof < 2 || hole_cols == 0U) return std::nullopt;
-	for (int x = 0; x < map.width - 2; ++x) {
-		if (!((hole_cols >> x) & 1U)) continue;
+	for (unsigned m = hole_cols & 0xFFU; m; m &= m - 1U) {
+		const int x = std::countr_zero(m);
 		const int h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
 		if (h2 >= 0 && h1 <= h2 - 1 && map(x, h2) && !map(x, h2 + 1) && map(x, h2 + 2)) {
 			const TetrisNode t(Piece::T, x, h2, 2);
 			if (t.check(map)) return t;
 		}
 	}
-	for (int x = 0; x < map.width - 2; ++x) {
-		if (!((hole_cols >> (x + 2)) & 1U)) continue;
+	for (unsigned m = (hole_cols >> 2) & 0xFFU; m; m &= m - 1U) {
+		const int x = std::countr_zero(m);
 		const int h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1;
 		if (h0 >= 0 && h1 <= h0 - 1 && map(x + 2, h0) && !map(x + 2, h0 + 1) && map(x + 2, h0 + 2)) {
 			const TetrisNode t(Piece::T, x, h0, 2);
@@ -706,10 +707,12 @@ inline std::optional<TetrisNode> tslot_tsd(const TetrisMap& map, std::uint16_t h
 	return std::nullopt;
 }
 
-// 2) TST / STSD / Imperial Cross 竖井入口与屋檐检测（精确复现 main 分支几何条件；利用 hole_cols 位掩码无损跳剪）
+// 2) TST / STSD / Imperial Cross 竖井入口与屋檐检测（精确复现 main 分支几何条件；位迭代 hole_cols 零空转）
 inline std::optional<TetrisNode> tslot_tst(const TetrisMap& map, std::uint16_t hole_cols = 0x3FFU) noexcept {
 	if (map.roof < 4 || hole_cols == 0U) return std::nullopt;
-	for (int x = 0; x < map.width - 2; ++x) {
+	const unsigned cand = (hole_cols | (hole_cols >> 2)) & 0xFFU;
+	for (unsigned m = cand; m; m &= m - 1U) {
+		const int x = std::countr_zero(m);
 		const int h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
 		if (h1 >= 2 && h0 <= h1 && h1 < h2) {
 			if (!((hole_cols >> (x + 2)) & 1U)) continue;
@@ -1048,7 +1051,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int ren, int rem_garb,
 	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
-	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true) noexcept {
+	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true,
+	int pre_cd = -1) noexcept {
 	const bool has_t_next = (cur_p == Piece::T) || (next_q[0] == Piece::T) || (next_q[1] == Piece::T)
 		|| (next_q[2] == Piece::T) || (next_q[3] == Piece::T) || (next_q[4] == Piece::T);
 	const int tier = detail::tier_of(eff_mh, rem_garb, w);
@@ -1115,13 +1119,14 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		const int* tab = (tier == 1) ? w.tslot_cheese : w.tslot_safe;
 		paper_ts_bonus += double(ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3]);
 		if (ts_info.partial_roof > 0) paper_ts_bonus += double(tab[std::clamp(ts_info.partial_lines, 0, 1)]);
-		// SwiGLU 自门控复合 T-Slot 奖励：高度相对动态危急线越安全，复合结构（STSD/Imperial Cross/DT/BT/C-Spin）激励越强
-		const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
+		// SwiGLU 自门控复合 T-Slot 奖励：仅在确实命中复合/桥梁 T-Slot 时才计算 sigmoid，避免 99% 普通盘面白跑 std::exp！
 		if (ts_info.compound > 0) {
+			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
 			const double swiglu = detail::silu(double(ts_info.compound)) * safe_gate;
 			paper_ts_bonus += double(w.compound_tslot_bonus) * swiglu;
 		}
 		else if (ts_info.count >= 1 && ts_info.partial_roof > 0) {
+			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
 			paper_ts_bonus += double(w.compound_bridge_bonus) * safe_gate;
 		}
 		if (t_supply > 0 && ts_info.count > 0) paper_ts_bonus += 55.0 * double((std::min)(t_supply, ts_info.count));
@@ -1242,10 +1247,10 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 			}
 		}
 	}
-	// clear_dist 防御反打准备度 & 续爆势能（仅在高危压顶期或真实 2+ 连击时计算一次）
+	// clear_dist 防御反打准备度 & 续爆势能（仅在高危压顶期或真实 2+ 连击时计算一次；若上层已算且未做虚拟清行直接复用）
 	int cd_leaf = 1;
 	if (mh >= 11 || rem_garb >= 3 || ren >= 2) {
-		cd_leaf = compute_clear_dist_raw(work.data, h, maxh_w, cur_nid, hold_nid);
+		cd_leaf = (pre_cd > 0 && work_ptr == &nm) ? pre_cd : compute_clear_dist_raw(work.data, h, maxh_w, cur_nid, hold_nid);
 	}
 	if (mh >= 11 || rem_garb >= 3) {
 		if (cd_leaf > 1) {
@@ -1609,11 +1614,9 @@ public:
 			for (int i = 0; i < keep_n; ++i) {
 				const int uh = picked[i].a.use_hold ? 1 : 0;
 				if (!pre_ready[uh]) {
-					Piece nh = Piece::None, ncur = Piece::None;
-					const auto nq = next_preview_after(uh != 0, nh, ncur);
-					pre_ncur[uh] = nnue_piece(ncur);
-					pre_nh[uh] = nnue_piece(nh);
-					for (int j = 0; j < 5; ++j) pre_nq[uh][j] = nnue_piece(nq[j]);
+					pre_ncur[uh] = nnue_piece(pre_ncur_p[uh]);
+					pre_nh[uh] = nnue_piece(pre_nh_p[uh]);
+					for (int j = 0; j < 5; ++j) pre_nq[uh][j] = nnue_piece(pre_nq_p[uh][j]);
 					full_nnue_->copy_acc(pre_acc[uh], nnue_acc_);
 					full_nnue_->add_queue_ctx(pre_acc[uh], pre_ncur[uh], pre_nh[uh], pre_nq[uh]);
 					pre_ready[uh] = true;
@@ -1965,29 +1968,31 @@ public:
 		std::array<Piece, 5> pre_nq_p[2]{};
 		for (int uh = 0; uh < 2; ++uh) pre_nq_p[uh] = next_preview_after(uh != 0, pre_nh_p[uh], pre_ncur_p[uh]);
 
-		// 统一 NNUE 叶节点缩放常量（v11: 依赖单调 pol_logit，压制高度倒挂 value；严格同步于 best_1ply_horizon 与 leaf_board_score）
+		// 统一 NNUE 叶节点缩放常量（v11/v12 实证最稳平衡：严格同步于 best_1ply_horizon 与 leaf_board_score）
 		static constexpr double kHeurLeafScale = 0.72;
 		static constexpr double kNnPolScale = 2.6;
 		static constexpr double kNnValScale = 0.8;
 		static constexpr double kNnLeafCap = 9.5;
 
-		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-10 safe / any 供 Stage B Residual NNUE 精排
+		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-10 safe / any 供 Stage B Residual NNUE 精排（缓存盘面消除二次拷贝/消行）
 		struct HCand {
 			int idx = 0;
 			double heur_v = -1e30, acc_eff = 0.0, heur_leaf_b = 0.0;
 			int eff_mh = 0, tot_risen = 0, clear = 0, spin = 0, b2b = 0, combo = 0, rem_after = 0;
 			bool pc = false;
+			TetrisMap nm{};
 		};
-		auto insert_top10 = [](HCand arr[10], int& cnt, const HCand& c) noexcept {
-			if (cnt == 10 && c.heur_v <= arr[9].heur_v) return;
-			int pos = (cnt < 10) ? cnt++ : 9;
+		static constexpr int kHTop = 10;
+		auto insert_top10 = [](HCand arr[kHTop], int& cnt, const HCand& c) noexcept {
+			if (cnt == kHTop && c.heur_v <= arr[kHTop - 1].heur_v) return;
+			int pos = (cnt < kHTop) ? cnt++ : (kHTop - 1);
 			while (pos > 0 && c.heur_v > arr[pos - 1].heur_v) {
 				arr[pos] = arr[pos - 1];
 				--pos;
 			}
 			arr[pos] = c;
 		};
-		HCand top_safe[10]{}, top_any[10]{};
+		HCand top_safe[kHTop]{}, top_any[kHTop]{};
 		int n_safe = 0, n_any = 0;
 		double best_safe = -1e30, best_any = -1e30;
 		bool any_safe = false, any_alive = false;
@@ -2032,7 +2037,8 @@ public:
 			any_alive = true;
 			const bool safe_up = !under_up || (clear > 0 || (nm.roof + risen_garb_ + rem <= kVisibleH + 1 && sroof + risen_garb_ + rem <= spawn_y()));
 			const auto hs = detail::compute_fast_hole_stats(nm);
-			const int post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2))
+			const bool need_post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2));
+			const int post_cd = need_post_cd
 				? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
 				: 1;
 			double step_acc = evaluate_action(act.land, act.use_hold, clear,
@@ -2051,14 +2057,19 @@ public:
 			const double tempo_pen = chain_tempo_penalty(next_d, next_chain_atk, next_dry, hs.raw_holes, eff_mh, rem, pc_run);
 			const double acc_eff = search_acc_ + step_acc / 100.0 + tempo_pen;
 			const double heur_leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem,
-				nh, ncur, nq, bag_mask_, weights_, nullptr, 1, &hs, false) / 100.0;
+				nh, ncur, nq, bag_mask_, weights_, nullptr, 1, &hs, false, need_post_cd ? post_cd : -1) / 100.0;
 			double leaf_b = use_full_nn ? (kHeurLeafScale * heur_leaf_b) : heur_leaf_b;
 			if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 			const double v = fair_node_score(acc_eff, leaf_b, root_board, next_d, prior_rate);
 			if (use_full_nn) {
-				const HCand cand{ i, v, acc_eff, heur_leaf_b, eff_mh, tot_risen, clear, spin, st.b2b > 0 ? 1 : 0, st.combo, rem_after, pc };
-				insert_top10(top_any, n_any, cand);
-				if (safe_up) { any_safe = true; insert_top10(top_safe, n_safe, cand); }
+				const bool in_any = (n_any < kHTop || v > top_any[kHTop - 1].heur_v);
+				const bool in_safe = safe_up && (n_safe < kHTop || v > top_safe[kHTop - 1].heur_v);
+				if (safe_up) any_safe = true;
+				if (in_any || in_safe) {
+					HCand cand{ i, v, acc_eff, heur_leaf_b, eff_mh, tot_risen, clear, spin, st.b2b > 0 ? 1 : 0, st.combo, rem_after, pc, nm };
+					if (in_any) insert_top10(top_any, n_any, cand);
+					if (in_safe) insert_top10(top_safe, n_safe, cand);
+				}
 			}
 			else {
 				if (safe_up) {
@@ -2080,7 +2091,7 @@ public:
 			return res_v;
 		}
 
-		// Stage B：仅对 Top-10 终层决赛候选运行 MaxEnt-IRL Residual NNUE 修正（惰性累加器 + 精确分支定界剪枝）
+		// Stage B：仅对 Top-10 终层决赛候选运行 MaxEnt-IRL Residual NNUE 修正（复用 Stage A 盘面 + 惰性累加器 + 精确分支定界剪枝）
 		NNUEAcc pre_acc[2]{};
 		std::uint8_t pre_ncur[2]{}, pre_nh[2]{}, pre_nq[2][5]{};
 		for (int uh = 0; uh < 2; ++uh) {
@@ -2097,22 +2108,19 @@ public:
 			const HCand& c = arr[k];
 			if (k > 0 && c.heur_v + kNnLeafCap <= best_nn) break;
 			const Action& act = raw[c.idx];
-			TetrisMap nm = map_;
-			int touched[4]{ -1, -1, -1, -1 }, tn = 0;
-			for (const auto& pt : act.land.data().points) {
-				const int gy = act.land.y + pt.y;
-				if (static_cast<unsigned>(gy) < kVisibleH) {
-					bool seen = false;
-					for (int j = 0; j < tn; ++j) if (touched[j] == gy) seen = true;
-					if (!seen) touched[tn++] = gy;
-				}
-			}
-			(void)act.land.attach<false>(nm);
-			if (c.clear > 0) (void)nm.clear_lines();
 			const int uh = act.use_hold ? 1 : 0;
 			NNUEAcc tmp;
 			const bool use_pre = (c.clear == 0);
 			if (use_pre) {
+				int touched[4]{ -1, -1, -1, -1 }, tn = 0;
+				for (const auto& pt : act.land.data().points) {
+					const int gy = act.land.y + pt.y;
+					if (static_cast<unsigned>(gy) < kVisibleH) {
+						bool seen = false;
+						for (int j = 0; j < tn; ++j) if (touched[j] == gy) seen = true;
+						if (!seen) touched[tn++] = gy;
+					}
+				}
 				if (!acc_ready) { ensure_nnue_acc(); acc_ready = true; }
 				if (!pre_ready[uh]) {
 					full_nnue_->copy_acc(pre_acc[uh], nnue_acc_);
@@ -2122,18 +2130,18 @@ public:
 				full_nnue_->copy_acc(tmp, pre_acc[uh]);
 				for (int j = 0; j < tn; ++j) {
 					const int r = touched[j];
-					const std::uint16_t rowm = static_cast<std::uint16_t>(nm.row(r) & 0x3FFU);
+					const std::uint16_t rowm = static_cast<std::uint16_t>(c.nm.row(r) & 0x3FFU);
 					full_nnue_->apply_row_delta(tmp, r, nnue_rows_[r], rowm);
 				}
 			}
 			else {
 				std::uint16_t r20[20];
-				nm.to_rows20(r20);
-				full_nnue_->refresh_board(tmp, r20, nm.roof);
+				c.nm.to_rows20(r20);
+				full_nnue_->refresh_board(tmp, r20, c.nm.roof);
 			}
 			const std::uint8_t meta = static_cast<std::uint8_t>(((std::min)(4, c.clear) & 7)
 				| ((static_cast<unsigned>(c.spin) & 3U) << 3) | (act.use_hold ? 32U : 0U) | (c.pc ? 64U : 0U));
-			const auto out = full_nnue_->eval(tmp, nm.data, pre_ncur[uh], pre_nh[uh], pre_nq[uh],
+			const auto out = full_nnue_->eval(tmp, c.nm.data, pre_ncur[uh], pre_nh[uh], pre_nq[uh],
 				static_cast<std::uint8_t>(c.b2b), static_cast<std::uint8_t>((std::min)(7, c.combo)),
 				static_cast<std::uint8_t>((std::min)(9, c.rem_after)),
 				static_cast<std::uint8_t>((std::min)(19, c.eff_mh)), meta, use_pre);
@@ -2591,14 +2599,15 @@ private:
 
 		const auto hs = detail::compute_fast_hole_stats(nm);
 		bool has_sp = false;
-		const int post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2))
+		const bool need_post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2));
+		const int post_cd = need_post_cd
 			? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
 			: 1;
 		// 1-ply 候选排序：零拷贝 2D 几何/TSlot 启发式基座 +（若加载）Residual NNUE 策略/价值残差修正
 		const double step_acc = evaluate_action(act.land, act.use_hold, clear,
 			b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
 			hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_holes, pre_raw_holes, pre_top_blk, hs.top_hole_blk, post_cd);
-		double leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, nq, bag_mask_, weights_, &has_sp, max_ts_iters, &hs, use_tt);
+		double leaf_b = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, nq, bag_mask_, weights_, &has_sp, max_ts_iters, &hs, use_tt, need_post_cd ? post_cd : -1);
 		if (tot_risen >= 3 && eff_mh >= 15 && leaf_b > 0.0) leaf_b /= (1.0 + 0.15 * double(tot_risen));
 		const double heur_1ply = (step_acc + leaf_b) / 100.0;
 
@@ -3025,6 +3034,12 @@ private:
 							out.cached_cids[k] = (oc != kInvalidNode && oc < used) ? remap[oc] : kInvalidNode;
 						}
 						out.next_untried = 0;
+						// 仅对根节点 (ni == 0, 1 节点/步, <0.02% 开销) 刷新全量 6 块预览 NNUE 候选并无损重连既有子树，
+						// 彻底杜绝深层继承根丢失 nnRk=0/1 走法（绝不刷新 d1..d4 以保持全速继承）！
+						if (ni == 0) {
+							out.cached_key = 0ULL;
+							out.cached_count = 0;
+						}
 						md = (std::max)(md, out.depth);
 					}
 					// 按 BFS 顺序重建兄弟链表（保证所有保留父子链接 100% 有效）
@@ -3223,7 +3238,7 @@ private:
 			std::size_t horizon_depth, bool do_plunge) noexcept {
 			auto& arena = dyn.arena();
 			std::uint32_t cur_id = rid;
-			const double det_blend = 0.25 + 0.45 * p;
+			const double det_blend = 0.55 * p * p;
 			while (!arena[cur_id].terminal && !arena[cur_id].dead && !arena[cur_id].solved) {
 				if (arena[cur_id].depth >= horizon_depth) return cur_id;
 				if (env.is_terminal()) {
@@ -3265,6 +3280,16 @@ private:
 					for (int i = 0; i < n; ++i) {
 						u.cached_cids[i] = kInvalidNode;
 						u.cached_priors[i] = static_cast<float>(std::clamp((raw_sc[i] - top_sc) * 0.25, -4.0, 0.0));
+					}
+					for (std::uint32_t existing = u.first_child; existing != kInvalidNode; existing = arena[existing].next_sibling) {
+						const auto& ea = arena[existing].action;
+						for (int i = 0; i < n; ++i) {
+							if (u.cached_cids[i] == kInvalidNode && u.cached_acts[i] == ea) {
+								u.cached_cids[i] = existing;
+								if (u.depth == 0) arena[existing].root_pol_bonus = u.cached_pol_bonus[i];
+								break;
+							}
+						}
 					}
 				}
 
@@ -3336,6 +3361,33 @@ private:
 							slot, u.cached_priors[slot], u.cached_meta[slot]);
 					}
 
+					// 分层先验防饿死保护：d0 Top-6 (<=24) + d1 Top-4 (<=8) + d2 Top-3 (<=4)，根治多步 TSD/TST/PC 构筑被浅层 PV-Plunge 饿死
+					if (u.depth <= 2 && p < 0.70
+						&& (u.depth == 0 || (u.depth == 1 && lv >= 12) || (u.depth == 2 && lv >= 8))) {
+						const std::size_t min_top_v = (u.depth == 0)
+							? (std::min)(std::size_t{ 24 }, lv / 12 + 4)
+							: ((u.depth == 1)
+								? (std::min)(std::size_t{ 8 }, lv / 10 + 2)
+								: (std::min)(std::size_t{ 4 }, lv / 8 + 2));
+						std::uint32_t starved = kInvalidNode;
+						std::size_t starved_n = min_top_v;
+						const int check_lim = (std::min)(u.depth == 0 ? 6 : (u.depth == 1 ? 4 : 3), static_cast<int>(u.cached_count));
+						for (int i = 0; i < check_lim; ++i) {
+							const std::uint32_t cid = u.cached_cids[i];
+							if (cid != kInvalidNode && !arena[cid].dead && !arena[cid].solved
+								&& (!under_up || !any_safe || arena[cid].safe_vs_up)
+								&& arena[cid].n < starved_n) {
+								starved = cid;
+								starved_n = arena[cid].n;
+							}
+						}
+						if (starved != kInvalidNode) {
+							env.step(arena[starved].action);
+							cur_id = starved;
+							continue;
+						}
+					}
+
 					if (rng.u01() < static_ctx.schedule.anytime_eps_coef / std::sqrt(double(lv) + 1.0)) {
 						const std::uint32_t rc = act_cids[rng() % static_cast<unsigned>(nc)];
 						env.step(arena[rc].action);
@@ -3349,8 +3401,10 @@ private:
 					for (int i = 0; i < nc; ++i) {
 						const TreeNode& ch = arena[act_cids[i]];
 						const double lam = double(ch.n) / (double(ch.n) + kap);
+						const double ch_m = ch.belief.mean();
 						const double ts = ch.belief.sample(rng, tau);
-						const double shrunk_ts = lam * ts + (1.0 - lam) * amu;
+						// 分层贝叶斯收缩仅作用于后验均值，完整保留未充分访问子节点的汤普森探索方差，根治单分支劫持 99% 预算！
+						const double shrunk_ts = lam * ch_m + (1.0 - lam) * amu + (ts - ch_m);
 						double sc = ch.has_best ? (det_blend * ch.best_v + (1.0 - det_blend) * shrunk_ts) : shrunk_ts;
 						// 承受攻击且高度承压时：搜索偏好向消行阻断上涨 / 抵消攻击的求生路线倾斜
 						if (up_threat) {
@@ -3422,8 +3476,9 @@ private:
 				for (int i = 0; i < nc; ++i) {
 					const TreeNode& ch = arena[act_cids[i]];
 					const double lam = double(ch.n) / (double(ch.n) + kap);
+					const double ch_m = ch.belief.mean();
 					const double ts = ch.belief.sample(rng, tau);
-					const double shrunk_ts = lam * ts + (1.0 - lam) * amu;
+					const double shrunk_ts = lam * ch_m + (1.0 - lam) * amu + (ts - ch_m);
 					double sc = ch.has_best ? (det_blend * ch.best_v + (1.0 - det_blend) * shrunk_ts) : shrunk_ts;
 					if (up_threat) {
 						if (ch.step_clear > 0) sc += 2.2;

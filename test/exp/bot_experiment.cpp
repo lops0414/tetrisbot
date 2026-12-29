@@ -1460,7 +1460,7 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 					tr_opp.reserve(static_cast<std::size_t>(o.pieces));
 					if (o.dagger_zzz) tr_dagger.reserve(static_cast<std::size_t>(o.pieces));
 				}
-				const bool self_first = ((g & 1) == 0);
+				const bool self_first = (((g >> 1) & 1) == 0);
 
 				auto do_self_turn = [&](std::uint64_t sseed, int player_slot) -> int {
 					// DAgger：在我方真实局面（含中盘/垃圾/险局分布）直接向 ZZZ 询问专家走法，根治分布偏移！
@@ -1589,8 +1589,9 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	struct MatchRes {
 		std::size_t pcs = 0, opp_pcs = 0, atk = 0, sent = 0, opp_atk = 0;
 		std::size_t s1 = 0, s2 = 0, s3 = 0, t4 = 0, t0 = 0, t1 = 0, t2 = 0, t3 = 0, wt = 0, wi = 0, ctslot = 0, pc = 0, combo = 0, burst = 0;
+		std::size_t opp_s1 = 0, opp_s2 = 0, opp_s3 = 0, opp_t4 = 0, opp_t0 = 0, opp_t1 = 0, opp_t2 = 0, opp_t3 = 0, opp_wt = 0, opp_wi = 0, opp_pc = 0;
 		std::size_t opp_combo = 0, opp_burst = 0, spike5 = 0, opp_spike5 = 0;
-		double app = 0, opp_app = 0, apl = 0, opp_apl = 0, apbc = 0, b2b = 0, cancel = 0, holes = 0, self_holes = 0, opp_holes = 0, sd_rate = 0;
+		double app = 0, opp_app = 0, apl = 0, opp_apl = 0, apbc = 0, b2b = 0, opp_b2b = 0, cancel = 0, opp_cancel = 0, holes = 0, self_holes = 0, opp_holes = 0, sd_rate = 0;
 		double clear_dist = 0, opp_clear_dist = 0, clear_gap = 0, opp_clear_gap = 0;
 		int mh = 0;
 		int outcome = 0; // +1 win, -1 loss, 0 draw
@@ -1727,11 +1728,14 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 				mr.atk = env_self.total_attack(); mr.sent = env_self.total_sent(); mr.opp_atk = env_opp.total_attack();
 				mr.app = env_self.app(); mr.opp_app = env_opp.app();
 				mr.apl = env_self.apl(); mr.opp_apl = env_opp.apl();
-				mr.apbc = env_self.apbc(); mr.b2b = env_self.b2b_pct(); mr.cancel = env_self.cancel_rate();
+				mr.apbc = env_self.apbc(); mr.b2b = env_self.b2b_pct(); mr.opp_b2b = env_opp.b2b_pct(); mr.cancel = env_self.cancel_rate(); mr.opp_cancel = env_opp.cancel_rate();
 				mr.s1 = env_self.single(); mr.s2 = env_self.double_clear(); mr.s3 = env_self.triple(); mr.t4 = env_self.tetrises();
 				mr.t0 = env_self.t0(); mr.t1 = env_self.t1(); mr.t2 = env_self.t2(); mr.t3 = env_self.t3();
 				mr.wt = env_self.waste_t(); mr.wi = env_self.waste_i(); mr.ctslot = env_self.compound_tslots();
 				mr.pc = env_self.pc_count(); mr.combo = env_self.max_combo(); mr.burst = env_self.max_attack();
+				mr.opp_s1 = env_opp.single(); mr.opp_s2 = env_opp.double_clear(); mr.opp_s3 = env_opp.triple(); mr.opp_t4 = env_opp.tetrises();
+				mr.opp_t0 = env_opp.t0(); mr.opp_t1 = env_opp.t1(); mr.opp_t2 = env_opp.t2(); mr.opp_t3 = env_opp.t3();
+				mr.opp_wt = env_opp.waste_t(); mr.opp_wi = env_opp.waste_i(); mr.opp_pc = env_opp.pc_count();
 				mr.opp_combo = env_opp.max_combo(); mr.opp_burst = env_opp.max_attack();
 				mr.spike5 = max_window5(self_atks); mr.opp_spike5 = max_window5(opp_atks);
 				mr.holes = (step_cnt > 0) ? (sum_step_holes / static_cast<double>(step_cnt)) : static_cast<double>(env_self.holes());
@@ -1760,6 +1764,7 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 	double sum_cd = 0, sum_ocd = 0, sum_cgap = 0, sum_ogap = 0;
 	double sum_s1 = 0, sum_s2 = 0, sum_s3 = 0, sum_t0 = 0, sum_t1 = 0, sum_t2r = 0, sum_t3r = 0, sum_wt = 0, sum_wi = 0, sum_cts = 0, sum_pc = 0, sum_cmb = 0, sum_burst = 0;
 	double sum_ocmb = 0, sum_oburst = 0, sum_spk5 = 0, sum_ospk5 = 0;
+	double sum_ob2b = 0, sum_ocan = 0, sum_os1 = 0, sum_os2 = 0, sum_os3 = 0, sum_ot4 = 0, sum_ot0 = 0, sum_ot1 = 0, sum_ot2 = 0, sum_ot3 = 0, sum_owt = 0, sum_owi = 0, sum_opc = 0, sum_ot2_100 = 0, sum_ot3_100 = 0;
 	for (int g = 0; g < n_games; ++g) {
 		const auto& r = res[static_cast<std::size_t>(g)];
 		if (r.outcome > 0) ++wins;
@@ -1779,6 +1784,12 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 		sum_wt += double(r.wt); sum_wi += double(r.wi); sum_cts += double(r.ctslot);
 		sum_pc += double(r.pc); sum_cmb += double(r.combo); sum_burst += double(r.burst);
 		sum_ocmb += double(r.opp_combo); sum_oburst += double(r.opp_burst); sum_spk5 += double(r.spike5); sum_ospk5 += double(r.opp_spike5);
+		sum_ob2b += r.opp_b2b; sum_ocan += r.opp_cancel;
+		sum_os1 += double(r.opp_s1); sum_os2 += double(r.opp_s2); sum_os3 += double(r.opp_s3); sum_ot4 += double(r.opp_t4);
+		sum_ot0 += double(r.opp_t0); sum_ot1 += double(r.opp_t1); sum_ot2 += double(r.opp_t2); sum_ot3 += double(r.opp_t3);
+		sum_owt += double(r.opp_wt); sum_owi += double(r.opp_wi); sum_opc += double(r.opp_pc);
+		sum_ot2_100 += r.opp_pcs ? 100.0 * double(r.opp_t2) / double(r.opp_pcs) : 0.0;
+		sum_ot3_100 += r.opp_pcs ? 100.0 * double(r.opp_t3) / double(r.opp_pcs) : 0.0;
 		utils::console("ZZZ_GAME g={} res={} pcs={} app={:.3f}/opp={:.3f} apl={:.2f}/opp={:.2f} b2b={:.1f} t2={} t3={} t4={} s1={} cancel={:.2f} holes={:.2f}(self={:.2f}/opp={:.2f}) cd={:.2f}(opp={:.2f}) gap={:.2f}(opp={:.2f}) sd={:.1f}% cmb={}/{} spk5={}/{}\n",
 			g, r.outcome > 0 ? "W" : (r.outcome < 0 ? "L" : "D"), r.pcs, r.app, r.opp_app, r.apl, r.opp_apl,
 			r.b2b, r.t2, r.t3, r.t4, r.s1, r.cancel, r.holes, r.self_holes, r.opp_holes, r.clear_dist, r.opp_clear_dist, r.clear_gap, r.opp_clear_gap, r.sd_rate * 100.0,
@@ -1802,6 +1813,9 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 		sum_s1 / n, sum_s2 / n, sum_s3 / n, sum_t0 / n, sum_t1 / n, sum_t2r / n, sum_t3r / n,
 		sum_wt / n, sum_wi / n, sum_cts / n, elo_est, zzz_err.load(), sec,
 		sec > 0 ? double(total_sims.load()) / sec : 0.0);
+	utils::console("ZZZ_OPP_SUMMARY opp_app={:.4f} opp_apl={:.3f} opp_b2b={:.2f} opp_cancel={:.3f} opp_t2_100={:.2f} opp_t3_100={:.2f} opp_t4={:.2f} opp_pc={:.2f} opp_s1={:.2f} opp_s2={:.2f} opp_s3={:.2f} opp_t0={:.2f} opp_t1={:.2f} opp_t2={:.2f} opp_t3={:.2f} opp_wt={:.2f} opp_wi={:.2f}\n",
+		sum_oapp / n, sum_oapl / n, sum_ob2b / n, sum_ocan / n, sum_ot2_100 / n, sum_ot3_100 / n, sum_ot4 / n, sum_opc / n,
+		sum_os1 / n, sum_os2 / n, sum_os3 / n, sum_ot0 / n, sum_ot1 / n, sum_ot2 / n, sum_ot3 / n, sum_owt / n, sum_owi / n);
 	return 0;
 }
 
@@ -2046,6 +2060,141 @@ int run_bench100(const Options& o, const NNUEEngine* nn) {
 	return 0;
 }
 
+int run_zzz_diag(const Options& o, const NNUEEngine* nn) {
+	ZzzDllClient zzz(o.zzz_worker, o.zzz_dll);
+	TreeContext tree;
+	auto same_act = [](const pw::TetrisEnv::Action& a, const pw::TetrisEnv::Action& b) noexcept {
+		if (a.use_hold != b.use_hold) return false;
+		if (!a.land.same_footprint(b.land)) return false;
+		if (a.land.type == Piece::T) {
+			const int sa = (a.land.lastRotate && a.land.spin) ? (a.land.mini ? 1 : 2) : 0;
+			const int sb = (b.land.lastRotate && b.land.spin) ? (b.land.mini ? 1 : 2) : 0;
+			return sa == sb;
+		}
+		return true;
+	};
+	int total_turns = 0, agree = 0, disagree = 0;
+	int z0_in_heur16 = 0, z0_in_nn16 = 0, z0_in_roots = 0, z0_rank_sum = 0;
+	int zzz7_beats_ours = 0, zzz7_beats_z0root = 0, zzz7_pruned_at_d[7]{};
+	double sum_ours_bv = 0, sum_z0_bv = 0, sum_zzz7_v = 0;
+	double sum_z7_acc = 0, sum_z7_hl = 0, sum_z7_nl = 0, sum_z7_atk = 0, sum_z7_holes = 0, sum_z7_mh = 0;
+	double sum_o_vis = 0, sum_z0_vis = 0;
+	const int ng = (std::max)(1, o.games);
+	for (int g = 0; g < ng; ++g) {
+		tree.reset();
+		const unsigned pair_seed = o.seed + static_cast<unsigned>(g / 2) * 1009u;
+		BagStream b_self(pair_seed), b_opp(pair_seed + 503u);
+		std::size_t q_self = 1, q_opp = 1;
+		const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
+		TetrisMap m_self(10, 40), m_opp(10, 40);
+		pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
+			std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn, pair_seed + g, nn, false, false, o.can180);
+		pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
+			std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn, pair_seed + 77 + g, nullptr, false, false, o.can180);
+		std::atomic<std::uint64_t> sims{ 0 }, zerr{ 0 };
+		for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
+			const auto n6 = b_self.slice6(q_self);
+			env_self.sync_preview(n6);
+			const std::uint64_t sseed = static_cast<std::uint64_t>(pair_seed) * 9973ULL + static_cast<std::uint64_t>(g) * 131ULL + static_cast<std::uint64_t>(turn);
+			StaticSearchContext cfg{ static_cast<std::size_t>(o.eval_budget > 0 ? o.eval_budget : 3000), 0, sseed, {} };
+			auto res = tree.search(env_self, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1, std::chrono::steady_clock::now() + std::chrono::hours(1));
+			if (!res.found) break;
+
+			const std::string zpath = zzz.think(env_self.board_map(), env_self.current_piece(), env_self.hold_piece(),
+				env_self.can_hold_now(), n6, env_self.b2b_count(), env_self.combo_count(), env_self.pending_garbage(), o.zzz_level, 0, o.can180);
+			auto [z0, zok] = execute_misa_path(env_self.board_map(), env_self.current_piece(), env_self.hold_piece(),
+				env_self.can_hold_now(), n6[0], kDefaultDySpawn, zpath);
+			++total_turns;
+			if (zok) {
+				if (same_act(res.best, z0)) {
+					++agree;
+				}
+				else {
+					++disagree;
+					pw::TetrisEnv::Action hbuf[32], nbuf[32];
+					const int hn = env_self.fill_heuristic_actions_buf(hbuf, nullptr, 16);
+					const int nn_n = env_self.fill_legal_actions_buf(nbuf, nullptr, 16, nullptr, false, 0);
+					for (int i = 0; i < hn; ++i) if (same_act(hbuf[i], z0)) { ++z0_in_heur16; break; }
+					int nn_rk = -1;
+					for (int i = 0; i < nn_n; ++i) if (same_act(nbuf[i], z0)) { ++z0_in_nn16; nn_rk = i; break; }
+					if (nn_rk >= 0) z0_rank_sum += nn_rk;
+					double z0_bv = -1e30;
+					std::size_t z0_vis = 0;
+					bool found_r = false;
+					for (const auto& r : res.roots) {
+						if (same_act(r.action, z0)) { found_r = true; z0_bv = r.best_v; z0_vis = r.visits; break; }
+					}
+					if (found_r) ++z0_in_roots;
+					const double o_bv = res.roots.front().best_v;
+					sum_ours_bv += o_bv;
+					sum_o_vis += double(res.roots.front().visits);
+					if (found_r) { sum_z0_bv += z0_bv; sum_z0_vis += double(z0_vis); }
+
+					// Rollout ZZZ L8's ACTUAL 7-ply deterministic continuation on env_self!
+					pw::TetrisEnv zenv = env_self;
+					zenv.reset_search_path();
+					zenv.enable_virtual_garbage();
+					std::size_t zq = q_self;
+					bool z7_ok = true;
+					for (int d = 0; d < 7 && !zenv.is_terminal(); ++d) {
+						const auto zn6 = b_self.slice6(zq);
+						zenv.sync_preview(zn6);
+						const std::string zp = (d == 0) ? zpath : zzz.think(zenv.board_map(), zenv.current_piece(), zenv.hold_piece(),
+							zenv.can_hold_now(), zn6, zenv.b2b_count(), zenv.combo_count(), zenv.pending_garbage(), o.zzz_level, 0, o.can180);
+						auto [za, zaok] = execute_misa_path(zenv.board_map(), zenv.current_piece(), zenv.hold_piece(),
+							zenv.can_hold_now(), zn6[0], kDefaultDySpawn, zp);
+						if (!zaok) { z7_ok = false; break; }
+						// Check if za is inside our fill_legal_actions_buf at depth d (with PW cap!)
+						static constexpr int kPwCap[7] = { 14, 8, 6, 4, 4, 4, 10 };
+						pw::TetrisEnv::Action dbuf[16];
+						const int dn = zenv.fill_legal_actions_buf(dbuf, nullptr, (std::min)(16, kPwCap[d]), nullptr, false, d);
+						bool in_d = false;
+						for (int k = 0; k < dn; ++k) if (same_act(dbuf[k], za)) { in_d = true; break; }
+						if (!in_d) ++zzz7_pruned_at_d[d];
+						const bool was_e = (zenv.hold_piece() == Piece::None);
+						zenv.step(za);
+						zq += (za.use_hold && was_e) ? 2u : 1u;
+					}
+					if (z7_ok) {
+						const double zv = zenv.evaluate_fair(res.root_board, res.root_prior_rate);
+						sum_zzz7_v += zv;
+						if (zv > o_bv) ++zzz7_beats_ours;
+						if (found_r && zv > z0_bv) ++zzz7_beats_z0root;
+						sum_z7_acc += zenv.path_acc_score();
+						sum_z7_hl += zenv.heuristic_board_score();
+						sum_z7_nl += zenv.leaf_board_score();
+						sum_z7_atk += double(zenv.path_attack());
+						sum_z7_holes += double(zenv.holes());
+						sum_z7_mh += double(zenv.max_height());
+						if (disagree <= 12) {
+							utils::console("DIAG t={} g={} o_bv={:.2f}(v={}) z0_bv={:.2f}(v={},inR={},nnRk={}) zzz7_v={:.2f}(acc={:.2f},hl={:.2f},nl={:.2f},atk={},h={},mh={})\n",
+								turn, g, o_bv, res.roots.front().visits, found_r ? z0_bv : -99.0, z0_vis, found_r ? 1 : 0, nn_rk,
+								zv, zenv.path_acc_score(), zenv.heuristic_board_score(), zenv.leaf_board_score(), zenv.path_attack(), zenv.holes(), zenv.max_height());
+						}
+					}
+				}
+			}
+			const bool was_e = (env_self.hold_piece() == Piece::None);
+			const int s1 = env_self.step_and_get_sent(res.best, true);
+			q_self += (res.best.use_hold && was_e) ? 2u : 1u;
+			if (s1 > 0 && !env_opp.is_terminal()) env_opp.receive_garbage(s1);
+			if (env_self.is_terminal() || env_opp.is_terminal()) break;
+			const int s2 = zzz_arena_step(zzz, env_opp, b_opp, q_opp, o.zzz_level, 1, o.can180, nullptr, zerr);
+			if (s2 > 0 && !env_self.is_terminal()) env_self.receive_garbage(s2);
+		}
+	}
+	const double dd = double((std::max)(1, disagree));
+	const double dr = double((std::max)(1, z0_in_roots));
+	utils::console("ZZZ_DIAG_SUMMARY turns={} agree={:.1f}% disagree={} z0_in_heur16={:.1f}% z0_in_nn16={:.1f}% z0_in_roots={:.1f}% avg_nn_rk={:.2f} | zzz7_beats_ours={:.1f}% zzz7_beats_z0root={:.1f}% | mean_o_bv={:.2f} mean_z0_bv={:.2f} mean_zzz7_v={:.2f} | pruned_d=[{},{},{},{},{},{},{}]\n",
+		total_turns, 100.0 * double(agree) / double((std::max)(1, total_turns)), disagree,
+		100.0 * double(z0_in_heur16) / dd, 100.0 * double(z0_in_nn16) / dd, 100.0 * double(z0_in_roots) / dd,
+		double(z0_rank_sum) / double((std::max)(1, z0_in_nn16)),
+		100.0 * double(zzz7_beats_ours) / dd, 100.0 * double(zzz7_beats_z0root) / dr,
+		sum_ours_bv / dd, sum_z0_bv / dr, sum_zzz7_v / dd,
+		zzz7_pruned_at_d[0], zzz7_pruned_at_d[1], zzz7_pruned_at_d[2], zzz7_pruned_at_d[3], zzz7_pruned_at_d[4], zzz7_pruned_at_d[5], zzz7_pruned_at_d[6]);
+	return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2070,6 +2219,7 @@ int main(int argc, char** argv) {
 	if (o.mode == "sp-gen") return run_sp_gen(o, nn, opp_nn);
 	if (o.mode == "sp-arena") return run_sp_arena(o, nn, opp_nn);
 	if (o.mode == "bench100") return run_bench100(o, nn);
+	if (o.mode == "zzz-diag") return run_zzz_diag(o, nn);
 	if (o.eval_games > 0) return run_eval(o, nn);
 	if (o.expand_depth > 0) return run_expand(o);
 	if (o.stage == "6a") { ref_stage6a(); return 0; }

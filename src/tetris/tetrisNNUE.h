@@ -463,11 +463,11 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 	if (meta & 32) ctx[n++] = 98;
 	if (meta & 64) ctx[n++] = 99;
 
-	// v2 纵向结构特征（与 tools/train-nnue.py 的 GPU 向量化提取 100% 比特级一致）
+	// v2 纵向结构特征（与 tools/train-nnue.py 的 GPU 向量化提取 100% 比特级一致；融合遍历减少 3× 列扫描）
 	if (d.ver >= 2U && cols10 != nullptr) {
 		std::uint64_t col20_arr[10]{};
-		int ch[10]{}, tot_holes = 0, roofed_holes = 0, wx = 0, max_ch = 0;
-		std::uint64_t z1 = 0ULL, z2 = 0ULL;
+		int ch[10]{}, tot_holes = 0, roofed_holes = 0, wx = 0, max_ch = 0, max_blk = 0, spawn_ch = 0;
+		std::uint64_t z1 = 0ULL, z2 = 0ULL, reach1 = 0ULL;
 		for (int x = 0; x < 10; ++x) {
 			const std::uint64_t col20 = cols10[x] & 0xFFFFFULL;
 			col20_arr[x] = col20;
@@ -476,62 +476,61 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 			z1 |= e;
 			const int h = col20 ? (64 - std::countl_zero(col20)) : 0;
 			ch[x] = h;
+			if (h < 20) reach1 |= (0xFULL << h);
 			if (h > max_ch) max_ch = h;
 			if (h < ch[wx]) wx = x;
-			const int ch_clamped = (std::min)(15, h);
-			ctx[n++] = 100 + x * 16 + ch_clamped; // 100..259
-			const int holes_x = (h > 1) ? std::popcount((~col20) & ((1ULL << h) - 1ULL)) : 0;
-			tot_holes += holes_x;
-			roofed_holes += std::popcount((~col20) & (col20 >> 1));
+			if (x >= 3 && x <= 6 && h > spawn_ch) spawn_ch = h;
+			ctx[n++] = 100 + x * 16 + (std::min)(15, h); // 100..259
+			int holes_x = 0;
+			if (h > 1) {
+				const std::uint64_t empty = (~col20) & ((1ULL << h) - 1ULL);
+				holes_x = std::popcount(empty);
+				tot_holes += holes_x;
+				const std::uint64_t rh = empty & (col20 >> 1);
+				if (rh) {
+					roofed_holes += std::popcount(rh);
+					const int hy = 63 - std::countl_zero(rh);
+					const int blk = h - 1 - hy;
+					if (blk > max_blk) max_blk = blk;
+				}
+			}
 			ctx[n++] = 260 + x * 4 + (std::min)(3, holes_x); // 260..299
 		}
 		ctx[n++] = 300 + (std::min)(15, tot_holes); // 300..315
+		int abs_bump = 0, inner_trans = 0;
 		for (int x = 0; x < 9; ++x) {
-			const int dh = std::clamp(ch[x + 1] - ch[x], -4, 4) + 4;
-			ctx[n++] = 316 + x * 9 + dh; // 316..396
+			const int diff = ch[x + 1] - ch[x];
+			abs_bump += (diff < 0) ? -diff : diff;
+			inner_trans += std::popcount(col20_arr[x] ^ col20_arr[x + 1]);
+			ctx[n++] = 316 + x * 9 + (std::clamp(diff, -4, 4) + 4); // 316..396
 		}
-		// 槽 397..399：clear_dist（还需几块才能消行：1 块 / 2 块 / 3+ 块，镜像严格不变）
-		const int cd = compute_clear_dist_raw(col20_arr, ch, max_ch, cur, hold);
+		const std::uint64_t clean9 = z1 & ~z2;
+		const std::uint64_t lim_mask = (max_ch > 0) ? ((1ULL << max_ch) - 1ULL) : 0ULL;
+		// 槽 397..399：clear_dist（fast-path 直接复用已算 clean9/reach1，100% 比特精确等价）
+		const int cd = (max_ch <= 0) ? 3
+			: (((clean9 & reach1 & lim_mask) != 0ULL) ? 1 : compute_clear_dist_raw(col20_arr, ch, max_ch, cur, hold));
 		ctx[n++] = 397 + std::clamp(cd - 1, 0, 2); // 397..399
 		std::uint64_t wmask = 0xFFFFFULL;
-		for (int x = 0; x < 10; ++x) if (x != wx) wmask &= cols10[x];
-		const int wdepth = std::countr_one(wmask >> ch[wx]);
-		ctx[n++] = 400 + wx; // 400..409
-		ctx[n++] = 410 + (std::min)(7, wdepth); // 410..417
-
-		// 槽 47..55：填充 418..511 空闲 2D 战术特征槽（全部左右镜像不变，100% 比特精确对齐 Python）
-		ctx[n++] = 418 + (std::min)(15, roofed_holes); // 418..433
-
-		const std::uint64_t clean9 = z1 & ~z2;
-		int self_holes = 0, overhang_cnt = 0, max_blk = 0, spawn_ch = 0;
+		int self_holes = 0, overhang_cnt = 0;
 		for (int x = 0; x < 10; ++x) {
+			if (x != wx) wmask &= col20_arr[x];
 			const int h = ch[x];
 			if (h > 1) {
 				const std::uint64_t empty = (~col20_arr[x]) & ((1ULL << h) - 1ULL);
 				self_holes += std::popcount(empty & ~clean9);
 				const int y_ov = h - 2;
 				if (((col20_arr[x] >> y_ov) & 1ULL) == 0ULL) {
-					const bool adj_open = (x > 0 && ch[x - 1] <= y_ov) || (x < 9 && ch[x + 1] <= y_ov);
-					if (adj_open) ++overhang_cnt;
+					if ((x > 0 && ch[x - 1] <= y_ov) || (x < 9 && ch[x + 1] <= y_ov)) ++overhang_cnt;
 				}
 			}
-			const std::uint64_t rh = (~col20_arr[x]) & (col20_arr[x] >> 1);
-			if (rh) {
-				const int hy = 63 - std::countl_zero(rh);
-				const int blk = h - 1 - hy;
-				if (blk > max_blk) max_blk = blk;
-			}
-			if (x >= 3 && x <= 6 && h > spawn_ch) spawn_ch = h;
 		}
+		const int wdepth = std::countr_one(wmask >> ch[wx]);
+		ctx[n++] = 400 + wx; // 400..409
+		ctx[n++] = 410 + (std::min)(7, wdepth); // 410..417
+		ctx[n++] = 418 + (std::min)(15, roofed_holes); // 418..433
 		ctx[n++] = 434 + (std::min)(15, self_holes); // 434..449
 		ctx[n++] = 450 + (std::min)(9, std::popcount(clean9)); // 450..459
 		ctx[n++] = 460 + (std::min)(9, overhang_cnt); // 460..469
-
-		int abs_bump = 0, inner_trans = 0;
-		for (int x = 0; x < 9; ++x) {
-			abs_bump += std::abs(ch[x + 1] - ch[x]);
-			inner_trans += std::popcount(col20_arr[x] ^ col20_arr[x + 1]);
-		}
 		ctx[n++] = 470 + (std::min)(15, abs_bump / 2); // 470..485
 		ctx[n++] = 486 + (std::min)(15, inner_trans / 4); // 486..501
 		ctx[n++] = 502 + (std::min)(7, max_blk); // 502..509
