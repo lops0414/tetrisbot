@@ -20,7 +20,7 @@ extern "C" void ref_stage6c();
 namespace {
 
 struct Options {
-	std::string mode = "single", out, nnue_path, opp_nnue_path, gen_data, stage, live_out;
+	std::string mode = "single", out, nnue_path, opp_nnue_path, gen_data, stage, live_out, weights_spec, opp_weights_spec;
 	std::string zzz_dll = "misamino_fix\\zzz_toj_v08.dll";
 	std::string zzz_worker = "bin-x86\\Release\\zzz_worker_x86.exe";
 	int ms = 100, a_ms = 100, b_ms = 100, eval_ms = 0, a_threads = 1, b_threads = 1;
@@ -78,6 +78,8 @@ Options parse(int argc, char** argv) {
 		else if (k == "--no-dagger-zzz") o.dagger_zzz = false;
 		else if (k == "--no-180") o.can180 = false;
 		else if (k == "--leaf-only-nnue") o.leaf_only_nnue = true;
+		else if (k == "--w") o.weights_spec = next();
+		else if (k == "--opp-w") o.opp_weights_spec = next();
 	}
 	if (!o.a_ms_set) o.a_ms = o.ms;
 	if (!o.b_ms_set) o.b_ms = o.ms;
@@ -85,6 +87,123 @@ Options parse(int argc, char** argv) {
 	if (!o.b_bgt_set) o.b_budget = o.budget;
 	if (o.threads <= 0) o.threads = static_cast<int>((std::max)(1u, std::thread::hardware_concurrency()));
 	return o;
+}
+
+pw::Weights make_weights_from_spec(const std::string& spec) {
+	pw::Weights w{};
+	if (spec.empty()) return w;
+	auto scale_i = [](int v, double s) noexcept { return static_cast<int>(std::llround(double(v) * s)); };
+	std::size_t pos = 0;
+	while (pos < spec.size()) {
+		const std::size_t comma = spec.find(',', pos);
+		const std::string tok = spec.substr(pos, comma == std::string::npos ? std::string::npos : (comma - pos));
+		pos = (comma == std::string::npos) ? spec.size() : (comma + 1);
+		if (tok.empty()) continue;
+		const std::size_t eq = tok.find('=');
+		if (eq == std::string::npos) continue;
+		const std::string k = tok.substr(0, eq);
+		const double dv = std::stod(tok.substr(eq + 1));
+		// 正交组比例缩放（用于联合重标定 / SPSA / 坐标寻优）
+		if (k == "g_height") {
+			w.height_safe = scale_i(w.height_safe, dv);
+			w.height_cheese = scale_i(w.height_cheese, dv);
+			w.height_critical = scale_i(w.height_critical, dv);
+			w.height_over_mid = scale_i(w.height_over_mid, dv);
+			w.height_over_crit = scale_i(w.height_over_crit, dv);
+			w.spawn_over_warn = scale_i(w.spawn_over_warn, dv);
+		}
+		else if (k == "g_htrans") {
+			w.transition_safe = scale_i(w.transition_safe, dv);
+			w.transition_critical = scale_i(w.transition_critical, dv);
+		}
+		else if (k == "g_vtrans") {
+			w.vert_trans_safe = scale_i(w.vert_trans_safe, dv);
+			w.vert_trans_cheese = scale_i(w.vert_trans_cheese, dv);
+			w.vert_trans_critical = scale_i(w.vert_trans_critical, dv);
+		}
+		else if (k == "g_secwell") {
+			w.sec_well_safe = scale_i(w.sec_well_safe, dv);
+			w.sec_well_cheese = scale_i(w.sec_well_cheese, dv);
+			w.sec_well_critical = scale_i(w.sec_well_critical, dv);
+		}
+		else if (k == "g_cav") {
+			w.cavities_safe = scale_i(w.cavities_safe, dv);
+			w.cavities_cheese = scale_i(w.cavities_cheese, dv);
+			w.cavities_critical = scale_i(w.cavities_critical, dv);
+		}
+		else if (k == "g_hlines") {
+			w.hole_lines_safe = scale_i(w.hole_lines_safe, dv);
+			w.hole_lines_cheese = scale_i(w.hole_lines_cheese, dv);
+			w.hole_lines_critical = scale_i(w.hole_lines_critical, dv);
+		}
+		else if (k == "g_blk") {
+			w.blocker_safe = scale_i(w.blocker_safe, dv);
+			w.blocker_cheese = scale_i(w.blocker_cheese, dv);
+			w.blocker_critical = scale_i(w.blocker_critical, dv);
+			w.extra_blocker_safe = scale_i(w.extra_blocker_safe, dv);
+			w.extra_blocker_cheese = scale_i(w.extra_blocker_cheese, dv);
+			w.extra_blocker_critical = scale_i(w.extra_blocker_critical, dv);
+		}
+		else if (k == "g_overhang") {
+			w.overhangs_safe = scale_i(w.overhangs_safe, dv);
+			w.overhangs_cheese = scale_i(w.overhangs_cheese, dv);
+			w.overhangs_critical = scale_i(w.overhangs_critical, dv);
+		}
+		else if (k == "g_garb") {
+			w.garb_blk_safe = scale_i(w.garb_blk_safe, dv);
+			w.garb_blk_cheese = scale_i(w.garb_blk_cheese, dv);
+			w.garb_blk_critical = scale_i(w.garb_blk_critical, dv);
+			w.garb_open_safe = scale_i(w.garb_open_safe, dv);
+			w.garb_open_cheese = scale_i(w.garb_open_cheese, dv);
+			w.garb_open_critical = scale_i(w.garb_open_critical, dv);
+		}
+		else if (k == "g_tslot") {
+			for (int i = 0; i < 4; ++i) {
+				w.tslot_safe[i] = scale_i(w.tslot_safe[i], dv);
+				w.tslot_cheese[i] = scale_i(w.tslot_cheese[i], dv);
+			}
+			w.compound_tslot_bonus = scale_i(w.compound_tslot_bonus, dv);
+			w.compound_bridge_bonus = scale_i(w.compound_bridge_bonus, dv);
+			w.tst_setup_bonus = scale_i(w.tst_setup_bonus, dv);
+		}
+		else if (k == "g_hold") {
+			w.hold_t_reserve = scale_i(w.hold_t_reserve, dv);
+			w.hold_i_reserve = scale_i(w.hold_i_reserve, dv);
+		}
+		else if (k == "g_atk") {
+			w.sent_weight = scale_i(w.sent_weight, dv);
+			w.canceled_bonus = scale_i(w.canceled_bonus, dv);
+		}
+		else if (k == "g_tspin") {
+			for (int i = 0; i < 3; ++i) {
+				w.ts_action_safe[i] = scale_i(w.ts_action_safe[i], dv);
+				w.ts_action_cheese[i] = scale_i(w.ts_action_cheese[i], dv);
+			}
+		}
+		else if (k == "g_tetris") {
+			w.tetris_bonus = scale_i(w.tetris_bonus, dv);
+		}
+		else if (k == "g_b2b") {
+			w.b2b_hit_safe = scale_i(w.b2b_hit_safe, dv);
+			w.b2b_hit_cheese = scale_i(w.b2b_hit_cheese, dv);
+			w.b2b_break_safe = scale_i(w.b2b_break_safe, dv);
+			w.b2b_break_cheese = scale_i(w.b2b_break_cheese, dv);
+		}
+		else if (k == "g_combo") {
+			w.combo_safe = scale_i(w.combo_safe, dv);
+			w.combo_cheese = scale_i(w.combo_cheese, dv);
+			w.combo_tetris = scale_i(w.combo_tetris, dv);
+		}
+		else if (k == "g_clear_pen") {
+			for (int i = 0; i < 3; ++i) w.safe_clear[i] = scale_i(w.safe_clear[i], dv);
+		}
+		else if (k == "g_waste") {
+			w.t_penalty_safe = scale_i(w.t_penalty_safe, dv);
+			w.t_penalty_cheese = scale_i(w.t_penalty_cheese, dv);
+			w.i_penalty = scale_i(w.i_penalty, dv);
+		}
+	}
+	return w;
 }
 
 std::vector<Piece> make_bag(std::mt19937& rng) {
@@ -1630,6 +1749,7 @@ int run_zzz_eval(const Options& o, const NNUEEngine* nn) {
 				pw::TetrisEnv env_self(m_self, b_self.seq[0], Piece::None, true,
 					std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
 					static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), nn, false, o.leaf_only_nnue, o.can180);
+				if (!o.weights_spec.empty()) env_self.set_weights(make_weights_from_spec(o.weights_spec));
 				pw::TetrisEnv env_opp(m_opp, b_opp.seq[0], Piece::None, true,
 					std::vector<Piece>(init_o.begin(), init_o.end()), 0, 0, 0, kDefaultDySpawn,
 					static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), nullptr, false, false, o.can180);
@@ -1934,6 +2054,9 @@ int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* 
 					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + static_cast<std::uint64_t>(g), cand_nn, false, o.leaf_only_nnue, o.can180);
 				pw::TetrisEnv env_o(mo, b_o.seq[0], Piece::None, true, std::vector<Piece>(io.begin(), io.end()),
 					0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(pair_seed) + 77ULL + static_cast<std::uint64_t>(g), opp_nn, false, o.leaf_only_nnue, o.can180);
+				const bool diff_w = (!o.weights_spec.empty() || !o.opp_weights_spec.empty());
+				if (!o.weights_spec.empty()) env_c.set_weights(make_weights_from_spec(o.weights_spec));
+				if (!o.opp_weights_spec.empty()) env_o.set_weights(make_weights_from_spec(o.opp_weights_spec));
 
 				const std::size_t bgt = (o.eval_ms > 0) ? std::size_t{ 60000 } : static_cast<std::size_t>(o.eval_budget);
 				LiveColorBoard lcb{};
@@ -1944,21 +2067,25 @@ int run_sp_arena(const Options& o, const NNUEEngine* cand_nn, const NNUEEngine* 
 						TetrisMap pre_m;
 						pw::TetrisEnv::Action act{};
 						if (g == 0 && live) pre_m = env_c.board_map();
+						if (diff_w) pw::clear_eval_tt();
 						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
 						if (g == 0 && live) lcb.apply_action(act, pre_m, env_c.board_map(), env_c.last_rise());
 						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
 						if (g == 0) emit_live_1v1(live, live_mtx, g, env_c, env_o, inh, "Champ NNUE", &lcb);
 						if (env_c.is_terminal() || env_o.is_terminal()) break;
+						if (diff_w) pw::clear_eval_tt();
 						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
 						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
 					}
 					else {
+						if (diff_w) pw::clear_eval_tt();
 						const int s2 = hbts_arena_step(t_opp, env_o, b_o, q_o, bgt, o.eval_ms, ss + 1ULL, false, nullptr, total_sims);
 						if (s2 > 0 && !env_c.is_terminal()) env_c.receive_garbage(s2);
 						if (env_c.is_terminal() || env_o.is_terminal()) break;
 						TetrisMap pre_m;
 						pw::TetrisEnv::Action act{};
 						if (g == 0 && live) pre_m = env_c.board_map();
+						if (diff_w) pw::clear_eval_tt();
 						const int s1 = hbts_arena_step(t_cand, env_c, b_c, q_c, bgt, o.eval_ms, ss, false, nullptr, total_sims, &inh, false, (g == 0 && live) ? &act : nullptr);
 						if (g == 0 && live) lcb.apply_action(act, pre_m, env_c.board_map(), env_c.last_rise());
 						if (s1 > 0 && !env_o.is_terminal()) env_o.receive_garbage(s1);
@@ -2005,6 +2132,7 @@ int run_bench100(const Options& o, const NNUEEngine* nn) {
 	TetrisMap map(10, 40);
 	pw::TetrisEnv env(map, bag.seq[0], Piece::None, true, std::vector<Piece>(init6.begin(), init6.end()),
 		0, 0, 0, kDefaultDySpawn, static_cast<std::uint64_t>(o.seed) + 1ULL, nn, false, o.leaf_only_nnue, o.can180);
+	if (!o.weights_spec.empty()) env.set_weights(make_weights_from_spec(o.weights_spec));
 
 	// 1) 微基准：纯 NNUEEngine::eval() 原始单次延迟（ns/eval）
 	double raw_eval_ns = 0.0;

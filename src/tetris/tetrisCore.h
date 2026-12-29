@@ -236,19 +236,19 @@ struct Schedule {
 	}
 	std::size_t pw_limit_for(std::size_t n, std::size_t depth) const noexcept {
 		if (depth == 0) {
-			return (std::min)(std::size_t{ 14 }, (std::max)(std::size_t{ 4 },
-				static_cast<std::size_t>(std::ceil(1.55 * std::pow(n + 1.0, 0.36)))));
+			return (std::min)(std::size_t{ 16 }, (std::max)(std::size_t{ 5 },
+				static_cast<std::size_t>(std::ceil(1.85 * std::pow(n + 1.0, 0.37)))));
 		}
 		if (depth == 1) {
-			return (std::min)(std::size_t{ 8 }, (std::max)(std::size_t{ 2 },
-				static_cast<std::size_t>(std::ceil(1.25 * std::pow(n + 1.0, 0.33)))));
+			return (std::min)(std::size_t{ 10 }, (std::max)(std::size_t{ 3 },
+				static_cast<std::size_t>(std::ceil(1.45 * std::pow(n + 1.0, 0.34)))));
 		}
 		if (depth == 2) {
-			return (std::min)(std::size_t{ 6 }, (std::max)(std::size_t{ 2 },
-				static_cast<std::size_t>(std::ceil(1.10 * std::pow(n + 1.0, 0.30)))));
+			return (std::min)(std::size_t{ 7 }, (std::max)(std::size_t{ 2 },
+				static_cast<std::size_t>(std::ceil(1.22 * std::pow(n + 1.0, 0.31)))));
 		}
-		return (std::min)(std::size_t{ 4 }, (std::max)(std::size_t{ 2 },
-			static_cast<std::size_t>(std::ceil(1.00 * std::pow(n + 1.0, 0.28)))));
+		return (std::min)(std::size_t{ 5 }, (std::max)(std::size_t{ 2 },
+			static_cast<std::size_t>(std::ceil(1.05 * std::pow(n + 1.0, 0.29)))));
 	}
 };
 
@@ -530,8 +530,8 @@ public:
 			return a.v > b.v;
 		};
 
-		// 选出 <= 32 决赛候选（root <= 32；depth 1..2 <= 14；depth >= 3 <= 10 以保留 ZZZ 多步构筑落点供 NNUE 精排！）
-		const int max_pick = (node_depth == 0) ? 32 : ((node_depth <= 2) ? 14 : 10);
+		// 选出 <= 32 决赛候选（root <= 32；depth 1..2 <= 16；depth >= 3 <= 12 以保留深层多步构筑落点）
+		const int max_pick = (node_depth == 0) ? 32 : ((node_depth <= 2) ? 16 : 12);
 		SA picked[32];
 		int keep_n = 0;
 		if (eff_n <= max_pick) {
@@ -773,38 +773,26 @@ public:
 			else nnue_refresh();
 		}
 
-		int pre_roof_h = -1, pre_raw_h = -1, pre_top_blk = -1;
-		int post_roof_h = 0, post_raw_h = 0, post_self_h = 0, post_top_blk = 0;
+		int pre_roof_h = -1, pre_raw_h = -1;
+		int post_roof_h = 0, post_raw_h = 0, post_self_h = 0;
 		if (clear > 0) {
-			pre_roof_h = 0; pre_raw_h = 0; pre_top_blk = 0;
-			int top_hy = -1;
+			pre_roof_h = 0; pre_raw_h = 0;
 			for (int x = 0; x < kWidth; ++x) {
 				if (pre_top[x] <= 1) continue;
 				const std::uint64_t col = pre_cols[x];
 				const std::uint64_t empty = (~col) & ((1ULL << pre_top[x]) - 1ULL);
 				if (!empty) continue;
 				pre_raw_h += std::popcount(empty);
-				const std::uint64_t rh = empty & (col >> 1);
-				if (rh) {
-					pre_roof_h += std::popcount(rh);
-					const int hy = 63 - std::countl_zero(rh);
-					const int blk = pre_top[x] - 1 - hy;
-					if (hy > top_hy) { top_hy = hy; pre_top_blk = blk; }
-					else if (hy == top_hy && blk < pre_top_blk) { pre_top_blk = blk; }
-				}
+				if (const std::uint64_t rh = empty & (col >> 1)) pre_roof_h += std::popcount(rh);
 			}
 			const auto post_hs = detail::compute_fast_hole_stats(map_);
 			post_roof_h = post_hs.roof_holes;
 			post_raw_h = post_hs.raw_holes;
 			post_self_h = post_hs.self_holes;
-			post_top_blk = post_hs.top_hole_blk;
 		}
-		const int post_cd = ((sent >= 2 && mh >= 11) || (spin == 2 && clear >= 2))
-			? compute_clear_dist_raw(map_.data, map_.top, map_.roof, nnue_piece(cur_), nnue_piece(hold_))
-			: 1;
 		double step_acc = evaluate_action(act.land, act.use_hold, clear,
 			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh, weights_, burned,
-			post_roof_h, rose_lines, post_raw_h, post_self_h, pre_roof_h, pre_raw_h, pre_top_blk, post_top_blk, post_cd);
+			post_roof_h, rose_lines, post_raw_h, post_self_h, pre_roof_h, pre_raw_h);
 		// 轻微正收益时间折扣（连击续爆 >=2 豁免折扣，常规非连击保留快节奏压迫）
 		if (step_acc > 0.0 && search_depth_ > 0 && st.combo < 2) {
 			static constexpr double kDisc[10] = { 1.0, 0.97, 0.94, 0.91, 0.88, 0.86, 0.83, 0.81, 0.78, 0.76 };
@@ -962,7 +950,7 @@ public:
 		double best_safe = -1e30, best_any = -1e30;
 		bool any_safe = false, any_alive = false;
 		const auto pre_hs_h = detail::count_hole_stats_ext(map_);
-		const int pre_roof_h = pre_hs_h.roof, pre_raw_h = pre_hs_h.raw, pre_top_blk = pre_hs_h.top_blk;
+		const int pre_roof_h = pre_hs_h.roof, pre_raw_h = pre_hs_h.raw;
 		for (int i = 0; i < rn; ++i) {
 			const Action& act = raw[i];
 			TetrisMap nm = map_;
@@ -1002,13 +990,9 @@ public:
 			any_alive = true;
 			const bool safe_up = !under_up || (clear > 0 || (nm.roof + risen_garb_ + rem <= kVisibleH + 1 && sroof + risen_garb_ + rem <= spawn_y()));
 			const auto hs = detail::compute_fast_hole_stats(nm);
-			const bool need_post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2));
-			const int post_cd = need_post_cd
-				? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
-				: 1;
 			double step_acc = evaluate_action(act.land, act.use_hold, clear,
 				b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
-				hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_h, pre_raw_h, pre_top_blk, hs.top_hole_blk, post_cd);
+				hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_h, pre_raw_h);
 			if (step_acc > 0.0 && st.combo < 2) step_acc *= disc;
 
 			const int next_chain_atk = path_attack_ + st.attack;
@@ -1022,7 +1006,7 @@ public:
 			const double tempo_pen = chain_tempo_penalty(next_d, next_chain_atk, next_dry, hs.raw_holes, eff_mh, rem, pc_run);
 			const double acc_eff = search_acc_ + step_acc / 100.0 + tempo_pen;
 			const double heur_terrain = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem,
-				nh, ncur, nq, bag_mask_, weights_, nullptr, 1, &hs, false, need_post_cd ? post_cd : -1) / 100.0;
+				nh, ncur, nq, bag_mask_, weights_, nullptr, 1, &hs, false) / 100.0;
 			double terrain = use_full_nn ? (kHeurLeafScale * heur_terrain) : heur_terrain;
 			if (tot_risen >= 3 && eff_mh >= 15 && terrain > 0.0) terrain /= (1.0 + 0.15 * double(tot_risen));
 			const double v = fair_node_score(acc_eff, terrain, root_board, next_d, prior_rate);
@@ -1188,6 +1172,8 @@ public:
 	[[nodiscard]] std::size_t total_canceled() const noexcept { return total_canceled_; }
 	[[nodiscard]] int pending_garbage() const noexcept { return up_att_; }
 	[[nodiscard]] int max_height() const noexcept { return map_.roof + risen_garb_; }
+	[[nodiscard]] const Weights& weights() const noexcept { return weights_; }
+	void set_weights(const Weights& w) noexcept { weights_ = w; }
 	[[nodiscard]] int spawn_y() const noexcept { return spawn_bottom_y(map_.height, dy_spawn_); }
 	[[nodiscard]] int critical_height() const noexcept { return weights_.critical_height; }
 	[[nodiscard]] bool b2b_active() const noexcept { return b2b_ > 0; }
@@ -1564,15 +1550,11 @@ private:
 
 		const auto hs = detail::compute_fast_hole_stats(nm);
 		bool has_sp = false;
-		const bool need_post_cd = ((sent >= 2 && eff_mh >= 11) || (spin == 2 && clear >= 2));
-		const int post_cd = need_post_cd
-			? compute_clear_dist_raw(nm.data, nm.top, nm.roof, nnue_piece(ncur), nnue_piece(nh))
-			: 1;
 		// 1-ply 候选排序：零拷贝 2D 几何/TSlot 启发式基座 +（若加载）Residual NNUE 策略/价值残差修正
 		const double step_acc = evaluate_action(act.land, act.use_hold, clear,
 			b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
-			hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_holes, pre_raw_holes, pre_top_blk, hs.top_hole_blk, post_cd);
-		double terrain = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, nq, bag_mask_, weights_, &has_sp, max_ts_iters, &hs, use_tt, need_post_cd ? post_cd : -1);
+			hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_holes, pre_raw_holes);
+		double terrain = evaluate_board_map(nm, eff_mh, st.b2b > 0, st.combo, rem, nh, ncur, nq, bag_mask_, weights_, &has_sp, max_ts_iters, &hs, use_tt);
 		if (tot_risen >= 3 && eff_mh >= 15 && terrain > 0.0) terrain /= (1.0 + 0.15 * double(tot_risen));
 		const double heur_1ply = (step_acc + terrain) / 100.0;
 
@@ -2326,17 +2308,17 @@ private:
 							slot, u.cached_priors[slot], u.cached_meta[slot]);
 					}
 
-					// 分层先验防饿死保护：d0 Top-6 (<=24) + d1 Top-4 (<=8) + d2 Top-3 (<=4)，根治多步 TSD/TST/PC 构筑被浅层 PV-Plunge 饿死
-					if (u.depth <= 2 && p < 0.70
+					// 分层先验防饿死保护：d0 Top-8 (<=48) + d1 Top-5 (<=12) + d2 Top-4 (<=6)，根治单分支劫持 90% 预算导致深层 TSD/PC 漏算
+					if (u.depth <= 2 && p < 0.78
 						&& (u.depth == 0 || (u.depth == 1 && lv >= 12) || (u.depth == 2 && lv >= 8))) {
 						const std::size_t min_top_v = (u.depth == 0)
-							? (std::min)(std::size_t{ 24 }, lv / 12 + 4)
+							? (std::min)(std::size_t{ 48 }, lv / 10 + 6)
 							: ((u.depth == 1)
-								? (std::min)(std::size_t{ 8 }, lv / 10 + 2)
-								: (std::min)(std::size_t{ 4 }, lv / 8 + 2));
+								? (std::min)(std::size_t{ 12 }, lv / 8 + 3)
+								: (std::min)(std::size_t{ 6 }, lv / 6 + 2));
 						std::uint32_t starved = kInvalidNode;
 						std::size_t starved_n = min_top_v;
-						const int check_lim = (std::min)(u.depth == 0 ? 6 : (u.depth == 1 ? 4 : 3), static_cast<int>(u.cached_count));
+						const int check_lim = (std::min)(u.depth == 0 ? 8 : (u.depth == 1 ? 5 : 4), static_cast<int>(u.cached_count));
 						for (int i = 0; i < check_lim; ++i) {
 							const std::uint32_t cid = u.cached_cids[i];
 							if (cid != kInvalidNode && !arena[cid].dead && !arena[cid].solved
@@ -2360,6 +2342,20 @@ private:
 						continue;
 					}
 
+					// 同层兄弟值域自适应 Bellman-Thompson 采样：
+					// 确定性子树以 Bellman 极值 best_v 为主锚点（彻底消除劣质兄弟拉低 ch.belief.mean() 导致潜力分支在 v=48 被饿死），
+					// 探索方差按兄弟真实值跨度 × sqrt(ln(lv+2)/(n+1)) 自适应缩放并随退火温度 tau 收敛！
+					double sib_lo = 1e30, sib_hi = -1e30;
+					for (int i = 0; i < nc; ++i) {
+						const TreeNode& ch = arena[act_cids[i]];
+						const double ref_v = ch.has_best ? ch.best_v : ch.belief.mean();
+						if (ref_v < sib_lo) sib_lo = ref_v;
+						if (ref_v > sib_hi) sib_hi = ref_v;
+					}
+					const double sib_spread = (nc >= 2 && sib_hi > sib_lo) ? std::clamp(sib_hi - sib_lo, 4.0, 120.0) : 12.0;
+					const double log_lv = std::log(static_cast<double>(lv) + 2.0);
+					const double bv_w = 0.72 + 0.20 * p; // 从 0.72 平滑收敛到 0.92，始终以 Bellman 最优线为核心
+
 					const double kap = static_ctx.schedule.kappa(p, lv);
 					std::uint32_t best = act_cids[0];
 					double best_score = -1e30;
@@ -2368,9 +2364,10 @@ private:
 						const double lam = double(ch.n) / (double(ch.n) + kap);
 						const double ch_m = ch.belief.mean();
 						const double ts = ch.belief.sample(rng, tau);
-						// 分层贝叶斯收缩仅作用于后验均值，完整保留未充分访问子节点的汤普森探索方差，根治单分支劫持 99% 预算！
 						const double shrunk_ts = lam * ch_m + (1.0 - lam) * amu + (ts - ch_m);
-						double sc = ch.has_best ? (det_blend * ch.best_v + (1.0 - det_blend) * shrunk_ts) : shrunk_ts;
+						double sc = ch.has_best ? (bv_w * ch.best_v + (1.0 - bv_w) * shrunk_ts) : shrunk_ts;
+						// 自适应尺度的乐观汤普森探索项：高跨度时敢于深挖低访强潜力分支（PC/TSD/Combo），随 n 与 tau 精确收敛
+						sc += (0.42 * sib_spread * std::sqrt(log_lv / ((double(ch.n) + 1.0) * tau))) * std::abs(rng.normal());
 						// 承受攻击且高度承压时：搜索偏好向消行阻断上涨 / 抵消攻击的求生路线倾斜
 						if (up_threat) {
 							if (ch.step_clear > 0) sc += 2.2;
