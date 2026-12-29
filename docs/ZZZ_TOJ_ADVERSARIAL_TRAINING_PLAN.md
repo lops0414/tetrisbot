@@ -155,7 +155,7 @@ stateDiagram-v2
 ## 5. 工程落地清单
 
 1. **`RULES.md`**：新增 `RULE-12` 锁定纯 `PW-HBTS` 根基。
-2. **`src/zzz_worker_x86.cpp` + `CMakeLists.txt`**：构建 32-bit `bin-x86/Release/zzz_worker_x86.exe`，通过标准 `TetrisAI` 接口无头托管 `zzz_toj_v08.dll`。
+2. **`src/bridge/zzz_worker_x86.cpp` + `CMakeLists.txt`**：构建 32-bit `bin-x86/Release/zzz_worker_x86.exe`，通过标准 `TetrisAI` 接口无头托管 `zzz_toj_v08.dll`。
 3. **`src/tetris/tetrisCore.h`**：
    - 将 Full-NNUE 模式同样接入确定性视界 7 层 + PV-Plunge + 1:1 尺度对齐（`nn_v = value * 10.0`），确保纯 `PW-HBTS + NNUE` 发挥极致单线程算力。
 4. **`test/exp/bot_experiment.cpp`**：

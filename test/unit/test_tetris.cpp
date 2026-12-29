@@ -439,7 +439,7 @@ void test_dual_score_and_depth_fairness() {
 	std::vector<Piece> bag{ Piece::O, Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
 	pw::TetrisEnv e1(m, Piece::O, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 42u);
 	pw::TetrisEnv e2 = e1;
-	const double root_b = e1.leaf_board_score();
+	const double root_b = e1.terrain_score();
 	// 路径 A：先放左 O(x=0,y=0)，再放右 O(x=8,y=0)
 	// 路径 B：先放右 O(x=8,y=0)，再放左 O(x=0,y=0) —— 中间态完全不同，但 2 步后最终盘面与累计 acc 完全一致
 	e1.reset_search_path();

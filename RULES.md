@@ -19,13 +19,15 @@ utils.fatal_trap      deps/fatal_trap.hpp                             崩溃/断
 
 traits               3rdparty/traits.h           编译期 / 模板元编程精简工具集
 
-Tetris               src/tetris/tetris.h         主模块，重导出四个分区
+Tetris               src/tetris/tetris.h         主模块，重导出五个分区
 ├─ Tetris:Base       src/tetris/tetrisBase.h    零分配竖板棋盘 / 统一 SRS / 位并行落点枚举
 ├─ Tetris:NNUE       src/tetris/tetrisNNUE.h    AVX2 SIMD NNUE 推理引擎与线程安全 TDAT Writer
-├─ Tetris:Core       src/tetris/tetrisCore.h    缓存加速 PW-HBTS 搜索树 / 专家评估 / Env / 调度器
+├─ Tetris:Eval       src/tetris/tetrisEval.h    双轨启发式评估 / 地形特征 / T-Slot 扫描 / 评估 TT
+├─ Tetris:Core       src/tetris/tetrisCore.h    缓存加速 PW-HBTS 搜索树 / Env / 调度器
 └─ Tetris:Game       src/tetris/tetrisGame.h    7-Bag / Hold / 录制 / 模式 / 游戏状态机
    实现单元：src/tetris/tetrisBase.cpp、src/tetris/tetrisGame.cpp（`module Tetris;`）
 
+bridge               src/bridge/                MisaMino / ZZZ 桥接（misamino_server / misamino_bridge_x86 / zzz_worker_x86）
 bot_demo             src/bot.cpp                可执行目标（对战演示）
 unit_tests           test/unit/test_tetris.cpp  单元测试
 ```
@@ -33,7 +35,7 @@ unit_tests           test/unit/test_tetris.cpp  单元测试
 依赖方向（单向，禁止回指）：
 
 ```
-utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE / Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
+utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE  ←  Tetris:Eval  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests
 ```
 
 ---
@@ -44,7 +46,7 @@ utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE / Tetris:Core / Tetris:
 * 模块接口单元就是原来的 `.h` / `.hpp` 文件：在 CMake 里用
   `FILE_SET CXX_MODULES` 声明，并由 `add_module_units()` 统一设置 `LANGUAGE CXX`
   （否则 CMake 会把 `.h` 当纯头文件，报 "not scheduled for compilation"）。
-* 分区接口单元 = `tetrisBase.h` / `tetrisCore.h` / `tetrisGame.h`；
+* 分区接口单元 = `tetrisBase.h` / `tetrisNNUE.h` / `tetrisEval.h` / `tetrisCore.h` / `tetrisGame.h`；
   主模块实现单元 = `tetrisBase.cpp` / `tetrisGame.cpp`（`module Tetris;`）。
 * 注意：**模块分区不能有独立的实现单元**（`module Tetris:Base;` 写在 .cpp 里会被
   MSVC 判成“不是接口单元”，C7620）。分区里的实体统一由主模块实现单元定义。

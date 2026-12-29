@@ -35,7 +35,7 @@ endfunction()
 
 # 32 位 Win32 构建模式：构建 MisaMino 32 位桥接 DLL + 32 位无头对抗 Worker（托管 zzz_toj_v08.dll 等）
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-    set(misamino_bridge_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/misamino_bridge_x86.cpp")
+    set(misamino_bridge_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/misamino_bridge_x86.cpp")
     add_library(tetris_ai_x86 SHARED ${misamino_bridge_sources})
     set_target_properties(tetris_ai_x86 PROPERTIES OUTPUT_NAME "tetris_ai")
     target_compile_features(tetris_ai_x86 PRIVATE cxx_std_23)
@@ -43,7 +43,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     enable_perf_flags(tetris_ai_x86)
     source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} misamino_bridge_sources)
 
-    set(zzz_worker_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/zzz_worker_x86.cpp")
+    set(zzz_worker_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/zzz_worker_x86.cpp")
     add_executable(zzz_worker_x86 ${zzz_worker_sources})
     target_compile_features(zzz_worker_x86 PRIVATE cxx_std_23)
     enable_project_warnings(zzz_worker_x86)
@@ -97,11 +97,12 @@ enable_project_warnings(thirdparty_modules)
 enable_perf_flags(thirdparty_modules)
 source_group_by_dir(${THIRDPARTY_DIR} thirdparty_module_units)
 
-# 3) Tetris —— 主模块 + 四个分区
+# 3) Tetris —— 主模块 + 五个分区
 set(tetris_module_units
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetris.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisBase.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisNNUE.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisEval.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisCore.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/tetris/tetrisGame.h"
 )
@@ -138,7 +139,7 @@ enable_project_warnings(tetris_ai)
 enable_perf_flags(tetris_ai)
 source_group_by_dir(${CMAKE_CURRENT_SOURCE_DIR} tetris_ai_sources)
 
-set(misamino_server_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/misamino_server.cpp")
+set(misamino_server_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/bridge/misamino_server.cpp")
 add_executable(tetris_ai_server ${misamino_server_sources})
 target_compile_features(tetris_ai_server PRIVATE cxx_std_23)
 target_link_libraries(tetris_ai_server PRIVATE tetris_modules)

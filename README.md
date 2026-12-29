@@ -1,9 +1,9 @@
 # TetrisBot
 
-C++23 **全模块化**（`import std;` + 4 个模块分区）的俄罗斯方块 AI，**严格锁定 100% 纯 PW-HBTS 搜索架构**（渐进加宽 / 分层贝叶斯 / 汤普森采样，RULE-12 禁用 Beam Search 与 Alpha-Beta），配备：
+C++23 **全模块化**（`import std;` + 5 个模块分区）的俄罗斯方块 AI，**严格锁定 100% 纯 PW-HBTS 搜索架构**（渐进加宽 / 分层贝叶斯 / 汤普森采样，RULE-12 禁用 Beam Search 与 Alpha-Beta），配备：
 
 - **128-32-32 AVX2 SIMD Residual NNUE**（`Tetris:NNUE`）与零重复两阶段快速重排
-- **双轨 Bellman 跨深度公平评估**（累计动作分 `acc` 与叶节点地形分 `leaf_board` 严格解耦）
+- **双轨 Bellman 跨深度公平评估**（累计动作分 `acc` 与叶节点地形分 `terrain` 严格解耦）
 - **精确迭代复合 T-Slot 检测**（DT / BT / C-Spin / STSD / Imperial Cross）与收敛性软门控
 - **反浮空架桥 / 反深洞 / 洁净 TOJ 垃圾井保护**、非 T-Spin 软降惩罚（不硬剪枝）、动态危急高度（`spawn_y - 4`）
 - **三阶段对抗进化管线**：`STAGE1_SURVIVAL`（抗压生存 + DAgger + ZZZ 宗师镜像）→ `STAGE2_BEAT_ZZZ`（击败 `zzz_toj_v08.dll` L8）→ `STAGE3_ALPHAZERO`（PFSP 名人堂联赛自博弈飞升）
@@ -39,14 +39,16 @@ tetrisbot/
 ├─ src/
 │  ├─ bot.cpp                           bot_demo 主程序
 │  ├─ dllmain.cpp                       x64 桥接 DLL（tetris_ai.dll）
-│  ├─ misamino_server.cpp               x64 本地 IPC 服务（tetris_ai_server.exe）
-│  ├─ misamino_bridge_x86.cpp           Win32 MisaMino 桥接 DLL（bin-x86/Release/tetris_ai.dll）
-│  ├─ zzz_worker_x86.cpp                Win32 无头 Worker（托管 zzz_toj_v08.dll）
+│  ├─ bridge/
+│  │  ├─ misamino_server.cpp            x64 本地 IPC 服务（tetris_ai_server.exe）
+│  │  ├─ misamino_bridge_x86.cpp        Win32 MisaMino 桥接 DLL（bin-x86/Release/tetris_ai.dll）
+│  │  └─ zzz_worker_x86.cpp             Win32 无头 Worker（托管 zzz_toj_v08.dll）
 │  └─ tetris/
-│     ├─ tetris.h                       主模块 Tetris（重导出 4 个分区）
+│     ├─ tetris.h                       主模块 Tetris（重导出 5 个分区）
 │     ├─ tetrisBase.h/.cpp              Tetris:Base  竖板列位棋盘 / 统一 SRS / 位并行落点枚举
 │     ├─ tetrisNNUE.h                   Tetris:NNUE  AVX2 SIMD 128-32-32 推理与 TDAT 写入
-│     ├─ tetrisCore.h                   Tetris:Core  PW-HBTS 搜索树 / 双轨评估 / Env / 调度器
+│     ├─ tetrisEval.h                   Tetris:Eval  双轨启发式评估 / 地形特征 / T-Slot 扫描 / 评估 TT
+│     ├─ tetrisCore.h                   Tetris:Core  PW-HBTS 搜索树 / Env / 调度器
 │     └─ tetrisGame.h/.cpp              Tetris:Game  7-Bag / Hold / 录制 / 游戏状态机
 ├─ test/
 │  ├─ unit/
@@ -73,7 +75,7 @@ tetrisbot/
 模块依赖方向（单向，禁止回指）：
 
 ```text
-utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE / Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests / bot_experiment
+utils.*  ←  traits  ←  Tetris:Base  ←  Tetris:NNUE  ←  Tetris:Eval  ←  Tetris:Core / Tetris:Game  ←  Tetris  ←  bot_demo / unit_tests / bot_experiment
 ```
 
 ---

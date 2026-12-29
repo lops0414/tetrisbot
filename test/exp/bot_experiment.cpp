@@ -2162,14 +2162,14 @@ int run_zzz_diag(const Options& o, const NNUEEngine* nn) {
 						if (found_r && zv > z0_bv) ++zzz7_beats_z0root;
 						sum_z7_acc += zenv.path_acc_score();
 						sum_z7_hl += zenv.heuristic_board_score();
-						sum_z7_nl += zenv.leaf_board_score();
+						sum_z7_nl += zenv.terrain_score();
 						sum_z7_atk += double(zenv.path_attack());
 						sum_z7_holes += double(zenv.holes());
 						sum_z7_mh += double(zenv.max_height());
 						if (disagree <= 12) {
 							utils::console("DIAG t={} g={} o_bv={:.2f}(v={}) z0_bv={:.2f}(v={},inR={},nnRk={}) zzz7_v={:.2f}(acc={:.2f},hl={:.2f},nl={:.2f},atk={},h={},mh={})\n",
 								turn, g, o_bv, res.roots.front().visits, found_r ? z0_bv : -99.0, z0_vis, found_r ? 1 : 0, nn_rk,
-								zv, zenv.path_acc_score(), zenv.heuristic_board_score(), zenv.leaf_board_score(), zenv.path_attack(), zenv.holes(), zenv.max_height());
+								zv, zenv.path_acc_score(), zenv.heuristic_board_score(), zenv.terrain_score(), zenv.path_attack(), zenv.holes(), zenv.max_height());
 						}
 					}
 				}
