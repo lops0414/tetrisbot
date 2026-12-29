@@ -23,24 +23,21 @@ struct Board {
 
 	static Board from(const TetrisMap& map) noexcept {
 		Board b{};
-		for (int x = 0; x < kWidth; ++x) { b.cols[x] = map.data[x]; b.heights[x] = map.top[x]; }
+		std::ranges::copy_n(map.data, kWidth, b.cols.begin());
+		std::ranges::copy_n(map.top, kWidth, b.heights.begin());
 		return b;
 	}
 	[[nodiscard]] TetrisMap to_map() const noexcept {
 		TetrisMap m(kWidth, kTotalH);
-		int r = 0, c = 0;
-		for (int x = 0; x < kWidth; ++x) {
-			m.data[x] = cols[x];
-			m.top[x] = heights[x];
-			if (heights[x] > r) r = heights[x];
-			c += std::popcount(cols[x]);
-		}
-		m.roof = r;
-		m.count = c;
+		std::ranges::copy(cols, m.data);
+		std::ranges::copy(heights, m.top);
+		m.roof = (std::max)(0, std::ranges::max(heights));
+		m.count = count();
 		return m;
 	}
 	void recompute_heights() noexcept {
-		for (int x = 0; x < kWidth; ++x) heights[x] = 64 - std::countl_zero(cols[x]);
+		std::ranges::transform(cols, heights.begin(),
+			[](std::uint64_t c) noexcept { return 64 - std::countl_zero(c); });
 	}
 	[[nodiscard]] bool is_occupied(int x, int y) const noexcept {
 		return (static_cast<unsigned>(x) >= kWidth || static_cast<unsigned>(y) >= kTotalH)
@@ -51,30 +48,43 @@ struct Board {
 			? false : (y >= kTotalH ? true : (((cols[x] >> y) & 1ULL) == 0ULL));
 	}
 	[[nodiscard]] int count() const noexcept {
-		int r = 0; for (int i = 0; i < kWidth; ++i) r += std::popcount(cols[i]); return r;
+		return std::ranges::fold_left(
+			cols | std::views::transform([](std::uint64_t c) noexcept { return std::popcount(c); }),
+			0, std::plus{});
 	}
 	[[nodiscard]] bool empty() const noexcept {
-		for (int i = 0; i < kWidth; ++i) if (cols[i]) return false; return true;
+		return std::ranges::none_of(cols, [](std::uint64_t c) noexcept { return c != 0ULL; });
 	}
 	[[nodiscard]] std::uint64_t hash64(std::uint64_t ctx) const noexcept {
-		std::uint64_t h = TetrisMap::splitmix64(ctx);
-		for (int i = 0; i < kWidth; ++i)
-			h = TetrisMap::splitmix64(h ^ (cols[i] + 0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(i + 1)));
+		const std::uint64_t h = std::ranges::fold_left(
+			cols | std::views::enumerate,
+			TetrisMap::splitmix64(ctx),
+			[](std::uint64_t acc, auto iv) noexcept {
+				const auto [i, col] = iv;
+				return TetrisMap::splitmix64(
+					acc ^ (col + 0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(i + 1)));
+			});
 		return h ? h : 1ULL;
 	}
 	int clear() noexcept {
 		TetrisMap tmp;
-		for (int i = 0; i < kWidth; ++i) tmp.data[i] = cols[i];
+		std::ranges::copy(cols, tmp.data);
 		const int c = tmp.clear_lines();
-		if (c) for (int i = 0; i < kWidth; ++i) { cols[i] = tmp.data[i]; heights[i] = tmp.top[i]; }
+		if (c) {
+			std::ranges::copy_n(tmp.data, kWidth, cols.begin());
+			std::ranges::copy_n(tmp.top, kWidth, heights.begin());
+		}
 		return c;
 	}
 	void place(const TetrisNode& land) noexcept {
-		for (const auto& pt : land.data().points) {
-			const int x = land.x + pt.x, y = land.y + pt.y;
-			if (static_cast<unsigned>(x) < kWidth && static_cast<unsigned>(y) < 64U)
-				cols[x] |= (1ULL << y);
-		}
+		auto valid_cells = land.data().points
+			| std::views::transform([&](const auto& pt) noexcept {
+				return std::pair{ land.x + pt.x, land.y + pt.y };
+			})
+			| std::views::filter([](auto xy) noexcept {
+				return static_cast<unsigned>(xy.first) < kWidth && static_cast<unsigned>(xy.second) < 64U;
+			});
+		for (const auto [x, y] : valid_cells) cols[x] |= (1ULL << y);
 		recompute_heights();
 	}
 };
@@ -154,6 +164,68 @@ struct Weights {
 };
 
 namespace detail {
+inline constexpr auto kCols = std::views::iota(0, kWidth);
+inline constexpr auto kInnerCols = std::views::iota(1, kWidth - 1);
+
+// 零分配惰性位索引视图：按最低置位顺序产出 bit index（等价 tzcnt + blsr，可无缝接入 | views 管道）
+class BitIndices : public std::ranges::view_interface<BitIndices> {
+	std::uint64_t mask_ = 0ULL;
+public:
+	struct Sentinel {};
+	struct Iterator {
+		using difference_type = std::ptrdiff_t;
+		using value_type = int;
+		std::uint64_t rem = 0ULL;
+
+		[[nodiscard]] constexpr int operator*() const noexcept { return std::countr_zero(rem); }
+		constexpr Iterator& operator++() noexcept { rem &= rem - 1ULL; return *this; }
+		constexpr Iterator operator++(int) noexcept { auto tmp = *this; ++(*this); return tmp; }
+		[[nodiscard]] constexpr bool operator==(const Iterator&) const noexcept = default;
+		[[nodiscard]] constexpr bool operator==(Sentinel) const noexcept { return rem == 0ULL; }
+	};
+
+	constexpr BitIndices() noexcept = default;
+	constexpr explicit BitIndices(std::uint64_t mask) noexcept : mask_(mask) {}
+	[[nodiscard]] constexpr Iterator begin() const noexcept { return Iterator{ mask_ }; }
+	[[nodiscard]] constexpr Sentinel end() const noexcept { return {}; }
+};
+static_assert(std::ranges::forward_range<BitIndices> && std::ranges::view<BitIndices>);
+
+[[nodiscard]] constexpr BitIndices bit_indices(std::uint64_t mask) noexcept { return BitIndices{ mask }; }
+
+// 惰性短接：沿视图顺序映射并在首个命中值时立刻返回（零 filter_view 缓存开销）
+template <std::ranges::input_range R, typename Fn>
+[[nodiscard]] constexpr auto first_map(R&& r, Fn&& fn) noexcept {
+	using Opt = std::invoke_result_t<Fn&, std::ranges::range_reference_t<R>>;
+	for (auto&& v : r) {
+		if (auto res = fn(v)) return res;
+	}
+	return Opt{};
+}
+
+// 惰性短接提取视图首个元素（零拷贝、命中即停）
+template <std::ranges::input_range R>
+[[nodiscard]] constexpr auto first_of(R&& r) noexcept -> std::optional<std::ranges::range_value_t<R>> {
+	if (auto it = std::ranges::begin(r); it != std::ranges::end(r)) return *it;
+	return std::nullopt;
+}
+
+template <typename T>
+[[nodiscard]] constexpr T tier_pick(int tier, T safe, T cheese, T crit) noexcept {
+	return tier == 2 ? crit : (tier == 1 ? cheese : safe);
+}
+
+// 单遍位并行提取“恰有 1 列为空（9/10 满）”的洁净 TOJ 垃圾/消行掩码
+[[nodiscard]] inline constexpr std::uint64_t clean9_rows_mask(const std::uint64_t* cols) noexcept {
+	const auto [z1, z2] = std::ranges::fold_left(
+		std::views::counted(cols, kWidth) | std::views::transform([](std::uint64_t c) noexcept { return ~c; }),
+		std::pair<std::uint64_t, std::uint64_t>{ 0ULL, 0ULL },
+		[](auto acc, std::uint64_t e) noexcept {
+			return std::pair{ acc.first | e, acc.second | (acc.first & e) };
+		});
+	return z1 & ~z2;
+}
+
 inline int tier_of(int mh, int pend, const Weights& w) noexcept {
 	if (mh >= w.critical_height) return 2;
 	if (mh >= w.cheese_height) return 1;
@@ -163,16 +235,18 @@ inline int tier_of(int mh, int pend, const Weights& w) noexcept {
 }
 
 inline bool fits_t(const Board& b, int rot, int x, int y) noexcept {
-	for (const auto& c : TetrisNode::rotateDatas[static_cast<int>(Piece::T)][rot].points)
-		if (!b.is_air_or_empty(x + c.x, y + c.y)) return false;
-	return true;
+	return std::ranges::all_of(
+		TetrisNode::rotateDatas[static_cast<int>(Piece::T)][rot].points,
+		[&](const auto& c) noexcept { return b.is_air_or_empty(x + c.x, y + c.y); });
 }
 
 inline std::pair<int, int> get_well_raw(const std::uint64_t cols[10], const int h[10]) noexcept {
-	int wx = 0;
-	for (int i = 1; i < 10; ++i) if (h[i] < h[wx]) wx = i;
-	std::uint64_t m = ~0ULL;
-	for (int i = 0; i < 10; ++i) if (i != wx) m &= cols[i];
+	const auto hs = std::views::counted(h, kWidth);
+	const int wx = static_cast<int>(std::ranges::min_element(hs) - hs.begin());
+	auto wall_cols = kCols | std::views::transform([cols, wx](int i) noexcept {
+		return i == wx ? ~0ULL : cols[i];
+	});
+	const std::uint64_t m = std::ranges::fold_left(wall_cols, ~0ULL, std::bit_and{});
 	return { std::countr_one(m >> h[wx]), wx };
 }
 
@@ -181,22 +255,24 @@ inline std::pair<int, int> get_well(const Board& cb, const int h[10]) noexcept {
 }
 
 inline int get_bump(const int h[10], int wx) noexcept {
-	int bmp = 0, left = (wx == 0) ? 1 : 0;
-	for (int i = 1; i < 10; ++i) {
-		if (i == wx) continue;
-		const int d = h[left] - h[i];
-		bmp += d * d;
-		left = i;
-	}
+	auto sq = [](int a, int b) noexcept { const int d = a - b; return d * d; };
+	int bmp = std::ranges::fold_left(
+		std::views::counted(h, kWidth) | std::views::pairwise_transform(sq),
+		0, std::plus{});
+	if (wx == 0) bmp -= sq(h[0], h[1]);
+	else if (wx == kWidth - 1) bmp -= sq(h[kWidth - 2], h[kWidth - 1]);
+	else bmp += sq(h[wx - 1], h[wx + 1]) - sq(h[wx - 1], h[wx]) - sq(h[wx], h[wx + 1]);
 	return bmp;
 }
 
 inline int get_transition_raw(const std::uint64_t cols[10], int mh) noexcept {
 	if (mh <= 0) return 0;
+	const auto cs = std::views::counted(cols, kWidth);
 	const std::uint64_t wm = (1ULL << mh) - 1ULL;
-	int res = std::popcount((~cols[0]) & wm) + std::popcount((~cols[9]) & wm);
-	for (int i = 0; i < 9; ++i) res += std::popcount(cols[i] ^ cols[i + 1]);
-	return res;
+	const int wall_edges = std::popcount((~cs.front()) & wm) + std::popcount((~cs.back()) & wm);
+	auto inner_xors = cs | std::views::pairwise_transform(
+		[](std::uint64_t a, std::uint64_t b) noexcept { return std::popcount(a ^ b); });
+	return std::ranges::fold_left(inner_xors, wall_edges, std::plus{});
 }
 
 inline int get_transition(const Board& cb, int mh) noexcept {
@@ -217,91 +293,76 @@ struct FastHoleStats {
 
 // 单遍 10 列位并行洞统计（一次产出 roof_holes / raw_holes / self_holes / top_hole_blk / roof_hcols / empty_hcols / clean9_rows）
 inline FastHoleStats compute_fast_hole_stats(const TetrisMap& m) noexcept {
-	std::uint64_t z1 = 0ULL, z2 = 0ULL;
-	for (int x = 0; x < kWidth; ++x) {
-		const std::uint64_t e = ~m.data[x];
-		z2 |= (z1 & e);
-		z1 |= e;
-	}
 	FastHoleStats fs{};
-	fs.clean9_rows = z1 & ~z2;
+	fs.clean9_rows = clean9_rows_mask(m.data);
 	int top_hy = -1;
-	for (int x = 0; x < kWidth; ++x) {
-		if (m.top[x] <= 1) continue;
+	std::ranges::for_each(kCols, [&](int x) noexcept {
+		if (m.top[x] <= 1) return;
 		const std::uint64_t col = m.data[x];
 		const std::uint64_t below = (1ULL << m.top[x]) - 1ULL;
 		const std::uint64_t empty = (~col) & below;
-		if (empty) {
-			fs.empty_hcols |= static_cast<std::uint16_t>(1U << x);
-			fs.raw_holes += std::popcount(empty);
-			const std::uint64_t rh = empty & (col >> 1);
-			if (rh) {
-				fs.roof_holes += std::popcount(rh);
-				fs.roof_hcols |= static_cast<std::uint16_t>(1U << x);
-				const int hy = 63 - std::countl_zero(rh);
-				const int blk = m.top[x] - 1 - hy;
-				if (hy > top_hy) { top_hy = hy; fs.top_hole_blk = blk; }
-				else if (hy == top_hy && blk < fs.top_hole_blk) { fs.top_hole_blk = blk; }
+		if (!empty) return;
+		const auto col_bit = static_cast<std::uint16_t>(1U << x);
+		fs.empty_hcols |= col_bit;
+		fs.raw_holes += std::popcount(empty);
+		if (const std::uint64_t rh = empty & (col >> 1)) {
+			fs.roof_holes += std::popcount(rh);
+			fs.roof_hcols |= col_bit;
+			const int hy = 63 - std::countl_zero(rh);
+			const int blk = m.top[x] - 1 - hy;
+			if (hy > top_hy || (hy == top_hy && blk < fs.top_hole_blk)) {
+				top_hy = hy;
+				fs.top_hole_blk = blk;
 			}
-			fs.self_holes += std::popcount(empty & ~fs.clean9_rows);
 		}
-	}
+		fs.self_holes += std::popcount(empty & ~fs.clean9_rows);
+	});
 	return fs;
 }
 
 inline HoleMetrics get_hole_metrics_raw(const std::uint64_t cols[10], const int h[10], int wx,
 	const std::uint64_t* pre_clean9 = nullptr, std::uint16_t empty_hcols = 0x3FFU) noexcept {
 	if (empty_hcols == 0U) return { 0, 0, 0, h[wx], 0, 0, 0, 0 };
-	std::uint64_t clean9_rows = 0ULL;
-	if (pre_clean9) {
-		clean9_rows = *pre_clean9;
-	}
-	else {
-		std::uint64_t z1 = 0ULL, z2 = 0ULL;
-		for (int x = 0; x < 10; ++x) {
-			const std::uint64_t e = ~cols[x];
-			z2 |= (z1 & e);
-			z1 |= e;
-		}
-		clean9_rows = z1 & ~z2;
-	}
+	const std::uint64_t clean9_rows = pre_clean9 ? *pre_clean9 : clean9_rows_mask(cols);
 
-	int cavities = 0, overhangs = 0, cov = 0, top_cav_y = -1, top_blocker = 0, sum_blk = 0;
+	int cavities = 0, overhangs = 0, cov = 0;
+	int top_cav_y = -1, top_blocker = 0, sum_blk = 0;
 	int top_garb_y = -1, garb_blk = 0;
 	std::uint64_t cav_rows = 0ULL;
-	for (unsigned em = empty_hcols; em; em &= em - 1U) {
-		const int x = std::countr_zero(em);
-		if (h[x] <= 1) continue;
-		for (std::uint64_t ho = (~cols[x]) & ((1ULL << h[x]) - 1ULL); ho; ho &= ho - 1ULL) {
-			const int y = std::countr_zero(ho);
+
+	std::ranges::for_each(bit_indices(empty_hcols), [&](int x) noexcept {
+		if (h[x] <= 1) return;
+		const std::uint64_t holes_mask = (~cols[x]) & ((1ULL << h[x]) - 1ULL);
+		std::ranges::for_each(bit_indices(holes_mask), [&](int y) noexcept {
 			const int blk = h[x] - 1 - y;
 			const bool is_roof = ((cols[x] >> (y + 1)) & 1ULL) != 0ULL;
 			const bool adj_open = (x > 0 && h[x - 1] <= y) || (x < 9 && h[x + 1] <= y);
-			const bool is_shallow_overhang = is_roof && (blk == 1) && adj_open;
-			if (is_shallow_overhang) {
+			if (is_roof && blk == 1 && adj_open) {
 				++overhangs;
 				cov += 1;
+				return;
 			}
-			else {
-				cav_rows |= (1ULL << y);
-				if (is_roof && (((clean9_rows >> y) & 1ULL) != 0ULL)) {
-					const int gb = (std::min)(blk, 6);
-					if (y > top_garb_y) { top_garb_y = y; garb_blk = gb; }
-					else if (y == top_garb_y && gb < garb_blk) { garb_blk = gb; }
-				}
-				const bool is_clean_garb_cont = !is_roof
-					&& (((clean9_rows >> y) & 1ULL) != 0ULL)
-					&& (((clean9_rows >> (y + 1)) & 1ULL) != 0ULL);
-				if (!is_clean_garb_cont) {
-					++cavities;
-					sum_blk += (std::min)(blk, 6);
-					if (y > top_cav_y) { top_cav_y = y; top_blocker = blk; }
-					else if (y == top_cav_y && blk < top_blocker) top_blocker = blk;
-					cov += (std::min)(blk, 5);
+			cav_rows |= (1ULL << y);
+			const bool row_clean9 = ((clean9_rows >> y) & 1ULL) != 0ULL;
+			if (is_roof && row_clean9) {
+				const int gb = (std::min)(blk, 6);
+				if (y > top_garb_y || (y == top_garb_y && gb < garb_blk)) {
+					top_garb_y = y;
+					garb_blk = gb;
 				}
 			}
-		}
-	}
+			const bool is_clean_garb_cont = !is_roof && row_clean9 && (((clean9_rows >> (y + 1)) & 1ULL) != 0ULL);
+			if (!is_clean_garb_cont) {
+				++cavities;
+				sum_blk += (std::min)(blk, 6);
+				if (y > top_cav_y || (y == top_cav_y && blk < top_blocker)) {
+					top_cav_y = y;
+					top_blocker = blk;
+				}
+				cov += (std::min)(blk, 5);
+			}
+		});
+	});
 	const int extra_blocker = (std::max)(0, sum_blk - top_blocker);
 	return { cavities, overhangs, top_blocker, h[wx], cov, std::popcount(cav_rows), extra_blocker, garb_blk };
 }
@@ -316,22 +377,23 @@ struct PreHoleStats { int roof = 0, raw = 0, top_blk = 0; };
 inline PreHoleStats count_hole_stats_ext(const TetrisMap& m) noexcept {
 	PreHoleStats ps{};
 	int top_hy = -1;
-	for (int x = 0; x < kWidth; ++x) {
-		if (m.top[x] <= 1) continue;
+	std::ranges::for_each(kCols, [&](int x) noexcept {
+		if (m.top[x] <= 1) return;
 		const std::uint64_t col = m.data[x];
 		const std::uint64_t below = (1ULL << m.top[x]) - 1ULL;
 		const std::uint64_t empty = (~col) & below;
-		if (!empty) continue;
+		if (!empty) return;
 		ps.raw += std::popcount(empty);
-		const std::uint64_t rh = empty & (col >> 1);
-		if (rh) {
+		if (const std::uint64_t rh = empty & (col >> 1)) {
 			ps.roof += std::popcount(rh);
 			const int hy = 63 - std::countl_zero(rh);
 			const int blk = m.top[x] - 1 - hy;
-			if (hy > top_hy) { top_hy = hy; ps.top_blk = blk; }
-			else if (hy == top_hy && blk < ps.top_blk) { ps.top_blk = blk; }
+			if (hy > top_hy || (hy == top_hy && blk < ps.top_blk)) {
+				top_hy = hy;
+				ps.top_blk = blk;
+			}
 		}
-	}
+	});
 	return ps;
 }
 
@@ -342,78 +404,110 @@ inline std::pair<int, int> count_hole_stats(const TetrisMap& m) noexcept {
 
 // 统计非 9/10 满行洁净 TOJ 垃圾的封闭空洞（用于避免吃洁净垃圾误触发中盘乱消 Single）
 inline int count_self_holes(const TetrisMap& m) noexcept {
-	std::uint64_t z1 = 0ULL, z2 = 0ULL;
-	for (int x = 0; x < kWidth; ++x) {
-		const std::uint64_t e = ~m.data[x];
-		z2 |= (z1 & e);
-		z1 |= e;
-	}
-	const std::uint64_t clean9_rows = z1 & ~z2;
-	int h = 0;
-	for (int x = 0; x < kWidth; ++x) {
-		if (m.top[x] <= 1) continue;
+	const std::uint64_t clean9_rows = clean9_rows_mask(m.data);
+	auto col_self_holes = kCols | std::views::transform([&](int x) noexcept {
+		if (m.top[x] <= 1) return 0;
 		const std::uint64_t empty = (~m.data[x]) & ((1ULL << m.top[x]) - 1ULL);
-		h += std::popcount(empty & ~clean9_rows);
-	}
-	return h;
+		return std::popcount(empty & ~clean9_rows);
+	});
+	return std::ranges::fold_left(col_self_holes, 0, std::plus{});
 }
 
 inline bool pc_next_raw(const std::uint64_t cols[10], int c, int np) noexcept {
 	if (static_cast<unsigned>(np) >= 7U) return false;
 	if (c != 6 && c != 16 && c != 26 && c != 36) return false;
-	if (np == 0) {
-		if (c == 36) { for (int i = 0; i < 10; ++i) if (!cols[i]) return true; }
-		else if (c == 6) { for (int i = 0; i < 7; ++i) if (!cols[i] && !cols[i + 1] && !cols[i + 2] && !cols[i + 3]) return true; }
+	const auto cs = std::views::counted(cols, kWidth);
+	switch (np) {
+	case 0:
+		if (c == 36) return std::ranges::any_of(cs, [](std::uint64_t v) noexcept { return v == 0ULL; });
+		if (c == 6) return std::ranges::any_of(cs | std::views::adjacent<4>,
+			[](auto w) noexcept { const auto [a, b, c0, d] = w; return !a && !b && !c0 && !d; });
+		return false;
+	case 1:
+		return c == 16 && std::ranges::any_of(cs | std::views::adjacent<2>,
+			[](auto w) noexcept { const auto [a, b] = w; return !a && !b; });
+	case 2:
+		return c == 16 && std::ranges::any_of(cs | std::views::adjacent<3>,
+			[](auto w) noexcept { const auto [a, b, d] = w; return a == 1 && !b && d == 1; });
+	case 3:
+		return c == 16 && std::ranges::any_of(cs | std::views::adjacent<3>,
+			[](auto w) noexcept { const auto [a, b, d] = w; return a == 2 && !b && d == 1; });
+	case 4:
+		return c == 16 && std::ranges::any_of(cs | std::views::adjacent<3>,
+			[](auto w) noexcept { const auto [a, b, d] = w; return a == 1 && !b && d == 2; });
+	case 5:
+		if (c == 26) return std::ranges::any_of(cs | std::views::adjacent<2>,
+			[](auto w) noexcept { const auto [a, b] = w; return !a && b == 3; });
+		if (c == 16) return std::ranges::any_of(cs | std::views::adjacent<3>,
+			[](auto w) noexcept { const auto [a, b, d] = w; return (a == 1 && b == 1 && !d) || (!a && b == 2 && d == 2); });
+		return false;
+	case 6:
+		if (c == 26) return std::ranges::any_of(cs | std::views::adjacent<2>,
+			[](auto w) noexcept { const auto [a, b] = w; return a == 3 && !b; });
+		if (c == 16) return std::ranges::any_of(cs | std::views::adjacent<3>,
+			[](auto w) noexcept { const auto [a, b, d] = w; return (!a && b == 1 && d == 1) || (a == 2 && b == 2 && !d); });
+		return false;
+	default:
+		return false;
 	}
-	else if (np == 1 && c == 16) { for (int i = 0; i < 9; ++i) if (!cols[i] && !cols[i + 1]) return true; }
-	else if (np == 2 && c == 16) { for (int i = 0; i < 8; ++i) if (cols[i] == 1 && !cols[i + 1] && cols[i + 2] == 1) return true; }
-	else if (np == 3 && c == 16) { for (int i = 0; i < 8; ++i) if (cols[i] == 2 && !cols[i + 1] && cols[i + 2] == 1) return true; }
-	else if (np == 4 && c == 16) { for (int i = 0; i < 8; ++i) if (cols[i] == 1 && !cols[i + 1] && cols[i + 2] == 2) return true; }
-	else if (np == 6) {
-		if (c == 26) { for (int i = 0; i < 9; ++i) if (cols[i] == 3 && !cols[i + 1]) return true; }
-		else if (c == 16) { for (int i = 0; i < 8; ++i) if ((!cols[i] && cols[i + 1] == 1 && cols[i + 2] == 1) || (cols[i] == 2 && cols[i + 1] == 2 && !cols[i + 2])) return true; }
-	}
-	else if (np == 5) {
-		if (c == 26) { for (int i = 0; i < 9; ++i) if (!cols[i] && cols[i + 1] == 3) return true; }
-		else if (c == 16) { for (int i = 0; i < 8; ++i) if ((cols[i] == 1 && cols[i + 1] == 1 && !cols[i + 2]) || (!cols[i] && cols[i + 1] == 2 && cols[i + 2] == 2)) return true; }
-	}
-	return false;
 }
 
 inline int compute_pc_need_raw(const std::uint64_t cols[10], int cnt, const int h[10], int rg, int cp, const std::array<int, 5>& nq, int hp) noexcept {
-	if (rg > 0) return 0;
-	if (!cnt || cnt > 36 || (cnt & 1)) return 0;
-	if (pc_next_raw(cols, cnt, cp) || pc_next_raw(cols, cnt, hp) || pc_next_raw(cols, cnt, nq[0])) return 1;
-	int ht = *std::max_element(h, h + 10);
+	if (rg > 0 || !cnt || cnt > 36 || (cnt & 1)) return 0;
+	if (std::ranges::any_of(std::array{ cp, hp, nq[0] }, [&](int p) noexcept { return pc_next_raw(cols, cnt, p); }))
+		return 1;
+
+	const auto cs = std::views::counted(cols, kWidth);
+	const auto hs = std::views::counted(h, kWidth);
+	int ht = std::ranges::max(hs);
 	if (ht > 4) return 0;
 	if ((ht * 10 - cnt) & 3) ++ht;
-	int ph = 0;
-	while (ht <= 4) {
-		const std::uint64_t m = (1ULL << ht) - 1ULL;
-		int e = 0; bool ok = true;
-		for (int i = 0; i < 10 && ok; ++i) {
-			if (cols[i] == m && (e & 3)) ok = false;
-			e += ht - std::popcount(cols[i]);
-			if (cols[i] != m && !(cols[i] == 0 && ht == 4)) {
-				const std::uint64_t ho = (~cols[i]) & m, l = i ? cols[i - 1] : m, r = i < 9 ? cols[i + 1] : m;
-				if ((ho & l & r) == ho) ok = false;
+
+	auto is_pc_height_ok = [&](int h_cand) noexcept {
+		const std::uint64_t m = (1ULL << h_cand) - 1ULL;
+		struct State { int e = 0; bool ok = true; };
+		return std::ranges::fold_left(kCols, State{}, [&](State s, int i) noexcept {
+			if (!s.ok) return s;
+			if (cs[i] == m && (s.e & 3)) { s.ok = false; return s; }
+			s.e += h_cand - std::popcount(cs[i]);
+			if (cs[i] != m && !(cs[i] == 0 && h_cand == 4)) {
+				const std::uint64_t ho = (~cs[i]) & m;
+				const std::uint64_t l = i ? cs[i - 1] : m;
+				const std::uint64_t r = i < 9 ? cs[i + 1] : m;
+				if ((ho & l & r) == ho) s.ok = false;
 			}
-		}
-		if (ok) { ph = ht; break; }
-		ht += 2;
-	}
+			return s;
+		}).ok;
+	};
+
+	const int ph = first_of(
+		std::views::iota(0, 3)
+		| std::views::transform([ht](int step) noexcept { return ht + 2 * step; })
+		| std::views::take_while([](int h_cand) noexcept { return h_cand <= 4; })
+		| std::views::filter(is_pc_height_ok)
+	).value_or(0);
 	if (!ph) return 0;
+
 	const int need = (ph * 10 - cnt) / 4;
 	if (need < 2 || need > 8) return 0;
-	int par = 0;
-	for (int i = 0; i < 10; ++i) par += (i & 1) ? std::popcount(cols[i]) : -std::popcount(cols[i]);
-	par = std::abs(par) / 2;
+
+	const int par = std::abs(std::ranges::fold_left(
+		cs | std::views::enumerate | std::views::transform([](auto iv) noexcept {
+			const auto [i, col] = iv;
+			const int pc = std::popcount(col);
+			return (i & 1) ? pc : -pc;
+		}),
+		0, std::plus{})) / 2;
 	if (need > 6) return par <= need ? need : 0;
-	int seq[7]{}, sn = 0; seq[sn++] = cp;
-	for (int i = 0; i < 5 && sn < need; ++i) seq[sn++] = nq[i];
-	int cm = 0, nlj = 0;
-	for (int i = 0; i < sn; ++i) { const int p = seq[i]; cm += (p == 5 || p == 6 || p == 2) ? 1 : (p == 0 ? 2 : 0); if (p != 5 && p != 6) ++nlj; }
-	if (hp >= 0) { cm += (hp == 5 || hp == 6 || hp == 2) ? 1 : (hp == 0 ? 2 : 0); if (hp != 5 && hp != 6) ++nlj; }
+
+	auto add_piece = [](std::pair<int, int> acc, int p) noexcept {
+		const int cm_d = (p == 5 || p == 6 || p == 2) ? 1 : (p == 0 ? 2 : 0);
+		const int nlj_d = (p != 5 && p != 6) ? 1 : 0;
+		return std::pair{ acc.first + cm_d, acc.second + nlj_d };
+	};
+	const std::array<int, 6> seq{ cp, nq[0], nq[1], nq[2], nq[3], nq[4] };
+	auto [cm, nlj] = std::ranges::fold_left(seq | std::views::take(need), std::pair{ 0, 0 }, add_piece);
+	if (hp >= 0) std::tie(cm, nlj) = add_piece({ cm, nlj }, hp);
 	if (par > cm) return 0;
 	const int mc = need - (std::min)(nlj, need);
 	return (mc == cm && ((par ^ mc) & 1)) ? 0 : need;
@@ -443,38 +537,37 @@ namespace detail {
 inline double sigmoid(double x) noexcept { return 1.0 / (1.0 + std::exp(-x)); }
 inline double silu(double x) noexcept { return x * sigmoid(x); }
 
-// 1) TSD 精确屋檐检测（要求真实 3 角 + 明确左/右悬檐 + 天空通路 + 物理合法占位；位迭代 hole_cols 零空转）
+// 1) TSD 精确屋檐检测（要求真实 3 角 + 明确左/右悬檐 + 天空通路 + 物理合法占位；惰性位视图短路）
 inline std::optional<TetrisNode> tslot_tsd(const TetrisMap& map, std::uint16_t hole_cols = 0x3FFU) noexcept {
 	if (map.roof < 2 || hole_cols == 0U) return std::nullopt;
-	for (unsigned m = hole_cols & 0xFFU; m; m &= m - 1U) {
-		const int x = std::countr_zero(m);
+	auto try_left = [&](int x) noexcept -> std::optional<TetrisNode> {
 		const int h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
 		if (h2 >= 0 && h1 <= h2 - 1 && map(x, h2) && !map(x, h2 + 1) && map(x, h2 + 2)) {
 			const TetrisNode t(Piece::T, x, h2, 2);
 			if (t.check(map)) return t;
 		}
-	}
-	for (unsigned m = (hole_cols >> 2) & 0xFFU; m; m &= m - 1U) {
-		const int x = std::countr_zero(m);
+		return std::nullopt;
+	};
+	auto try_right = [&](int x) noexcept -> std::optional<TetrisNode> {
 		const int h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1;
 		if (h0 >= 0 && h1 <= h0 - 1 && map(x + 2, h0) && !map(x + 2, h0 + 1) && map(x + 2, h0 + 2)) {
 			const TetrisNode t(Piece::T, x, h0, 2);
 			if (t.check(map)) return t;
 		}
-	}
-	return std::nullopt;
+		return std::nullopt;
+	};
+	return first_map(bit_indices(hole_cols & 0xFFU), try_left)
+		.or_else([&] { return first_map(bit_indices((hole_cols >> 2) & 0xFFU), try_right); });
 }
 
-// 2) TST / STSD / Imperial Cross 竖井入口与屋檐检测（精确复现 main 分支几何条件；位迭代 hole_cols 零空转）
+// 2) TST / STSD / Imperial Cross 竖井入口与屋檐检测（精确复现 main 分支几何条件；惰性位视图短路）
 inline std::optional<TetrisNode> tslot_tst(const TetrisMap& map, std::uint16_t hole_cols = 0x3FFU) noexcept {
 	if (map.roof < 4 || hole_cols == 0U) return std::nullopt;
-	const unsigned cand = (hole_cols | (hole_cols >> 2)) & 0xFFU;
-	for (unsigned m = cand; m; m &= m - 1U) {
-		const int x = std::countr_zero(m);
+	auto try_col = [&](int x) noexcept -> std::optional<TetrisNode> {
 		const int h0 = map.top[x] - 1, h1 = map.top[x + 1] - 1, h2 = map.top[x + 2] - 1;
 		if (h1 >= 2 && h0 <= h1 && h1 < h2) {
-			if (!((hole_cols >> (x + 2)) & 1U)) continue;
-			if (map(x - 1, h1 + 1) == map(x - 1, h1 + 2)
+			if (((hole_cols >> (x + 2)) & 1U)
+				&& map(x - 1, h1 + 1) == map(x - 1, h1 + 2)
 				&& !map(x + 1, h1 - 1)
 				&& !map(x + 2, h1) && !map(x + 2, h1 - 1) && !map(x + 2, h1 - 2)
 				&& !map(x + 2, h1 + 1) && map(x + 2, h1 + 2)) {
@@ -483,8 +576,8 @@ inline std::optional<TetrisNode> tslot_tst(const TetrisMap& map, std::uint16_t h
 			}
 		}
 		else if (h1 >= 2 && h2 <= h1 && h1 < h0) {
-			if (!((hole_cols >> x) & 1U)) continue;
-			if (map(x + 3, h1 + 1) == map(x + 3, h1 + 2)
+			if (((hole_cols >> x) & 1U)
+				&& map(x + 3, h1 + 1) == map(x + 3, h1 + 2)
 				&& !map(x + 1, h1 - 1)
 				&& !map(x, h1) && !map(x, h1 - 1) && !map(x, h1 - 2)
 				&& !map(x, h1 + 1) && map(x, h1 + 2)) {
@@ -492,8 +585,9 @@ inline std::optional<TetrisNode> tslot_tst(const TetrisMap& map, std::uint16_t h
 				if (t.check(map)) return t;
 			}
 		}
-	}
-	return std::nullopt;
+		return std::nullopt;
+	};
+	return first_map(bit_indices((hole_cols | (hole_cols >> 2)) & 0xFFU), try_col);
 }
 
 // 3) 洞穴内嵌 T-Slot 检测（识别 DT Cannon 上层、STSD、Neo/Fin-TSD）
@@ -526,12 +620,21 @@ inline std::optional<TetrisNode> cave_tslot(const TetrisMap& map, const TetrisNo
 }
 
 inline std::uint16_t hole_cols_mask(const TetrisMap& m) noexcept {
-	std::uint16_t mask = 0U;
-	for (int x = 0; x < kWidth; ++x) {
-		if (m.top[x] > 1 && m.data[x] != ((1ULL << m.top[x]) - 1ULL))
-			mask |= static_cast<std::uint16_t>(1U << x);
-	}
-	return mask;
+	auto bits = kCols | std::views::transform([&](int x) noexcept -> std::uint16_t {
+		return (m.top[x] > 1 && m.data[x] != ((1ULL << m.top[x]) - 1ULL))
+			? static_cast<std::uint16_t>(1U << x) : std::uint16_t{ 0U };
+	});
+	return std::ranges::fold_left(bits, std::uint16_t{ 0U }, std::bit_or{});
+}
+
+inline std::uint16_t roof_cols_mask(const TetrisMap& m) noexcept {
+	auto bits = kCols | std::views::transform([&](int x) noexcept -> std::uint16_t {
+		if (m.top[x] <= 1) return 0U;
+		const std::uint64_t col = m.data[x];
+		const std::uint64_t below = (1ULL << m.top[x]) - 1ULL;
+		return (((~col) & (col >> 1)) & below) ? static_cast<std::uint16_t>(1U << x) : std::uint16_t{ 0U };
+	});
+	return std::ranges::fold_left(bits, std::uint16_t{ 0U }, std::bit_or{});
 }
 
 // 迭代虚拟放置检测：命中 TSD/TST/Cave/Imperial Cross 后在 work 上虚拟落 T 消行，
@@ -543,35 +646,37 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 		const TetrisMap& cur_map = (iter == 0) ? src : work;
 		const std::uint16_t hcols = (iter == 0 && init_hcols != 0x3FFU) ? init_hcols : hole_cols_mask(cur_map);
 		if (hcols == 0U) break;
-		std::optional<TetrisNode> piece;
-		if (auto tsd = tslot_tsd(cur_map, hcols)) {
-			piece = tsd;
-		}
-		else if (auto tst = tslot_tst(cur_map, hcols)) {
+
+		auto pick_tst_family = [&](const TetrisNode& tst) noexcept -> std::optional<TetrisNode> {
 			// 同时评估 cave_tslot / Imperial Cross (rs^=2) / 原生 TST，择优取最大合法消行数（避免 cave 1 行遮蔽 Imperial Cross 2 行！）
-			auto eval_cand = [&](const TetrisNode& cand) -> int {
-				if (!cand.check(cur_map)) return -1;
-				TetrisMap tmp = cur_map;
-				return static_cast<int>(cand.attach(tmp));
+			const int corners = cur_map(tst.x, tst.y) + cur_map(tst.x, tst.y + 2)
+				+ cur_map(tst.x + 2, tst.y) + cur_map(tst.x + 2, tst.y + 2);
+			const bool has_3_corners = (corners >= 3 && !tst.check(cur_map, tst.x, tst.y - 1));
+			std::optional<TetrisNode> imperial;
+			if (has_3_corners) {
+				TetrisNode imp = tst;
+				imp.rs ^= 2;
+				if (imp.check(cur_map) && imp.getDrop(cur_map) == 0) imperial = imp;
+			}
+			const std::array<std::optional<TetrisNode>, 3> cands{
+				cave_tslot(cur_map, tst),
+				imperial,
+				has_3_corners ? std::optional<TetrisNode>{ tst } : std::nullopt
 			};
-			int best_cl = -1;
-			if (auto cave = cave_tslot(cur_map, *tst)) {
-				const int ccl = eval_cand(*cave);
-				if (ccl > best_cl) { best_cl = ccl; piece = cave; }
-			}
-			const int corners = cur_map(tst->x, tst->y) + cur_map(tst->x, tst->y + 2)
-				+ cur_map(tst->x + 2, tst->y) + cur_map(tst->x + 2, tst->y + 2);
-			if (corners >= 3 && !tst->check(cur_map, tst->x, tst->y - 1)) {
-				TetrisNode imperial = *tst;
-				imperial.rs ^= 2;
-				if (imperial.check(cur_map) && imperial.getDrop(cur_map) == 0) {
-					const int icl = eval_cand(imperial);
-					if (icl > best_cl) { best_cl = icl; piece = imperial; }
-				}
-				const int tcl = eval_cand(*tst);
-				if (tcl > best_cl) { best_cl = tcl; piece = tst; }
-			}
-		}
+			struct Best { int cl = -1; std::optional<TetrisNode> node{}; };
+			auto scored = cands
+				| std::views::filter([&](const auto& opt) noexcept { return opt && opt->check(cur_map); })
+				| std::views::transform([&](const auto& opt) noexcept {
+					TetrisMap tmp = cur_map;
+					return Best{ static_cast<int>(opt->attach(tmp)), opt };
+				});
+			return std::ranges::fold_left(scored, Best{},
+				[](const Best& best, const Best& cur) noexcept { return cur.cl > best.cl ? cur : best; }).node;
+		};
+
+		const auto piece = tslot_tsd(cur_map, hcols).or_else([&] {
+			return tslot_tst(cur_map, hcols).and_then(pick_tst_family);
+		});
 		if (!piece || !piece->check(cur_map)) break;
 
 		TetrisMap next_map = cur_map;
@@ -595,21 +700,19 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 
 // 半成型 TST 塔形识别：3 行深竖槽 + 单侧凸耳已就位（零拷贝直读 TetrisMap）
 inline bool has_tst_setup_map(const TetrisMap& cb, const int h[10], int max_base = 9) noexcept {
-	for (int x = 1; x <= 8; ++x) {
+	return std::ranges::any_of(kInnerCols, [&](int x) noexcept {
 		const int base = h[x];
-		if (base > max_base) continue;
-		if (base > 0 && !cb.is_occupied(x, base - 1)) continue;
-		if (cb.is_occupied(x, base) || cb.is_occupied(x, base + 1) || cb.is_occupied(x, base + 2)) continue;
+		if (base > max_base) return false;
+		if (base > 0 && !cb.is_occupied(x, base - 1)) return false;
+		if (cb.is_occupied(x, base) || cb.is_occupied(x, base + 1) || cb.is_occupied(x, base + 2)) return false;
 		// 左侧凸耳悬檐（x-1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，右侧墙壁 >= base+2）
-		if (x >= 2 && h[x - 1] >= base + 3 && h[x + 1] >= base + 2
-			&& cb.is_occupied(x - 1, base) && !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2))
-			return true;
+		const bool left_ear = x >= 2 && h[x - 1] >= base + 3 && h[x + 1] >= base + 2
+			&& cb.is_occupied(x - 1, base) && !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2);
 		// 右侧凸耳悬檐（x+1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，左侧墙壁 >= base+2）
-		if (x <= 7 && h[x + 1] >= base + 3 && h[x - 1] >= base + 2
-			&& cb.is_occupied(x + 1, base) && !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2))
-			return true;
-	}
-	return false;
+		const bool right_ear = x <= 7 && h[x + 1] >= base + 3 && h[x - 1] >= base + 2
+			&& cb.is_occupied(x + 1, base) && !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2);
+		return left_ear || right_ear;
+	});
 }
 
 struct EvalTT {
@@ -811,8 +914,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
 	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true,
 	int pre_cd = -1) noexcept {
-	const bool has_t_next = (cur_p == Piece::T) || (next_q[0] == Piece::T) || (next_q[1] == Piece::T)
-		|| (next_q[2] == Piece::T) || (next_q[3] == Piece::T) || (next_q[4] == Piece::T);
+	const bool has_t_next = (cur_p == Piece::T) || std::ranges::contains(next_q, Piece::T);
 	const int tier = detail::tier_of(eff_mh, rem_garb, w);
 	const int crit_h = w.critical_height;
 	const int over_mid_h = (std::max)(2, crit_h - 5);
@@ -829,7 +931,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	int pc_need = 0;
 	if (tier == 0 && eff_mh <= 4 && rem_garb == 0) {
 		std::array<int, 5> next_ids{};
-		for (int i = 0; i < 5; ++i) next_ids[i] = piece_id(next_q[i]);
+		std::ranges::transform(next_q, next_ids.begin(), piece_id);
 		pc_need = detail::compute_pc_need_raw(nm.data, nm.count, nm.top, rem_garb, cur_id, next_ids, hold_id);
 	}
 
@@ -852,20 +954,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 
 	double score = 0.0;
 	double paper_ts_bonus = 0.0;
-	std::uint16_t roof_hcols = 0U;
-	if (ts_iters > 0 && nm.roof >= 2) {
-		if (pre_hs) {
-			roof_hcols = pre_hs->roof_hcols;
-		}
-		else {
-			for (int x = 0; x < 10; ++x) {
-				if (nm.top[x] <= 1) continue;
-				const std::uint64_t col = nm.data[x];
-				const std::uint64_t below = (1ULL << nm.top[x]) - 1ULL;
-				if (((~col) & (col >> 1)) & below) roof_hcols |= static_cast<std::uint16_t>(1U << x);
-			}
-		}
-	}
+	const std::uint16_t roof_hcols = (ts_iters > 0 && nm.roof >= 2)
+		? (pre_hs ? pre_hs->roof_hcols : detail::roof_cols_mask(nm))
+		: std::uint16_t{ 0U };
 
 	TSlotInfo ts_info{};
 	TetrisMap work_copy{};
@@ -898,9 +989,11 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	if (out_special) *out_special = (ts_info.has_roof || ts_info.compound > 0 || tst_setup || pc_need > 0);
 
 	if (tier < 2 && !ts_info.has_roof) {
-		int tv = 0;
-		for (int x = 1; x <= 8; ++x)
-			if (h[x - 1] >= h[x] + 1 && h[x + 1] >= h[x] + 1 && (std::min)(h[x - 1], h[x + 1]) - h[x] == 1 && !work.is_occupied(x, h[x])) ++tv;
+		const int tv = static_cast<int>(std::ranges::count_if(detail::kInnerCols, [&](int x) noexcept {
+			return h[x - 1] >= h[x] + 1 && h[x + 1] >= h[x] + 1
+				&& (std::min)(h[x - 1], h[x + 1]) - h[x] == 1
+				&& !work.is_occupied(x, h[x]);
+		}));
 		score += double((tier == 0 ? w.t_valley_safe : w.t_valley_cheese) * (std::min)(tv, 2));
 		if (tst_setup) score += double(w.tst_setup_bonus);
 	}
@@ -927,10 +1020,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	const double cover_scale = has_partial_ts ? (1.0 - w.gate_cover_relief * ts_gate) : 1.0;
 	const double cavity_scale = 1.0;
 
-	int spawn_h = 0;
-	for (int x = 3; x <= 6; ++x) if (h[x] > spawn_h) spawn_h = h[x];
+	const int spawn_h = std::ranges::max(std::views::counted(h + 3, 4));
 
-	score += double((tier == 2 ? w.height_critical : (tier == 1 ? w.height_cheese : w.height_safe)) * mh
+	score += double(detail::tier_pick(tier, w.height_safe, w.height_cheese, w.height_critical) * mh
 		+ (mh > over_mid_h ? w.height_over_mid * (mh - over_mid_h) : 0)
 		+ (mh > over_crit_h ? w.height_over_crit * (mh - over_crit_h) : 0)
 		+ (spawn_h > spawn_warn_h ? w.spawn_over_warn * (spawn_h - spawn_warn_h) : 0)
@@ -942,66 +1034,60 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	}
 	// 通用出生区凸包防线（单侧惩罚 + T-Slot/TST 构筑期豁免：保持中低边高，抗住对手爆发秒杀）
 	if (spawn_h >= 7 && !ts_info.has_roof && !tst_setup) {
-		const int edge_sum = h[0] + h[1] + h[2] + h[7] + h[8] + h[9];
+		const int edge_sum = std::ranges::fold_left(std::views::counted(h, 3), 0, std::plus{})
+			+ std::ranges::fold_left(std::views::counted(h + 7, 3), 0, std::plus{});
 		const int dome_excess = spawn_h * 6 - edge_sum - 10;
 		if (dome_excess > 0) score -= double((tier == 2 ? 22 : 12) * dome_excess);
 	}
 
 	auto [well, wx] = detail::get_well_raw(work.data, h);
-	const int ew = (tier == 0) ? (std::min)(well, 4) : (tier == 1 ? (std::min)(well, 2) : 0);
+	const int ew = detail::tier_pick(tier, (std::min)(well, 4), (std::min)(well, 2), 0);
 	const double well_bonus = double(ew * (tier == 0 ? w.well_safe : w.well_cheese) + ((ew > 0 && tier == 0) ? w.well_mask[wx] : 0));
 	score += well_bonus;
 	score += bump_scale * double((tier == 2 ? w.bump_critical : w.bump) * detail::get_bump(h, wx));
 	score += trans_scale * double((tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w));
 	// 通用非主井 3+ 格深沟依赖惩罚（仅在非 T-Slot/TST 构筑期生效，防止误伤 T3/STSD/DT 构筑槽位）
 	if (!ts_info.has_roof && !tst_setup) {
-		int dep_pen = 0;
-		for (int x = 0; x < 10; ++x) {
-			if (x == wx) continue;
+		auto trench_penalties = detail::kCols | std::views::transform([&](int x) noexcept {
+			if (x == wx) return 0;
 			const int lh = (x > 0) ? h[x - 1] : 20;
 			const int rh = (x < 9) ? h[x + 1] : 20;
 			const int d = (std::min)(lh, rh) - h[x];
-			if (d >= 3) {
-				const int ex = (std::min)(d, 6) - 2;
-				dep_pen += ex * (ex + 1) / 2;
-			}
-		}
-		if (dep_pen > 0) score -= bump_scale * double((tier == 2 ? 75 : 45) * dep_pen);
+			if (d < 3) return 0;
+			const int ex = (std::min)(d, 6) - 2;
+			return ex * (ex + 1) / 2;
+		});
+		if (const int dep_pen = std::ranges::fold_left(trench_penalties, 0, std::plus{}); dep_pen > 0)
+			score -= bump_scale * double((tier == 2 ? 75 : 45) * dep_pen);
 	}
 
 	const std::uint64_t* pre_c9 = (pre_hs && work_ptr == &nm) ? &pre_hs->clean9_rows : nullptr;
 	const std::uint16_t pre_eh = (pre_hs && work_ptr == &nm) ? pre_hs->empty_hcols : 0x3FFU;
 	const auto hm = detail::get_hole_metrics_raw(work.data, h, wx, pre_c9, pre_eh);
-	score += cavity_scale * double((tier == 2 ? w.cavities_critical : (tier == 1 ? w.cavities_cheese : w.cavities_safe)) * hm.cavities);
+	score += cavity_scale * double(detail::tier_pick(tier, w.cavities_safe, w.cavities_cheese, w.cavities_critical) * hm.cavities);
 	// 精确 1 格 T-Slot 屋檐宽容（仅安全高度 tier==0 + 真实半成型屋檐 + 整盘仅 1..2 洞时，缓解 2 格厚屋檐被误判为普通空洞）
 	if (tier == 0 && ts_info.has_roof && has_partial_ts && hm.cavities >= 1 && hm.cavities <= 2) {
 		score += 0.55 * ts_gate * double(-w.cavities_safe);
 	}
-	score += double((tier == 2 ? w.hole_lines_critical : (tier == 1 ? w.hole_lines_cheese : w.hole_lines_safe)) * hm.hole_lines);
-	score += overhang_scale * double((tier == 2 ? w.overhangs_critical : (tier == 1 ? w.overhangs_cheese : w.overhangs_safe)) * hm.overhangs);
-	score += double((tier == 2 ? w.blocker_critical : (tier == 1 ? w.blocker_cheese : w.blocker_safe)) * hm.top_blocker);
-	score += double((tier == 2 ? w.extra_blocker_critical : (tier == 1 ? w.extra_blocker_cheese : w.extra_blocker_safe)) * hm.extra_blocker);
-	score += double((tier == 2 ? w.hmin_critical : (tier == 1 ? w.hmin_cheese : w.hmin_safe)) * hm.hmin);
-	score += cover_scale * double((tier == 2 ? w.cover_critical : (tier == 1 ? w.cover_cheese : w.cover_safe)) * hm.cover);
+	score += double(detail::tier_pick(tier, w.hole_lines_safe, w.hole_lines_cheese, w.hole_lines_critical) * hm.hole_lines);
+	score += overhang_scale * double(detail::tier_pick(tier, w.overhangs_safe, w.overhangs_cheese, w.overhangs_critical) * hm.overhangs);
+	score += double(detail::tier_pick(tier, w.blocker_safe, w.blocker_cheese, w.blocker_critical) * hm.top_blocker);
+	score += double(detail::tier_pick(tier, w.extra_blocker_safe, w.extra_blocker_cheese, w.extra_blocker_critical) * hm.extra_blocker);
+	score += double(detail::tier_pick(tier, w.hmin_safe, w.hmin_cheese, w.hmin_critical) * hm.hmin);
+	score += cover_scale * double(detail::tier_pick(tier, w.cover_safe, w.cover_cheese, w.cover_critical) * hm.cover);
 	// 通用洁净 9/10 行（垃圾井/消行井）可及性：惩罚压盖顶层洁净行，奖励保持通道畅通
 	if (hm.garb_blk > 0) {
-		score -= double((tier == 2 ? 125 : (tier == 1 ? 85 : 50)) * hm.garb_blk);
+		score -= double(detail::tier_pick(tier, 50, 85, 125) * hm.garb_blk);
 	}
 	else if (tier >= 1 || hm.cavities > 0) {
-		const std::uint64_t c9 = pre_c9 ? *pre_c9 : [&]() noexcept {
-			std::uint64_t z1 = 0ULL, z2 = 0ULL;
-			for (int x = 0; x < 10; ++x) { const std::uint64_t e = ~work.data[x]; z2 |= (z1 & e); z1 |= e; }
-			return z1 & ~z2;
-		}();
+		const std::uint64_t c9 = pre_c9 ? *pre_c9 : detail::clean9_rows_mask(work.data);
 		if (c9) {
 			const int top_g = 63 - std::countl_zero(c9);
 			if (top_g < maxh_w) {
-				for (int x = 0; x < 10; ++x) {
-					if (((work.data[x] >> top_g) & 1ULL) == 0ULL) {
-						if (h[x] <= top_g) score += (tier == 2 ? 110.0 : (tier == 1 ? 80.0 : 45.0));
-						break;
-					}
-				}
+				if (const auto it = std::ranges::find_if(detail::kCols, [&](int x) noexcept {
+					return ((work.data[x] >> top_g) & 1ULL) == 0ULL;
+				}); it != detail::kCols.end() && h[*it] <= top_g)
+					score += detail::tier_pick(tier, 45.0, 80.0, 110.0);
 			}
 		}
 	}

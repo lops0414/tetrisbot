@@ -177,6 +177,20 @@ Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
 * **严禁**引入、替换或绕道使用 Beam Search（束搜索）、Alpha-Beta、Minimax 或其它非 `PW-HBTS` 搜索引擎；无论是 MisaMino 实战服务、DLL 插件、训练数据采样、量化评估还是 1v1 对抗擂台赛，所有决策都必须 100% 经由 `PW-HBTS` 完成。
 * 所有算力与棋力突破必须立足于 `PW-HBTS` 自身演进：树结构与缓存加速、贝叶斯采样与 Bellman-Thompson 回传、视界求解、跨步树继承、NNUE 价值/策略表征学习，以及对抗课程与 AlphaZero 自我博弈螺旋进化。
 
+## RULE-13 现代 C++23 风格：优先 `std::ranges` / `std::views` 惰性求值与管道链式组合
+
+* 对定长数组、裸指针切片（`std::views::counted`）、棋盘列/行与位掩码的遍历、过滤、映射、邻接差分与规约，**优先使用 C++23 `std::ranges` 算法与 `std::views` 惰性管道（`|` 链式组合）**，避免散落的手写下标 `for` 循环与重复三元嵌套（模块分区内优先 `std::views::counted(ptr, n)` 而非静态长度 `std::span<T, N>{ptr, N}`，以规避 MSVC IFC 导入 `C1116`）：
+  * 视图组合：`std::views::iota`、`filter`、`transform`、`enumerate`、`adjacent<N>`、`pairwise_transform`、`take`、`take_while` 等；位掩码遍历可封装零开销 `std::ranges::view_interface`（如 `Tetris:Eval` 的 `detail::BitIndices`）。
+  * 终端求值：`std::ranges::fold_left`、`max`、`min_element`、`any_of`、`all_of`、`none_of`、`count_if`、`contains`、`copy` / `copy_n`、`transform` 及单子式 `std::optional::and_then` / `or_else`。
+* **零分配与热路径约束**：视图链必须保持**完全惰性、零堆分配、零中间容器拷贝**（禁止为了使用 ranges 而构造临时 `std::vector`）；对高频热路径（如每节点调用的洞统计、井深、凹凸、深沟惩罚），优先使用**定长连续视图**（`iota | transform | fold_left`、`counted | pairwise_transform | fold_left`、`ranges::for_each` / `ranges::find_if` / 轻量 `first_map`），避免在热循环里叠加 `std::views::filter`（MSVC 缓存迭代器会阻碍循环展开）或按值 `fold_left` 传递大结构体；改动热路径后必须运行单元测试与 `bench100` 校验数值等价且吞吐不退化。
+* **合理边界**：强状态机早停循环、SIMD 手工向量化内核（如 `Tetris:NNUE` 的 AVX2 内循环）或带复杂多路副作用的树展开逻辑，可保留显式循环以保障可读性与极限性能。
+
+## RULE-14 `tetris_ai_runner/` 只读研究边界与独立评估灵魂
+
+* 根目录的 `tetris_ai_runner/`（`zzz_toj_v08` 参考源码）**严禁被 Git 追踪**（已写入 `.gitignore`），严禁修改，也严禁作为本项目的任何编译或运行依赖。
+* 对接 `zzz_toj_v08` 对战/采样/评测**必须始终走独立 DLL 桥接**（`src/bridge/zzz_worker_x86.cpp` 托管 `zzz_toj_v08.dll`），与 `tetris_ai_runner/` 完全解耦。
+* 研究 `zzz_toj_v08` 评估系统仅限提炼特征维度与博弈洞察，**严禁源码级复刻或照搬其公式与权重参数**；本项目必须坚持自有评估参数体系、双轨 Bellman 评分、C++23 `ranges` 现代风格与纯 `PW-HBTS` + NNUE 架构，保持独立灵魂并在实战评估与对局胜率上追近乃至超越对手。
+
 ## 构建
 
 ```powershell

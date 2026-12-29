@@ -54,3 +54,6 @@ gen*.bin
 
 # ---- 本地 MisaMino 基准对战目录（不入库）----
 /misamino_fix/
+
+# ---- 本地只读外部参考仓库（严禁入库或作为构建依赖，见 RULE-14）----
+/tetris_ai_runner/
