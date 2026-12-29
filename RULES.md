@@ -191,6 +191,14 @@ Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
 * 对接 `zzz_toj_v08` 对战/采样/评测**必须始终走独立 DLL 桥接**（`src/bridge/zzz_worker_x86.cpp` 托管 `zzz_toj_v08.dll`），与 `tetris_ai_runner/` 完全解耦。
 * 研究 `zzz_toj_v08` 评估系统仅限提炼特征维度与博弈洞察，**严禁源码级复刻或照搬其公式与权重参数**；本项目必须坚持自有评估参数体系、双轨 Bellman 评分、C++23 `ranges` 现代风格与纯 `PW-HBTS` + NNUE 架构，保持独立灵魂并在实战评估与对局胜率上追近乃至超越对手。
 
+## RULE-15 PW-HBTS 无限时间渐近完备性（严格对齐 `ref` C7/C10，无遗漏展开、无节点饿死）
+
+* **禁止永久丢弃合法落点**：节点热缓存（如 32 槽位）仅作先验排序加速，超出热缓存的合法落点必须保留惰性溢出展开路径（`has_more_actions` + `expand_next_untried`），任何未穷举全部原始合法落点的节点禁止被提前标记为 `solved` 或 `dead`。
+* **禁止对渐进加宽设硬封顶**：`Schedule::pw_limit_for(n, depth)` 与高空收缩 `eff_pw` **严禁**添加固定常数 `std::min` 封顶，必须满足 $n \to \infty$ 时 $\mathrm{pw\_limit}(n, d) \to \infty$。
+* **必须保留 C10 Borel-Cantelli `anytime_eps` 完备探索底线**：$\tau(p) \le \tau_{\max}$ 与 $\kappa(p, n) \le \kappa_{\max}$ 保持有界；$\varepsilon(n) = c/\sqrt{n+1}$ 底线永不随进度 $p$ 关闭，在全部活子节点间均匀探索并配合无上界 `eff_pw(n) -> ∞` 数学保证零遗漏、零饿死（有限预算下的冷启动最小样本均衡仅允许有界辅助，绝不得替代或关闭 `anytime_eps` 与无上界渐进加宽）。
+* **无限时间深度无截断**：当前确定性视界全部合法分支求解完成后，若仍有预算/时间，必须自动解除非终局 `solved` 标记并递增视界深度向开放环随机树延展。
+* **单元测试硬验收**：`test/unit/test_tetris.cpp` 必须覆盖大预算下突破热缓存上限（`> 32`）展开全部合法动作且零饿死的断言，改动搜索树核心后必须通过单元测试与多随机种子胜率不倒退门禁。
+
 ## 构建
 
 ```powershell

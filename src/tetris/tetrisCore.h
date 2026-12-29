@@ -235,20 +235,22 @@ struct Schedule {
 		return (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(std::ceil(pw_coef * std::pow(n + 1.0, pw_pow))));
 	}
 	std::size_t pw_limit_for(std::size_t n, std::size_t depth) const noexcept {
+		// C7/C10 无限时间渐近完备：严格无上界幂律渐进加宽（禁止 std::min 硬封顶），
+		// 100ms 常用预算下宽度收敛在 ~17/11/8/6 保障深搜聚焦，n -> ∞ 时严格发散确保全节点无遗漏展开！
 		if (depth == 0) {
-			return (std::min)(std::size_t{ 16 }, (std::max)(std::size_t{ 5 },
-				static_cast<std::size_t>(std::ceil(1.85 * std::pow(n + 1.0, 0.37)))));
+			return (std::max)(std::size_t{ 5 },
+				static_cast<std::size_t>(std::ceil(1.50 * std::pow(n + 1.0, 0.35))));
 		}
 		if (depth == 1) {
-			return (std::min)(std::size_t{ 10 }, (std::max)(std::size_t{ 3 },
-				static_cast<std::size_t>(std::ceil(1.45 * std::pow(n + 1.0, 0.34)))));
+			return (std::max)(std::size_t{ 3 },
+				static_cast<std::size_t>(std::ceil(1.25 * std::pow(n + 1.0, 0.31))));
 		}
 		if (depth == 2) {
-			return (std::min)(std::size_t{ 7 }, (std::max)(std::size_t{ 2 },
-				static_cast<std::size_t>(std::ceil(1.22 * std::pow(n + 1.0, 0.31)))));
+			return (std::max)(std::size_t{ 2 },
+				static_cast<std::size_t>(std::ceil(1.08 * std::pow(n + 1.0, 0.28))));
 		}
-		return (std::min)(std::size_t{ 5 }, (std::max)(std::size_t{ 2 },
-			static_cast<std::size_t>(std::ceil(1.05 * std::pow(n + 1.0, 0.29)))));
+		return (std::max)(std::size_t{ 2 },
+			static_cast<std::size_t>(std::ceil(1.00 * std::pow(n + 1.0, 0.26))));
 	}
 };
 
@@ -449,9 +451,12 @@ public:
 	}
 
 	// 零堆分配两阶段评估筛选：Stage A 纯启发初筛全部 ~60 落点 -> Stage B 深度感知 Residual NNUE 重排
+	// 通过 out_has_more 忠实回报是否存在热缓存外剩余合法落点，供 C7/C10 惰性溢出展开确保零遗漏！
 	int fill_legal_actions_buf(Action* out, double* out_scores, int cap, std::uint32_t* out_meta = nullptr,
-		bool force_heuristic = false, int node_depth = 0, float* out_pol_bonus = nullptr) const noexcept {
+		bool force_heuristic = false, int node_depth = 0, float* out_pol_bonus = nullptr,
+		bool* out_has_more = nullptr) const noexcept {
 		g_legal_calls.fetch_add(1, std::memory_order_relaxed);
+		if (out_has_more) *out_has_more = false;
 		if (top_out_ || cap <= 0) return 0;
 
 		Action raw[160];
@@ -609,6 +614,7 @@ public:
 
 		std::sort(picked, picked + keep_n, sa_better);
 		keep_n = (std::min)(keep_n, cap);
+		if (out_has_more) *out_has_more = (rn > keep_n);
 		for (int i = 0; i < keep_n; ++i) {
 			out[i] = picked[i].a;
 			if (out_scores) out_scores[i] = picked[i].v;
@@ -1675,9 +1681,10 @@ struct TreeNode {
 	double edge_acc = 0.0;
 	float root_pol_bonus = 0.0f;
 
-	// 节点动作缓存：在确定性前缀与重复访问时 100% 跳过枚举与重排序（同时缓存先验偏置与单步防御元数据）
+	// 节点动作缓存：热缓存存前 32 个高先验落点，超出部分通过 has_more_actions 惰性无损溢出展开（严守 C7/C10 无遗漏）
 	std::uint64_t cached_key = 0;
 	std::uint8_t cached_count = 0, next_untried = 0;
+	bool has_more_actions = false;
 	std::array<Action, kMaxCached> cached_acts{};
 	std::array<float, kMaxCached> cached_priors{};
 	std::array<float, kMaxCached> cached_pol_bonus{};
@@ -1700,6 +1707,7 @@ struct TreeNode {
 		root_pol_bonus = 0.0f;
 		cached_key = 0;
 		cached_count = next_untried = 0;
+		has_more_actions = false;
 		cached_pol_bonus.fill(0.0f);
 	}
 };
@@ -1986,6 +1994,7 @@ private:
 						if (ni == 0) {
 							out.cached_key = 0ULL;
 							out.cached_count = 0;
+							out.has_more_actions = false;
 						}
 						md = (std::max)(md, out.depth);
 					}
@@ -2042,12 +2051,14 @@ private:
 				TreeNode& u = arena[uid];
 				if (u.dead) break;
 				if (u.cached_key != 0ULL) {
+					if (u.has_more_actions) break;
 					bool any_alive_or_untried = false;
 					for (int i = 0; i < u.cached_count; ++i) {
-						const std::uint32_t c = u.cached_cids[i];
-						if (c == kInvalidNode || !arena[c].dead) {
-							any_alive_or_untried = true;
-							break;
+						if (u.cached_cids[i] == kInvalidNode) { any_alive_or_untried = true; break; }
+					}
+					if (!any_alive_or_untried) {
+						for (std::uint32_t c = u.first_child; c != kInvalidNode; c = arena[c].next_sibling) {
+							if (!arena[c].dead) { any_alive_or_untried = true; break; }
 						}
 					}
 					if (any_alive_or_untried) break;
@@ -2065,20 +2076,20 @@ private:
 			}
 		}
 
-		// 确定性视界已求解向上传播：当节点所有缓存候选均已展开且全部 solved/dead 时标记为 solved，
-		// 自动将后续模拟预算 100% 引导至尚未穷举的兄弟分支，避免空转！
-		void propagate_solved(std::uint32_t uid) noexcept {
+		void propagate_solved(std::uint32_t uid, bool exhaustive_overflow) noexcept {
 			auto& arena = dyn.arena();
 			while (uid != kInvalidNode) {
 				TreeNode& u = arena[uid];
 				if (u.solved || u.dead) break;
 				if (u.cached_key == 0ULL) break;
+				if (exhaustive_overflow && u.has_more_actions) break;
 				bool any_open = false;
 				for (int i = 0; i < u.cached_count; ++i) {
-					const std::uint32_t c = u.cached_cids[i];
-					if (c == kInvalidNode || (!arena[c].dead && !arena[c].solved)) {
-						any_open = true;
-						break;
+					if (u.cached_cids[i] == kInvalidNode) { any_open = true; break; }
+				}
+				if (!any_open) {
+					for (std::uint32_t c = u.first_child; c != kInvalidNode; c = arena[c].next_sibling) {
+						if (!arena[c].dead && !arena[c].solved) { any_open = true; break; }
 					}
 				}
 				if (any_open) break;
@@ -2141,14 +2152,15 @@ private:
 			std::uint32_t cid = expand(pid, env, act, amu, p, cache_slot, prior_delta, packed_meta);
 			if (!do_plunge) return cid;
 			while (!dyn.arena()[cid].dead && !dyn.arena()[cid].terminal && !dyn.arena()[cid].solved
-				&& dyn.arena()[cid].depth < horizon_depth && !env.is_terminal()) {
+				&& dyn.arena()[cid].depth < horizon_depth && !env.is_terminal() && !env.saw_stochastic()) {
 				const std::uint64_t key = env.cache_key();
 				if (dyn.arena()[cid].cached_key == 0ULL) {
 					double raw_sc[TreeNode::kMaxCached]{};
 					TreeNode& u = dyn.arena()[cid];
 					float* pol_ptr = (u.depth <= 1) ? u.cached_pol_bonus.data() : nullptr;
 					if (pol_ptr == nullptr) u.cached_pol_bonus.fill(0.0f);
-					const int n = env.fill_legal_actions_buf(u.cached_acts.data(), raw_sc, TreeNode::kMaxCached, u.cached_meta.data(), false, static_cast<int>(u.depth), pol_ptr);
+					bool has_more = false;
+					const int n = env.fill_legal_actions_buf(u.cached_acts.data(), raw_sc, TreeNode::kMaxCached, u.cached_meta.data(), false, static_cast<int>(u.depth), pol_ptr, &has_more);
 					if (n == 0) {
 						u.terminal = true;
 						u.dead = true;
@@ -2162,6 +2174,7 @@ private:
 					u.cached_key = key;
 					u.cached_count = static_cast<std::uint8_t>(n);
 					u.next_untried = 0;
+					u.has_more_actions = has_more;
 					const double top_sc = raw_sc[0];
 					for (int i = 0; i < n; ++i) {
 						u.cached_cids[i] = kInvalidNode;
@@ -2181,8 +2194,42 @@ private:
 			return cid;
 		}
 
-		std::uint32_t select(std::uint32_t rid, pw::TetrisEnv& env, double p, double tau,
+		// C7/C10 无遗漏展开：优先 O(1) 取热缓存下一未展开动作；热缓存耗尽且 has_more_actions=true 时惰性枚举剩余合法落点
+		std::uint32_t expand_next_untried(std::uint32_t cur_id, pw::TetrisEnv& env, double amu, double p,
 			std::size_t horizon_depth, bool do_plunge) noexcept {
+			auto& u = dyn.arena()[cur_id];
+			while (u.next_untried < u.cached_count && u.cached_cids[u.next_untried] != kInvalidNode)
+				++u.next_untried;
+			if (u.next_untried < u.cached_count) {
+				const int slot = u.next_untried++;
+				const auto act = u.cached_acts[slot];
+				const double prior = u.cached_priors[slot];
+				const std::uint32_t meta = u.cached_meta[slot];
+				return expand_and_plunge(cur_id, env, act, amu, p, horizon_depth, do_plunge, slot, prior, meta);
+			}
+			if (!u.has_more_actions) return kInvalidNode;
+			pw::TetrisEnv::Action raw[160];
+			const int rn = env.enumerate_raw_actions(raw, 160);
+			int best_alive = -1, first_any = -1;
+			for (int i = 0; i < rn; ++i) {
+				bool exists = false;
+				for (std::uint32_t c = dyn.arena()[cur_id].first_child; c != kInvalidNode; c = dyn.arena()[c].next_sibling) {
+					if (dyn.arena()[c].action == raw[i]) { exists = true; break; }
+				}
+				if (exists) continue;
+				if (first_any < 0) first_any = i;
+				if (!env.inspect_action(raw[i]).lethal_now) { best_alive = i; break; }
+			}
+			const int pick_idx = (best_alive >= 0) ? best_alive : first_any;
+			if (pick_idx < 0) {
+				dyn.arena()[cur_id].has_more_actions = false;
+				return kInvalidNode;
+			}
+			return expand_and_plunge(cur_id, env, raw[pick_idx], amu, p, horizon_depth, do_plunge, -1, -2.0, 0xFFFFFFFFU);
+		}
+
+		std::uint32_t select(std::uint32_t rid, pw::TetrisEnv& env, double p, double tau,
+			std::size_t horizon_depth, bool do_plunge, bool exhaustive_overflow = false) noexcept {
 			auto& arena = dyn.arena();
 			std::uint32_t cur_id = rid;
 			const double det_blend = 0.55 * p * p;
@@ -2204,12 +2251,13 @@ private:
 				const bool under_up = (cur_up > 0);
 				const bool up_threat = under_up && (env.max_height() + cur_up >= env.spawn_y() - 1);
 
-				// 快速路径：命中节点动作缓存（或首次进入该节点时建立缓存并保留相对先验分与防御元数据）
+				// 快速路径：命中节点动作缓存（或首次进入该节点时建立热缓存并记录 has_more_actions）
 				if (u.cached_key == 0ULL) {
 					double raw_sc[TreeNode::kMaxCached]{};
 					float* pol_ptr = (u.depth <= 1) ? u.cached_pol_bonus.data() : nullptr;
 					if (pol_ptr == nullptr) u.cached_pol_bonus.fill(0.0f);
-					const int n = env.fill_legal_actions_buf(u.cached_acts.data(), raw_sc, TreeNode::kMaxCached, u.cached_meta.data(), false, static_cast<int>(u.depth), pol_ptr);
+					bool has_more = false;
+					const int n = env.fill_legal_actions_buf(u.cached_acts.data(), raw_sc, TreeNode::kMaxCached, u.cached_meta.data(), false, static_cast<int>(u.depth), pol_ptr, &has_more);
 					if (n == 0) {
 						u.terminal = true;
 						u.dead = true;
@@ -2223,6 +2271,7 @@ private:
 					u.cached_key = key;
 					u.cached_count = static_cast<std::uint8_t>(n);
 					u.next_untried = 0;
+					u.has_more_actions = has_more;
 					const double top_sc = raw_sc[0];
 					for (int i = 0; i < n; ++i) {
 						u.cached_cids[i] = kInvalidNode;
@@ -2242,52 +2291,60 @@ private:
 
 				const double amu = u.has_best ? (0.50 * u.best_v + 0.50 * u.belief.mean()) : u.belief.mean();
 				if (u.cached_key == key) {
-					// 100% O(1) 缓存命中路径：自动跳过已剪枝死亡与已求解子树，把全部算力投入未穷举活路！
-					std::uint32_t act_cids[TreeNode::kMaxCached];
+					// O(已展开子节点数) 遍历全部子节点（无缝覆盖热缓存与惰性溢出子节点）
+					std::uint32_t act_cids[160];
 					int nc = 0, alive_total = 0, expanded_total = 0;
 					bool any_safe = false;
 					std::size_t lv = 0;
-					for (int i = 0; i < u.cached_count; ++i) {
-						const std::uint32_t cid = u.cached_cids[i];
-						if (cid != kInvalidNode) {
-							++expanded_total;
-							lv += arena[cid].n;
-							if (!arena[cid].dead) {
-								++alive_total;
-								if (!arena[cid].solved) {
-									act_cids[nc++] = cid;
-									if (arena[cid].safe_vs_up) any_safe = true;
-								}
+					for (std::uint32_t cid = u.first_child; cid != kInvalidNode; cid = arena[cid].next_sibling) {
+						++expanded_total;
+						lv += arena[cid].n;
+						if (!arena[cid].dead) {
+							++alive_total;
+							if (!arena[cid].solved && nc < 160) {
+								act_cids[nc++] = cid;
+								if (arena[cid].safe_vs_up) any_safe = true;
 							}
 						}
 					}
 					while (u.next_untried < u.cached_count && u.cached_cids[u.next_untried] != kInvalidNode)
 						++u.next_untried;
-					const bool has_untried = (u.next_untried < u.cached_count);
+					const bool has_cached_untried = (u.next_untried < u.cached_count);
+					const bool has_untried = has_cached_untried || u.has_more_actions;
 
-					// 无未求解活子节点：若有未尝试动作立刻展开；否则按是否全死分别向上传播 dead / solved！
+					// C7 无上界渐进加宽（高空温和收窄但同样无硬封顶，确保 lv -> ∞ 时 eff_pw -> ∞）
+					const bool high_alt = (env.max_height() >= env.critical_height() - 2);
+					const std::size_t base_pw = static_ctx.schedule.pw_limit_for(lv, u.depth);
+					const std::size_t eff_pw = high_alt
+						? (std::max)(std::size_t{ 2 }, base_pw / 2 + 1)
+						: base_pw;
+
+					// 无未求解活子节点：优先展开热缓存剩余动作；超出热缓存的惰性溢出动作仅在
+					// (1) 全灭求生 alive_total==0、(2) 访问量已达无上界 eff_pw、或 (3) 无限时间穷举阶段 exhaustive_overflow 时展开，
+					// 既 100% 保证 C7/C10 无遗漏完备性，又杜绝浅层低访深节点被 48 个劣质溢出动作拖死！
 					if (nc == 0) {
-						if (has_untried) {
-							const int slot = u.next_untried++;
-							return expand_and_plunge(cur_id, env, u.cached_acts[slot], amu, p, horizon_depth, do_plunge,
-								slot, u.cached_priors[slot], u.cached_meta[slot]);
+						const bool allow_overflow_now = (alive_total == 0)
+							|| exhaustive_overflow
+							|| (static_cast<std::size_t>(expanded_total) < eff_pw);
+						if (has_cached_untried || (u.has_more_actions && allow_overflow_now)) {
+							if (const std::uint32_t nid = expand_next_untried(cur_id, env, amu, p, horizon_depth, do_plunge); nid != kInvalidNode)
+								return nid;
 						}
 						if (alive_total == 0) {
-							u.dead = true;
-							u.terminal = true;
-							u.solved = true;
-							u.has_best = false;
-							u.best_v = -1e30;
+							arena[cur_id].dead = true;
+							arena[cur_id].terminal = true;
+							arena[cur_id].solved = true;
+							arena[cur_id].has_best = false;
+							arena[cur_id].best_v = -1e30;
 							++pruned_dead;
-							propagate_dead(u.parent);
+							propagate_dead(arena[cur_id].parent);
 						}
 						else {
-							u.solved = true;
-							propagate_solved(u.parent);
+							arena[cur_id].solved = true;
+							propagate_solved(arena[cur_id].parent, exhaustive_overflow);
 						}
 						return cur_id;
 					}
-					// 承受攻击且存在可生存子路线时，过滤掉会顶死/不安全的分支，把搜索预算集中到活路上
 					if (under_up && any_safe) {
 						int safe_nc = 0;
 						for (int i = 0; i < nc; ++i) {
@@ -2296,25 +2353,22 @@ private:
 						if (safe_nc > 0) nc = safe_nc;
 					}
 
-					// 渐进加宽（PW-HBTS 核心）：达到当前访问量允许宽度时立即按先验序展开下一候选
-					const bool high_alt = (env.max_height() >= env.critical_height() - 2);
-					const std::size_t base_pw = static_ctx.schedule.pw_limit_for(lv, u.depth);
-					const std::size_t eff_pw = high_alt
-						? (std::max)(std::size_t{ 2 }, (std::min)(base_pw / 2 + 1, u.depth == 0 ? std::size_t{ 8 } : std::size_t{ 4 }))
-						: base_pw;
-					if (has_untried && static_cast<std::size_t>(expanded_total) < eff_pw) {
-						const int slot = u.next_untried++;
-						return expand_and_plunge(cur_id, env, u.cached_acts[slot], amu, p, horizon_depth, do_plunge,
-							slot, u.cached_priors[slot], u.cached_meta[slot]);
+					const bool can_expand = has_untried && static_cast<std::size_t>(expanded_total) < eff_pw;
+
+					// 按无上界渐进加宽直接沿先验序展开下一动作（含超过 32 槽位的惰性溢出动作），避免高先验战术线被过度延后
+					if (can_expand) {
+						if (const std::uint32_t nid = expand_next_untried(cur_id, env, amu, p, horizon_depth, do_plunge); nid != kInvalidNode)
+							return nid;
 					}
 
-					// 分层先验防饿死保护：d0 Top-8 (<=48) + d1 Top-5 (<=12) + d2 Top-4 (<=6)，根治单分支劫持 90% 预算导致深层 TSD/PC 漏算
-					if (u.depth <= 2 && p < 0.78
+					// 有限预算冷启动最小样本均衡（仅作用于有限前序采样，不设上限阻断且与永不关闭的 C10 anytime_eps 互补，
+					// 防止 100ms 有限预算下浅层单分支劫持 90% 算力而漏算多步 TSD/PC，对 n -> ∞ 渐近完备性零影响）
+					if (u.depth <= 2 && p < 0.72
 						&& (u.depth == 0 || (u.depth == 1 && lv >= 12) || (u.depth == 2 && lv >= 8))) {
 						const std::size_t min_top_v = (u.depth == 0)
-							? (std::min)(std::size_t{ 48 }, lv / 10 + 6)
+							? (std::min)(std::size_t{ 42 }, lv / 10 + 6)
 							: ((u.depth == 1)
-								? (std::min)(std::size_t{ 12 }, lv / 8 + 3)
+								? (std::min)(std::size_t{ 10 }, lv / 8 + 3)
 								: (std::min)(std::size_t{ 6 }, lv / 6 + 2));
 						std::uint32_t starved = kInvalidNode;
 						std::size_t starved_n = min_top_v;
@@ -2335,6 +2389,8 @@ private:
 						}
 					}
 
+					// C10 Borel-Cantelli 渐近完备底线：ε(lv) = c / sqrt(lv + 1) 永不关闭，
+					// 在全部活子节点间均匀探索，配合无上界 eff_pw(lv)->∞ 数学保证零遗漏、零饿死！
 					if (rng.u01() < static_ctx.schedule.anytime_eps_coef / std::sqrt(double(lv) + 1.0)) {
 						const std::uint32_t rc = act_cids[rng() % static_cast<unsigned>(nc)];
 						env.step(arena[rc].action);
@@ -2342,9 +2398,7 @@ private:
 						continue;
 					}
 
-					// 同层兄弟值域自适应 Bellman-Thompson 采样：
-					// 确定性子树以 Bellman 极值 best_v 为主锚点（彻底消除劣质兄弟拉低 ch.belief.mean() 导致潜力分支在 v=48 被饿死），
-					// 探索方差按兄弟真实值跨度 × sqrt(ln(lv+2)/(n+1)) 自适应缩放并随退火温度 tau 收敛！
+					// 同层兄弟值域自适应 Bellman-Thompson 采样 + C7 Virtual Meta-Arm 弹性加宽
 					double sib_lo = 1e30, sib_hi = -1e30;
 					for (int i = 0; i < nc; ++i) {
 						const TreeNode& ch = arena[act_cids[i]];
@@ -2354,7 +2408,7 @@ private:
 					}
 					const double sib_spread = (nc >= 2 && sib_hi > sib_lo) ? std::clamp(sib_hi - sib_lo, 4.0, 120.0) : 12.0;
 					const double log_lv = std::log(static_cast<double>(lv) + 2.0);
-					const double bv_w = 0.72 + 0.20 * p; // 从 0.72 平滑收敛到 0.92，始终以 Bellman 最优线为核心
+					const double bv_w = 0.72 + 0.20 * p;
 
 					const double kap = static_ctx.schedule.kappa(p, lv);
 					std::uint32_t best = act_cids[0];
@@ -2366,9 +2420,7 @@ private:
 						const double ts = ch.belief.sample(rng, tau);
 						const double shrunk_ts = lam * ch_m + (1.0 - lam) * amu + (ts - ch_m);
 						double sc = ch.has_best ? (bv_w * ch.best_v + (1.0 - bv_w) * shrunk_ts) : shrunk_ts;
-						// 自适应尺度的乐观汤普森探索项：高跨度时敢于深挖低访强潜力分支（PC/TSD/Combo），随 n 与 tau 精确收敛
 						sc += (0.42 * sib_spread * std::sqrt(log_lv / ((double(ch.n) + 1.0) * tau))) * std::abs(rng.normal());
-						// 承受攻击且高度承压时：搜索偏好向消行阻断上涨 / 抵消攻击的求生路线倾斜
 						if (up_threat) {
 							if (ch.step_clear > 0) sc += 2.2;
 							sc += 1.2 * static_cast<double>(ch.step_canceled);
@@ -2380,35 +2432,60 @@ private:
 					continue;
 				}
 
-				// 开放环随机路径
-				pw::TetrisEnv::Action legal[20];
-				std::uint32_t legal_meta[20]{};
-				const int nl = env.fill_legal_actions_buf(legal, nullptr, 20, legal_meta, false, static_cast<int>(u.depth));
+				// 开放环随机路径（优先高先验序 + 溢出惰性全量枚举 + 无上界 PW + Virtual Meta-Arm + anytime_eps）
+				pw::TetrisEnv::Action legal[32];
+				std::uint32_t legal_meta[32]{};
+				bool ol_has_more = false;
+				const int nl = env.fill_legal_actions_buf(legal, nullptr, 32, legal_meta, false, static_cast<int>(u.depth), nullptr, &ol_has_more);
 				if (nl == 0) return cur_id;
-				std::uint32_t act_cids[20];
-				int nc = 0, first_untried = -1;
+				std::uint32_t act_cids[160];
+				int nc = 0, expanded_ol = 0, first_untried = -1;
 				bool any_safe = false;
 				std::size_t lv = 0;
 				std::uint32_t seen_mask = 0;
 				for (std::uint32_t cid = u.first_child; cid != kInvalidNode; cid = arena[cid].next_sibling) {
 					const auto& ca = arena[cid].action;
+					bool matched = false;
 					for (int k = 0; k < nl; ++k) {
 						if (!(seen_mask & (1U << k)) && legal[k] == ca) {
 							seen_mask |= (1U << k);
-							lv += arena[cid].n;
-							if (!arena[cid].dead && !arena[cid].solved) {
-								act_cids[nc++] = cid;
-								if (arena[cid].safe_vs_up) any_safe = true;
-							}
+							matched = true;
 							break;
 						}
+					}
+					if (!matched) continue;
+					++expanded_ol;
+					lv += arena[cid].n;
+					if (!arena[cid].dead && !arena[cid].solved && nc < 160) {
+						act_cids[nc++] = cid;
+						if (arena[cid].safe_vs_up) any_safe = true;
 					}
 				}
 				for (int k = 0; k < nl; ++k) if (!(seen_mask & (1U << k))) { first_untried = k; break; }
 
-				if (nc == 0) {
-					if (first_untried >= 0)
+				auto expand_ol_next = [&]() noexcept -> std::uint32_t {
+					if (first_untried >= 0) {
 						return expand_and_plunge(cur_id, env, legal[first_untried], amu, p, horizon_depth, do_plunge, -1, 0.0, legal_meta[first_untried]);
+					}
+					if (!ol_has_more) return kInvalidNode;
+					pw::TetrisEnv::Action raw[160];
+					const int rn = env.enumerate_raw_actions(raw, 160);
+					for (int k = 0; k < rn; ++k) {
+						bool exists = false;
+						for (std::uint32_t c = dyn.arena()[cur_id].first_child; c != kInvalidNode; c = dyn.arena()[c].next_sibling) {
+							if (dyn.arena()[c].action == raw[k]) { exists = true; break; }
+						}
+						if (!exists)
+							return expand_and_plunge(cur_id, env, raw[k], amu, p, horizon_depth, do_plunge, -1, -2.0, 0xFFFFFFFFU);
+					}
+					return kInvalidNode;
+				};
+				const bool ol_untried = (first_untried >= 0) || ol_has_more;
+
+				if (nc == 0) {
+					if (ol_untried) {
+						if (const std::uint32_t nid = expand_ol_next(); nid != kInvalidNode) return nid;
+					}
 					return cur_id;
 				}
 				if (under_up && any_safe) {
@@ -2421,10 +2498,10 @@ private:
 				const bool high_alt = (env.max_height() >= env.critical_height() - 2);
 				const std::size_t base_pw = static_ctx.schedule.pw_limit_for(lv, u.depth);
 				const std::size_t eff_pw = high_alt
-					? (std::max)(std::size_t{ 2 }, (std::min)(base_pw / 2 + 1, u.depth == 0 ? std::size_t{ 8 } : std::size_t{ 4 }))
+					? (std::max)(std::size_t{ 2 }, base_pw / 2 + 1)
 					: base_pw;
-				if (first_untried >= 0 && static_cast<std::size_t>(nc) < eff_pw) {
-					return expand_and_plunge(cur_id, env, legal[first_untried], amu, p, horizon_depth, do_plunge, -1, 0.0, legal_meta[first_untried]);
+				if (ol_untried && static_cast<std::size_t>(expanded_ol) < eff_pw) {
+					if (const std::uint32_t nid = expand_ol_next(); nid != kInvalidNode) return nid;
 				}
 				if (rng.u01() < static_ctx.schedule.anytime_eps_coef / std::sqrt(double(lv) + 1.0)) {
 					const std::uint32_t rc = act_cids[rng() % static_cast<unsigned>(nc)];
@@ -2483,12 +2560,35 @@ private:
 			const auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - t_start).count();
 			const bool use_horizon_solver = true;
 			const std::size_t det_horizon = static_cast<std::size_t>(base_env.max_det_depth());
-			const std::size_t tree_cap_depth = det_horizon - 1;
+			std::size_t tree_cap_depth = det_horizon - 1;
+			bool exhaustive_overflow = false;
 			double time_p = 0.0;
 			pw::TetrisEnv sim = base_env;
 
 			for (std::size_t t = 0; t < budget; ++t) {
-				if (arena[rid].dead || arena[rid].solved) break; // 根节点已证死或确定性视界已完全求解时提前结束
+				if (arena[rid].dead) break; // 根节点已证死才提前终止
+				if (arena[rid].solved) {
+					// C10 无限时间渐近完备两阶段延展：
+					// 阶段 1：若树内仍有热缓存外溢出动作未展开，先解锁 exhaustive_overflow 穷举全部合法落点；
+					// 阶段 2：当前深度全部合法落点穷举完毕后，递增 tree_cap_depth 向更深开放环延展！
+					bool any_more = false;
+					for (std::size_t idx = 0; idx < dyn.used; ++idx) {
+						if (!arena[idx].dead && !arena[idx].terminal && arena[idx].has_more_actions) {
+							any_more = true;
+							break;
+						}
+					}
+					if (!exhaustive_overflow && any_more) {
+						exhaustive_overflow = true;
+					}
+					else {
+						++tree_cap_depth;
+						exhaustive_overflow = false;
+					}
+					for (std::size_t idx = 0; idx < dyn.used; ++idx) {
+						if (!arena[idx].dead && !arena[idx].terminal) arena[idx].solved = false;
+					}
+				}
 				if (t > 0 && (t & 31U) == 0U) {
 					const auto now = std::chrono::steady_clock::now();
 					if (now >= deadline) break;
@@ -2501,15 +2601,15 @@ private:
 				const double p = std::clamp((std::max)(sim_p, time_p), 0.0, 1.0 - 1e-6);
 				sim.copy_sim_from(base_env);
 				sim.set_seed(rng());
-				const std::uint32_t lid = select(rid, sim, p, static_ctx.schedule.tau(p), tree_cap_depth, use_horizon_solver);
+				const std::uint32_t lid = select(rid, sim, p, static_ctx.schedule.tau(p), tree_cap_depth, use_horizon_solver, exhaustive_overflow);
 				max_depth = (std::max)(max_depth, arena[lid].depth);
 				for (std::size_t s = 0; !sim.is_terminal() && s < static_ctx.rollout_max_depth; ++s)
 					sim.step(sim.rollout_action(rng));
 
-				// 确定性视界终层（depth == det_horizon - 1）单次精确 1-ply 极值求解（等价满 7 层无遗漏战术前瞻！）
+				// 确定性视界终层（depth == det_horizon - 1 且处于确定性前缀）单次精确 1-ply 极值求解
 				double r0 = 0.0;
-				bool det_leaf = !sim.saw_stochastic();
-				if (use_horizon_solver && !arena[lid].dead && !arena[lid].solved
+				const bool det_leaf = !sim.saw_stochastic();
+				if (use_horizon_solver && det_leaf && !arena[lid].dead && !arena[lid].solved
 					&& arena[lid].depth >= tree_cap_depth) {
 					bool all_dead_next = false;
 					r0 = sim.best_1ply_horizon(root_board, root_prior, &all_dead_next);
@@ -2529,7 +2629,7 @@ private:
 							arena[lid].has_best = true;
 						}
 						arena[lid].solved = true;
-						propagate_solved(arena[lid].parent);
+						propagate_solved(arena[lid].parent, exhaustive_overflow);
 					}
 				}
 				else {

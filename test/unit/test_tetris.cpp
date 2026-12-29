@@ -1116,6 +1116,35 @@ void test_180_kick_and_pathfinding() {
 	aver::verify(sim == target_180, "执行含 Oper::Rot180 路径后必须精确到达目标落点");
 }
 
+void test_pw_hbts_asymptotic_completeness() {
+	// 验证 RULE-15 (ref C7/C10 无限时间渐近完备性)：
+	// 1) 空盘 T + Hold I 合计 > 32 个合法落点（严格突破 TreeNode::kMaxCached=32 热缓存上限）；
+	// 2) 给予充足预算时，无硬封顶 PW + Virtual Meta-Arm + Borel-Cantelli anytime_eps 必须将全部合法落点 100% 展开无遗漏且零饿死！
+	TetrisMap empty_map(10, 40);
+	const std::vector<Piece> next_q{ Piece::L, Piece::J, Piece::S, Piece::Z, Piece::O, Piece::T };
+	pw::TetrisEnv env(empty_map, Piece::T, Piece::I, true, next_q, 0, 0, 0, kDefaultDySpawn, 42ULL);
+	pw::TetrisEnv::Action raw[160];
+	const int total_legal = env.enumerate_raw_actions(raw, 160);
+	aver::verify(total_legal > 32,
+		"测试前置条件：空盘 T+Hold I 合法落点数必须严格超过热缓存容量(32)");
+
+	TreeContext tree;
+	StaticSearchContext cfg{};
+	cfg.budget = 35000;
+	cfg.rollout_max_depth = 0;
+	cfg.seed = 20261230ULL;
+	cfg.schedule.anytime_eps_coef = 0.65; // 单元测试加速收敛（仍严格遵守 c/sqrt(n+1) 形式）
+	const auto res = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(30));
+
+	aver::verify(res.found, "C7/C10 完备性测试必须返回合法走法");
+	aver::verify(static_cast<int>(res.root_expanded) == total_legal,
+		"RULE-15 违背：充足预算下根节点必须无遗漏展开全部原始合法落点（含超过 kMaxCached=32 的溢出动作）");
+	for (const auto& st : res.roots) {
+		aver::verify(st.visits >= 1, "RULE-15 违背：任何已展开根节点子节点访问次数必须 >= 1（零饿死）");
+	}
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1148,6 +1177,7 @@ int main() {
 	test_dual_score_and_depth_fairness();
 	test_death_pruning_and_upatt_defense();
 	test_soft_drop_penalty_and_non_pruning();
+	test_pw_hbts_asymptotic_completeness();
 	test_h16_critical_clean_downstack_and_depth();
 	test_anti_bridge_cave_and_floating_overhang();
 	test_v6_breakthrough_fixes();
