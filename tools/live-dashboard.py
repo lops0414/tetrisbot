@@ -657,7 +657,7 @@ def build_state(run_dir: Path, live_path: Path, targets_path: Path, frame_overri
     rounds = load_rounds(run_dir)
     latest = rounds[-1] if rounds else {}
     live_frame = frame_override if frame_override is not None else (
-        BATTLEFIELD.get_frame() if BATTLEFIELD is not None else last_jsonl(live_path)
+        (BATTLEFIELD.get_frame() if BATTLEFIELD is not None else None) or last_jsonl(live_path)
     )
     evo = read_json(run_dir / "evolution_state.json") or {}
     champ_metrics = evo.get("champ_metrics") if isinstance(evo.get("champ_metrics"), dict) and evo.get("champ_metrics") else None
@@ -762,7 +762,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class QuietServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two processes to bind the same port simultaneously (causing a stale
+    # zombie dashboard to hijack browser requests!). Disable reuse on Windows to enforce exclusive port bind.
+    allow_reuse_address = (os.name != "nt")
     daemon_threads = True
 
     def handle_error(self, request, client_address):
