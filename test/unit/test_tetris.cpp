@@ -1363,6 +1363,52 @@ void test_pw_hbts_t_discipline_and_anti_fake_overhang() {
 		"mh=4 低盘面干放 T 块必须吃满废 T 重罚 (<= -700)，严禁 /6 绕过漏洞回归");
 }
 
+void test_pw_hbts_mcts_architecture_and_arbitrary_previews() {
+	// 1) 编译期架构契约校验：TreeContext 必须显式继承 PwHbtsPolicy 与 MCTSEngine，且 TetrisEnv 满足 GameEnv 概念
+	static_assert(std::derived_from<TreeContext, pw::PwHbtsPolicy>, "TreeContext 必须继承 pw::PwHbtsPolicy");
+	static_assert(std::derived_from<TreeContext, mcts::MCTSEngine<pw::PwHbtsPolicy, pw::TetrisEnv>>, "TreeContext 必须继承 mcts::MCTSEngine");
+	static_assert(mcts::GameEnv<pw::TetrisEnv>, "pw::TetrisEnv 必须满足 mcts::GameEnv 概念");
+
+	// 2) 任意预览长度支持校验：0 / 1 / 6 / 20 预览均无硬编码截断且可正常搜索与决策
+	TetrisMap m(10, 40);
+	const std::array<std::size_t, 4> preview_lens{ 0, 1, 6, 20 };
+	const std::array<Piece, 7> cycle{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	for (const std::size_t len : preview_lens) {
+		std::vector<Piece> nexts;
+		nexts.reserve(len);
+		for (std::size_t i = 0; i < len; ++i) nexts.push_back(cycle[i % cycle.size()]);
+
+		pw::TetrisEnv env(m, Piece::T, Piece::None, true, nexts, 0, 0, 0, kDefaultDySpawn, 20260900u + len);
+		aver::verify(env.known_preview_count() == len, "known_preview_count 必须精确等于外部传入预览长度");
+		aver::verify(env.max_det_depth() == 1 + len, "max_det_depth 必须精确等于 1 + 预览长度（支持 0..∞ 无硬编码截断）");
+		aver::verify(env.known_preview().size() == len, "known_preview 导出长度必须与输入完全一致");
+		if (len > 0) {
+			aver::verify(env.preview_at(0) == nexts.front(), "preview_at(0) 必须与首预览块一致");
+			aver::verify(env.preview_at(len - 1) == nexts.back(), "preview_at(len-1) 必须无损访问任意深预览块");
+		}
+		aver::verify(env.preview_at(len) == Piece::None, "超出已知预览范围的 preview_at 必须返回 Piece::None");
+
+		TreeContext tree;
+		StaticSearchContext cfg{ 120, 0, 20260900u + len, {} };
+		const auto res = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+			std::chrono::steady_clock::now() + std::chrono::seconds(2));
+		aver::verify(res.found && res.sims > 0, "任意预览长度下 TreeContext::search 必须产出合法决策");
+
+		TetrisDelegator deleg({ .thread_num = 1u, .search_budget = 80, .search_seed = 9001u });
+		TetrisDelegator::GameState gs{};
+		gs.dySpawn = kDefaultDySpawn;
+		gs.field = m;
+		gs.cur = TetrisNode::spawn(Piece::T, &m, kDefaultDySpawn);
+		gs.bag = nexts;
+		gs.canHold = true;
+		gs.hold = Piece::None;
+		deleg.run(gs, 200);
+		TetrisDelegator::OutInfo out{};
+		const auto path = deleg.suggest(gs, out);
+		aver::verify(path.has_value() && out.landpoint.has_value(), "TetrisDelegator 在任意预览长度下必须产出合法落点与路径");
+	}
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1407,6 +1453,7 @@ int main() {
 	test_pw_hbts_horizon_and_virtual_garbage_safety();
 	test_pw_hbts_pv_continuity_and_delegator_inheritance();
 	test_pw_hbts_t_discipline_and_anti_fake_overhang();
+	test_pw_hbts_mcts_architecture_and_arbitrary_previews();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

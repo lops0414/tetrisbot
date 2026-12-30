@@ -205,6 +205,15 @@ Get-ChildItem -Recurse -Include *.h,*.hpp,*.cpp | ForEach-Object {
 * **独立脱离会话后台运行**：启动前端看板与长时炼丹进程（`tools/live-dashboard.py`、`tools/train-loop.py`）时，必须以脱离当前终端/会话的独立后台进程启动（Windows 下使用 `Start-Process` 并将 stdout/stderr 重定向到 `runs/` 日志文件），防止会话关闭或空闲超时导致训练与看板被连带杀掉。
 * **启动后必做局域网连通性实测**：每次拉起后端后必须用实测请求确认 `http://127.0.0.1:<port>/api/state` 与 `http://<LAN_IP>:<port>/api/state` 均返回 HTTP 200，并检查入站防火墙放行状态后再汇报给用户。
 
+## RULE-17 PW-HBTS + MCTS 解耦架构、任意预览长度与 `@brief` 注释排版规范
+
+* **PW-HBTS 与 MCTS 显式双层解耦**：`Tetris:Core` 必须清晰分离 **PW-HBTS 策略层**（`pw::PwHbtsPolicy`，负责渐进加宽、分层贝叶斯先验、汤普森采样、C10 `anytime_eps` 与根消偏排序）与 **MCTS 引擎层**（`mcts::MCTSEngine`，必须显式具备“选择 `selection`、扩展 `expansion`、模拟 `simulation`、回溯 `backpropagation`”四大阶段函数），并由 `TreeContext` 显式多继承融合二者（零虚表开销），禁止把两层逻辑揉成一团黑盒。
+* **任意长度预览队列（`0 .. ∞` 零硬编码）**：`TetrisEnv` 与 `TetrisDelegator` 必须原生支持从 **0 预览到任意无穷长度** 的预览序列（`std::span<const Piece>`），严禁硬编码固定长度截断（如 `> 6` 或 `std::array<Piece, 8>` 上限）；5 槽滚动特征窗口仅用于 NNUE/静态特征投影，真实已知队列与确定性视界深度必须精确反映外部输入的全部预览块数。
+* **函数空行与 `@brief` 注释规范**：
+  * **严禁**使用 `// ======`、`// ------` 等长划线横幅分隔注释，统一采用 Doxygen `@brief` 风格。
+  * **每个函数与核心结构体都必须具备 `@brief` 注释**：多行函数/结构体在上方写 `/// @brief ...`，紧贴排布的单行函数可在行尾写 `///< @brief ...`。
+  * **空行排版**：除单行函数可紧贴成组外，**其余所有多行函数之间必须严格空一行**，保证源码层次清晰、美观易读。
+
 ## 构建
 
 ```powershell
