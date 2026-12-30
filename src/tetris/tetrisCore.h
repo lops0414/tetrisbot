@@ -218,10 +218,45 @@ struct Belief {
 	}
 };
 
+struct SearchParams {
+	// 1) 爆发超线性激励与节奏护栏（可进化，默认保留 7-ply 反空摆底线，CMA-ES 可按实测胜率自由升降）
+	double burst_lin = 0.35, burst_quad = 0.03;
+	int tempo_dry_start = 5;
+	double tempo_dry_lin = 1.25, tempo_dry_quad = 0.35;
+	double tempo_atk_pen = 1.15;
+
+	// 2) NNUE 融合门控（严格修复 P0-1/P0-2：禁止将无跨状态校准的 policy_logit 注入叶节点地形，默认 d<=2 降本增效）
+	double nn_heur_leaf_scale = 1.00;
+	double nn_leaf_pol_scale = 0.00;
+	double nn_leaf_val_scale = 1.20;
+	double nn_leaf_cap = 3.50;
+	double nn_prior_heur_w = 0.45;
+	double nn_prior_pol_w = 1.65;
+	double nn_prior_val_w = 0.50;
+	double nn_root_pol_scale = 0.25;
+	double nn_root_pol_cap = 0.80;
+	int nn_max_depth = 2;
+	bool nn_horizon_enable = false;
+
+	// 3) 纯 PW-HBTS 搜索超参（严守 RULE-12 / RULE-15：C7/C10 无限时间完备底线不可触碰）
+	double spread_c = 0.24;
+	double bv_w_base = 0.68, bv_w_prog = 0.20;
+	double getbest_bv_w = 0.82;
+	int d0_min_top_cap = 26, d0_check_lim = 6;
+	int d1_min_top_cap = 8, d1_check_lim = 4;
+	int d2_min_top_cap = 4, d2_check_lim = 3;
+	int inherit_n_cap = 8;
+};
+
 struct Schedule {
 	double omega = 0.65, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
 	double n0_min = 1.0, n0_max = 4.0, child_n0_cap = 2.0, pw_coef = 2.0, pw_pow = 0.42;
 	double anytime_eps_coef = 0.25;
+	// 分层无上界幂律渐进加宽系数（pw_d*_pow 强约束 >= 0.16，严守 RULE-15 C7/C10 n -> ∞ 发散）
+	double pw_d0_c = 1.50, pw_d0_pow = 0.35;
+	double pw_d1_c = 1.25, pw_d1_pow = 0.31;
+	double pw_d2_c = 1.08, pw_d2_pow = 0.28;
+	double pw_d3_c = 1.00, pw_d3_pow = 0.26;
 
 	double tau(double p) const noexcept { return (std::min)(tau_max, std::pow(1.0 - p, -omega)); }
 	double kappa(double p, std::size_t n) const noexcept {
@@ -232,25 +267,27 @@ struct Schedule {
 		return (std::min)(n0_min + (child_n0_cap - n0_min) * p, (std::max)(1.0, 0.25 * pn));
 	}
 	std::size_t pw_limit(std::size_t n) const noexcept {
-		return (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(std::ceil(pw_coef * std::pow(n + 1.0, pw_pow))));
+		const double pc = (std::max)(0.70, pw_coef);
+		const double pp = (std::max)(0.16, pw_pow);
+		return (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(std::ceil(pc * std::pow(n + 1.0, pp))));
 	}
 	std::size_t pw_limit_for(std::size_t n, std::size_t depth) const noexcept {
 		// C7/C10 无限时间渐近完备：严格无上界幂律渐进加宽（禁止 std::min 硬封顶），
 		// 100ms 常用预算下宽度收敛在 ~17/11/8/6 保障深搜聚焦，n -> ∞ 时严格发散确保全节点无遗漏展开！
 		if (depth == 0) {
 			return (std::max)(std::size_t{ 5 },
-				static_cast<std::size_t>(std::ceil(1.50 * std::pow(n + 1.0, 0.35))));
+				static_cast<std::size_t>(std::ceil((std::max)(0.70, pw_d0_c) * std::pow(n + 1.0, (std::max)(0.16, pw_d0_pow)))));
 		}
 		if (depth == 1) {
 			return (std::max)(std::size_t{ 3 },
-				static_cast<std::size_t>(std::ceil(1.25 * std::pow(n + 1.0, 0.31))));
+				static_cast<std::size_t>(std::ceil((std::max)(0.70, pw_d1_c) * std::pow(n + 1.0, (std::max)(0.16, pw_d1_pow)))));
 		}
 		if (depth == 2) {
 			return (std::max)(std::size_t{ 2 },
-				static_cast<std::size_t>(std::ceil(1.08 * std::pow(n + 1.0, 0.28))));
+				static_cast<std::size_t>(std::ceil((std::max)(0.70, pw_d2_c) * std::pow(n + 1.0, (std::max)(0.16, pw_d2_pow)))));
 		}
 		return (std::max)(std::size_t{ 2 },
-			static_cast<std::size_t>(std::ceil(1.00 * std::pow(n + 1.0, 0.26))));
+			static_cast<std::size_t>(std::ceil((std::max)(0.70, pw_d3_c) * std::pow(n + 1.0, (std::max)(0.16, pw_d3_pow)))));
 	}
 };
 
@@ -313,6 +350,8 @@ public:
 	[[nodiscard]] bool is_terminal() const noexcept { return top_out_; }
 	[[nodiscard]] int current_player() const noexcept { return 0; }
 	void set_seed(std::uint64_t s) noexcept { rng_.reseed(s); }
+	void set_search_params(const SearchParams& sp) noexcept { search_params_ = sp; }
+	[[nodiscard]] const SearchParams& search_params() const noexcept { return search_params_; }
 	void copy_sim_from(const TetrisEnv& src) noexcept {
 		map_ = src.map_;
 		cur_ = src.cur_;
@@ -341,6 +380,7 @@ public:
 		combo_ = src.combo_;
 		last_gcol_ = src.last_gcol_;
 		weights_ = src.weights_;
+		search_params_ = src.search_params_;
 		known_ = src.known_;
 		q_ = src.q_;
 		rng_ = src.rng_;
@@ -488,7 +528,7 @@ public:
 		const bool under_up = (up_att_ > 0);
 		const int spawn_lim = spawn_y();
 		const bool high_up_danger = under_up && (map_.roof + up_att_ >= spawn_lim - 1);
-		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= 4);
+		const bool use_full_nn = (!force_heuristic && full_nnue_ != nullptr && !leaf_only_nnue_ && node_depth <= search_params_.nn_max_depth);
 		const int max_ts_iters = (node_depth == 0) ? 2 : 1;
 		const auto pre_hs = detail::compute_fast_hole_stats(map_);
 		const int pre_roof_h = pre_hs.roof_holes, pre_raw_h = pre_hs.raw_holes, pre_top_blk = pre_hs.top_hole_blk;
@@ -607,8 +647,12 @@ public:
 				const double rel_pol = std::clamp(pols[i] - mean_pol, -4.5, 4.5);
 				const double rel_val = std::clamp((vals[i] - mean_val) * 2.5, -3.0, 3.0);
 				const double w_nn = (eff_mhs[i] >= weights_.critical_height + 1) ? 0.50 : 1.0;
-				picked[i].v = (1.0 - 0.55 * w_nn) * rel_heur + w_nn * (1.65 * rel_pol + 0.50 * rel_val);
-				picked[i].pol_bonus = static_cast<float>(w_nn * std::clamp(0.15 * rel_pol, -0.50, 0.50));
+				const double hw = std::clamp(search_params_.nn_prior_heur_w, 0.05, 1.0);
+				picked[i].v = (1.0 - (1.0 - hw) * w_nn) * rel_heur
+					+ w_nn * (search_params_.nn_prior_pol_w * rel_pol + search_params_.nn_prior_val_w * rel_val);
+				picked[i].pol_bonus = static_cast<float>(w_nn * std::clamp(
+					search_params_.nn_root_pol_scale * rel_pol,
+					-search_params_.nn_root_pol_cap, search_params_.nn_root_pol_cap));
 			}
 		}
 
@@ -837,28 +881,29 @@ public:
 		det_horizon_ = static_cast<std::uint8_t>((std::min)(7, 6 + rem_known));
 	}
 
-	// 集中高爆发超线性激励 + 反空摆节奏护栏（保开局/中盘压迫力，绝不被动挨打）
+	// 集中高爆发超线性激励 + 反空摆节奏护栏（全参数接入 SearchParams 闭环进化，杜绝硬编码逼碎单消）
 	[[nodiscard]] double chain_tempo_penalty(int d, int chain_atk, int dry, int post_raw_holes,
 		int eff_mh, int rem_garb, bool pc_runway) const noexcept {
 		double pen = 0.0;
 		// 1) 7-ply 真实高爆发 (>=10 攻击) 超线性奖励
 		if (chain_atk >= 10) {
 			const double ex = static_cast<double>((std::min)(chain_atk, 28) - 9);
-			pen += 0.35 * ex + 0.03 * ex * ex;
+			pen += search_params_.burst_lin * ex + search_params_.burst_quad * ex * ex;
 		}
 		// 2) 反空摆节奏护栏（保开局/中盘压迫力，绝不被动挨打）
 		const int holes_cut = (std::max)(0, path_start_holes_ - post_raw_holes);
 		const bool genuine_dig = (holes_cut >= 2 && eff_mh < path_start_mh_);
 		const double relief = pc_runway ? 0.0 : (genuine_dig ? 0.45 : 1.0);
 		const double pres = 1.0 + (eff_mh >= 10 ? 0.35 : 0.0) + (rem_garb > 0 ? 0.45 : 0.0);
-		if (dry >= 5) {
-			const double over = static_cast<double>(dry - 4);
-			pen -= relief * pres * (1.80 * over + 0.55 * over * over);
+		const int ds = (std::max)(3, search_params_.tempo_dry_start);
+		if (dry >= ds && (search_params_.tempo_dry_lin > 0.0 || search_params_.tempo_dry_quad > 0.0)) {
+			const double over = static_cast<double>(dry - (ds - 1));
+			pen -= relief * pres * (search_params_.tempo_dry_lin * over + search_params_.tempo_dry_quad * over * over);
 		}
-		if (d >= 5) {
+		if (d >= 5 && search_params_.tempo_atk_pen > 0.0) {
 			const double tgt = ((eff_mh >= 11 || rem_garb > 0) ? 4.5 : 3.5) * (static_cast<double>((std::min)(d, 7)) / 7.0);
 			if (static_cast<double>(chain_atk) < tgt && holes_cut < 3) {
-				pen -= relief * 1.60 * (tgt - static_cast<double>(chain_atk));
+				pen -= relief * search_params_.tempo_atk_pen * (tgt - static_cast<double>(chain_atk));
 			}
 		}
 		return pen;
@@ -883,7 +928,7 @@ public:
 			return -100.0 + (std::min)(10.0, 0.5 * static_cast<double>(search_depth_));
 		}
 		const int next_d = search_depth_ + 1;
-		const bool use_full_nn = (full_nnue_ != nullptr && !leaf_only_nnue_);
+		const bool use_full_nn = (full_nnue_ != nullptr && !leaf_only_nnue_ && search_params_.nn_horizon_enable);
 		const double base_v = fair_node_score(search_acc_, 0.0, root_board, next_d, prior_rate);
 		const Piece q0_det = (q_det_mask_ & 1U) ? q_[0] : Piece::None;
 		const Piece q1_det = (q_det_mask_ & 2U) ? q_[1] : Piece::None;
@@ -927,11 +972,11 @@ public:
 		std::array<Piece, 5> pre_nq_p[2]{};
 		for (int uh = 0; uh < 2; ++uh) pre_nq_p[uh] = next_preview_after(uh != 0, pre_nh_p[uh], pre_ncur_p[uh]);
 
-		// 统一 NNUE 叶节点缩放常量（v11/v12 实证最稳平衡：严格同步于 best_1ply_horizon 与 terrain_score）
-		static constexpr double kHeurLeafScale = 0.72;
-		static constexpr double kNnPolScale = 2.6;
-		static constexpr double kNnValScale = 0.8;
-		static constexpr double kNnLeafCap = 9.5;
+		// 统一 NNUE 叶节点缩放参数（接入 SearchParams 进化，默认禁止 policy_logit 污染跨状态叶地形分！）
+		const double kHeurLeafScale = search_params_.nn_heur_leaf_scale;
+		const double kNnPolScale = search_params_.nn_leaf_pol_scale;
+		const double kNnValScale = search_params_.nn_leaf_val_scale;
+		const double kNnLeafCap = (std::max)(0.0, search_params_.nn_leaf_cap);
 
 		// Stage A：全部 ~60 终层合法落点纯高速 2D 启发极值筛选，保留 Top-10 safe / any 供 Stage B Residual NNUE 精排（缓存盘面消除二次拷贝/消行）
 		struct HCand {
@@ -1127,11 +1172,11 @@ public:
 		if (top_out_) return -100.0;
 		const int eff_mh = map_.roof + risen_garb_;
 		const double heur_v = heuristic_board_score();
-		if (full_nnue_) {
-			static constexpr double kHeurLeafScale = 0.72;
-			static constexpr double kNnPolScale = 2.6;
-			static constexpr double kNnValScale = 0.8;
-			static constexpr double kNnLeafCap = 9.5;
+		if (full_nnue_ && (search_params_.nn_leaf_val_scale != 0.0 || search_params_.nn_leaf_pol_scale != 0.0)) {
+			const double kHeurLeafScale = search_params_.nn_heur_leaf_scale;
+			const double kNnPolScale = search_params_.nn_leaf_pol_scale;
+			const double kNnValScale = search_params_.nn_leaf_val_scale;
+			const double kNnLeafCap = (std::max)(0.0, search_params_.nn_leaf_cap);
 			ensure_nnue_acc();
 			const auto nq = next_ids();
 			const auto out = full_nnue_->eval(nnue_acc_, map_.data, nnue_piece(cur_), nnue_piece(hold_), nq.data(),
@@ -1623,6 +1668,7 @@ private:
 	std::uint8_t nnue_meta_ = 0, bag_mask_ = 0x7Fu, known_len_ = 0, known_i_ = 0, q_det_mask_ = 0U, det_horizon_ = 7;
 	int dy_spawn_ = 0, up_att_ = 0, risen_garb_ = 0, b2b_ = 0, combo_ = 0, last_gcol_ = 4;
 	Weights weights_{};
+	SearchParams search_params_{};
 	std::array<Piece, 8> known_{};
 	std::array<Piece, 5> q_{};
 	FastRNG rng_;
@@ -1657,11 +1703,12 @@ export struct StaticSearchContext {
 	std::size_t rollout_max_depth = 0;
 	std::uint64_t seed = 20250501ULL;
 	pw::Schedule schedule{};
+	pw::SearchParams params{};
 };
 
 struct TreeNode {
 	using Action = pw::TetrisEnv::Action;
-	static constexpr int kMaxCached = 16;
+	static constexpr int kMaxCached = 32;
 
 	Action action{};
 	std::uint32_t parent = kInvalidNode;
@@ -1850,17 +1897,18 @@ public:
 				}
 				// 5) 同等生存保障下：确定性前缀的 best_v 为物理可复现的满 7 层下界证明，直接按最优线择优；
 				//    仅在随机分支（无确定性证明）时按可靠访问量 + 置信下界防噪
+				const double gbw = std::clamp(static_ctx.params.getbest_bv_w, 0.30, 1.0);
 				if (a.has_best && b.has_best) {
-					const double la = 0.65 * a.best_v + 0.35 * a.ci.mean + static_cast<double>(a.root_pol_bonus);
-					const double lb = 0.65 * b.best_v + 0.35 * b.ci.mean + static_cast<double>(b.root_pol_bonus);
+					const double la = gbw * a.best_v + (1.0 - gbw) * a.ci.mean + static_cast<double>(a.root_pol_bonus);
+					const double lb = gbw * b.best_v + (1.0 - gbw) * b.ci.mean + static_cast<double>(b.root_pol_bonus);
 					if (std::abs(la - lb) > 1e-9) return la > lb;
 					return a.visits > b.visits;
 				}
 				const bool ra = a.visits >= min_rel, rb = b.visits >= min_rel;
 				if (ra != rb) return ra;
 				if (ra && rb) {
-					const double la = (a.has_best ? (0.65 * a.best_v + 0.35 * a.ci.mean) : (a.ci.mean - 0.15 * a.ci.std_dev)) + static_cast<double>(a.root_pol_bonus);
-					const double lb = (b.has_best ? (0.65 * b.best_v + 0.35 * b.ci.mean) : (b.ci.mean - 0.15 * b.ci.std_dev)) + static_cast<double>(b.root_pol_bonus);
+					const double la = (a.has_best ? (gbw * a.best_v + (1.0 - gbw) * a.ci.mean) : (a.ci.mean - 0.15 * a.ci.std_dev)) + static_cast<double>(a.root_pol_bonus);
+					const double lb = (b.has_best ? (gbw * b.best_v + (1.0 - gbw) * b.ci.mean) : (b.ci.mean - 0.15 * b.ci.std_dev)) + static_cast<double>(b.root_pol_bonus);
 					if (std::abs(la - lb) > 1e-9) return la > lb;
 				}
 				return a.visits > b.visits;
@@ -1902,7 +1950,8 @@ private:
 
 		// 返回 {inherited_nodes, inherited_visits, inherited_max_depth}
 		std::tuple<std::size_t, std::size_t, std::size_t> prepare_root(
-			const pw::TetrisEnv& root_env, std::size_t extra_budget, double new_root_board, double new_prior_rate) {
+			const pw::TetrisEnv& root_env, std::size_t extra_budget, double new_root_board, double new_prior_rate,
+			std::size_t inherit_n_cap = 8) {
 			const std::uint64_t target_key = root_env.inherit_key();
 			const std::size_t init_extra = (std::min)(extra_budget + 2, std::size_t{ 4096 });
 
@@ -1975,12 +2024,13 @@ private:
 						out.has_best = false;
 						out.best_v = -1e30;
 						// 同步衰减访问计数 n（避免旧步 n=500+ 饿死新子节点与提前撑爆 eff_pw）
-						out.n = (std::min)(out.n, std::size_t{ 4 });
+						const std::size_t n_cap = (std::max)(std::size_t{ 2 }, inherit_n_cap);
+						out.n = (std::min)(out.n, n_cap);
 						if (tier_changed) {
 							out.belief.damp_obs(2.0);
 						}
 						else {
-							out.belief.damp_obs(3.0);
+							out.belief.damp_obs(static_cast<double>(n_cap));
 							if (std::abs(delta) > 1e-9) out.belief.shift_mean(delta);
 						}
 						// 重映射 cached_cids，保留已访问槽位、被截断槽位置空并归零 next_untried
@@ -2365,14 +2415,16 @@ private:
 					// 防止 100ms 有限预算下浅层单分支劫持 90% 算力而漏算多步 TSD/PC，对 n -> ∞ 渐近完备性零影响）
 					if (u.depth <= 2 && p < 0.72
 						&& (u.depth == 0 || (u.depth == 1 && lv >= 12) || (u.depth == 2 && lv >= 8))) {
+						const auto& sp = static_ctx.params;
 						const std::size_t min_top_v = (u.depth == 0)
-							? (std::min)(std::size_t{ 42 }, lv / 10 + 6)
+							? (std::min)(static_cast<std::size_t>((std::max)(2, sp.d0_min_top_cap)), lv / 10 + 5)
 							: ((u.depth == 1)
-								? (std::min)(std::size_t{ 10 }, lv / 8 + 3)
-								: (std::min)(std::size_t{ 6 }, lv / 6 + 2));
+								? (std::min)(static_cast<std::size_t>((std::max)(2, sp.d1_min_top_cap)), lv / 8 + 2)
+								: (std::min)(static_cast<std::size_t>((std::max)(1, sp.d2_min_top_cap)), lv / 6 + 2));
 						std::uint32_t starved = kInvalidNode;
 						std::size_t starved_n = min_top_v;
-						const int check_lim = (std::min)(u.depth == 0 ? 8 : (u.depth == 1 ? 5 : 4), static_cast<int>(u.cached_count));
+						const int lim_cfg = (u.depth == 0) ? sp.d0_check_lim : ((u.depth == 1) ? sp.d1_check_lim : sp.d2_check_lim);
+						const int check_lim = (std::min)((std::max)(1, lim_cfg), static_cast<int>(u.cached_count));
 						for (int i = 0; i < check_lim; ++i) {
 							const std::uint32_t cid = u.cached_cids[i];
 							if (cid != kInvalidNode && !arena[cid].dead && !arena[cid].solved
@@ -2389,26 +2441,35 @@ private:
 						}
 					}
 
-					// C10 Borel-Cantelli 渐近完备底线：ε(lv) = c / sqrt(lv + 1) 永不关闭，
+					// C10 Borel-Cantelli 渐近完备底线：ε(lv) = c / sqrt(lv + 1) 永不关闭（强约束 c >= 0.03），
 					// 在全部活子节点间均匀探索，配合无上界 eff_pw(lv)->∞ 数学保证零遗漏、零饿死！
-					if (rng.u01() < static_ctx.schedule.anytime_eps_coef / std::sqrt(double(lv) + 1.0)) {
+					const double eps_c = (std::max)(0.03, static_ctx.schedule.anytime_eps_coef);
+					if (rng.u01() < eps_c / std::sqrt(double(lv) + 1.0)) {
 						const std::uint32_t rc = act_cids[rng() % static_cast<unsigned>(nc)];
 						env.step(arena[rc].action);
 						cur_id = rc;
 						continue;
 					}
 
-					// 同层兄弟值域自适应 Bellman-Thompson 采样 + C7 Virtual Meta-Arm 弹性加宽
-					double sib_lo = 1e30, sib_hi = -1e30;
+					// 鲁棒同层兄弟值域自适应 Bellman-Thompson 采样（采用上半区中位差抑制单个烂分支拉爆探索噪声）
+					double ref_vals[160];
+					double sib_hi = -1e30;
 					for (int i = 0; i < nc; ++i) {
 						const TreeNode& ch = arena[act_cids[i]];
-						const double ref_v = ch.has_best ? ch.best_v : ch.belief.mean();
-						if (ref_v < sib_lo) sib_lo = ref_v;
-						if (ref_v > sib_hi) sib_hi = ref_v;
+						const double rv = ch.has_best ? ch.best_v : ch.belief.mean();
+						ref_vals[i] = rv;
+						if (rv > sib_hi) sib_hi = rv;
 					}
-					const double sib_spread = (nc >= 2 && sib_hi > sib_lo) ? std::clamp(sib_hi - sib_lo, 4.0, 120.0) : 12.0;
+					double sib_spread = 10.0;
+					if (nc >= 2) {
+						const int mid_idx = nc / 2;
+						std::nth_element(ref_vals, ref_vals + mid_idx, ref_vals + nc);
+						const double sib_med = ref_vals[mid_idx];
+						sib_spread = std::clamp((sib_hi - sib_med) * 1.5, 3.0, 45.0);
+					}
 					const double log_lv = std::log(static_cast<double>(lv) + 2.0);
-					const double bv_w = 0.72 + 0.20 * p;
+					const double bv_w = std::clamp(static_ctx.params.bv_w_base + static_ctx.params.bv_w_prog * p, 0.25, 0.98);
+					const double sp_c = (std::max)(0.0, static_ctx.params.spread_c);
 
 					const double kap = static_ctx.schedule.kappa(p, lv);
 					std::uint32_t best = act_cids[0];
@@ -2420,7 +2481,9 @@ private:
 						const double ts = ch.belief.sample(rng, tau);
 						const double shrunk_ts = lam * ch_m + (1.0 - lam) * amu + (ts - ch_m);
 						double sc = ch.has_best ? (bv_w * ch.best_v + (1.0 - bv_w) * shrunk_ts) : shrunk_ts;
-						sc += (0.42 * sib_spread * std::sqrt(log_lv / ((double(ch.n) + 1.0) * tau))) * std::abs(rng.normal());
+						if (sp_c > 0.0) {
+							sc += (sp_c * sib_spread * std::sqrt(log_lv / ((double(ch.n) + 1.0) * tau))) * std::abs(rng.normal());
+						}
 						if (up_threat) {
 							if (ch.step_clear > 0) sc += 2.2;
 							sc += 1.2 * static_cast<double>(ch.step_canceled);
@@ -2546,7 +2609,8 @@ private:
 			last_root_board = root_board;
 			last_root_prior_rate = root_prior;
 
-			const auto [inh_n, inh_v, inh_md] = dyn.prepare_root(base_env, budget, root_board, root_prior);
+			const auto [inh_n, inh_v, inh_md] = dyn.prepare_root(base_env, budget, root_board, root_prior,
+				static_cast<std::size_t>((std::max)(2, static_ctx.params.inherit_n_cap)));
 			inherited_nodes = inh_n;
 			inherited_visits = inh_v;
 			max_depth = inh_md;

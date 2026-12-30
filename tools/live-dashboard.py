@@ -255,8 +255,20 @@ class ContinuousBattlefield:
             except Exception:
                 pass
 
-    def _pick_model(self) -> tuple[Path | None, str, tuple]:
-        """Strictly pick promoted real champion (best.nnue / champ.nnue); NEVER fall back to cand*.nnue."""
+    def _pick_model(self) -> tuple[Path | None, Path | None, str, tuple]:
+        """Strictly pick promoted real champion (best.nnue / champ.nnue) + evolved champ_genome.json."""
+        genome_path: Path | None = None
+        g_mtime, g_size = 0, 0
+        gp = self.run_dir / "champ_genome.json"
+        try:
+            if gp.exists():
+                gst = gp.stat()
+                if gst.st_size > 10:
+                    genome_path = gp
+                    g_mtime, g_size = gst.st_mtime_ns, gst.st_size
+        except OSError:
+            pass
+
         candidates: list[tuple[int, str, Path, int]] = []
         for name in ("best.nnue", "champ.nnue"):
             p = self.run_dir / name
@@ -267,14 +279,9 @@ class ContinuousBattlefield:
                         candidates.append((st.st_mtime_ns, name, p, st.st_size))
             except OSError:
                 continue
-        if not candidates:
-            return None, "Baseline PW-HBTS", ("baseline", 0, 0)
-        candidates.sort(key=lambda item: (item[0], 1 if item[1] == "best.nnue" else 0), reverse=True)
-        mtime_ns, name, path, size = candidates[0]
-        sig = (str(path), mtime_ns, size)
-        prefix = "Best" if name == "best.nnue" else "Champ"
-        label = f"{prefix} ({name})"
+
         evo = read_json(self.run_dir / "evolution_state.json")
+        cr, wr_pct = None, None
         if isinstance(evo, dict):
             cr = evo.get("champ_round")
             cm = evo.get("champ_metrics") if isinstance(evo.get("champ_metrics"), dict) else {}
@@ -284,11 +291,22 @@ class ContinuousBattlefield:
                     wr_pct = float(cm["wr"]) * 100.0
                 except Exception:
                     wr_pct = None
-            if cr is not None and wr_pct is not None:
-                label = f"{prefix} R{cr} ({float(wr_pct):.1f}%)"
-            elif cr is not None:
-                label = f"{prefix} R{cr}"
-        return path, label, sig
+
+        if not candidates:
+            if genome_path is not None:
+                lbl = f"Evolved G{cr} ({float(wr_pct):.1f}%)" if (cr is not None and wr_pct is not None) else "Evolved PW-HBTS"
+                return None, genome_path, lbl, ("genome", g_mtime, g_size)
+            return None, None, "Baseline PW-HBTS", ("baseline", 0, 0)
+        candidates.sort(key=lambda item: (item[0], 1 if item[1] == "best.nnue" else 0), reverse=True)
+        mtime_ns, name, path, size = candidates[0]
+        sig = (str(path), mtime_ns, size, g_mtime, g_size)
+        prefix = "Best" if name == "best.nnue" else "Champ"
+        label = f"{prefix} ({name})"
+        if cr is not None and wr_pct is not None:
+            label = f"{prefix} R{cr} ({float(wr_pct):.1f}%)"
+        elif cr is not None:
+            label = f"{prefix} R{cr}"
+        return path, genome_path, label, sig
 
     def _prune_stale_queue_locked(self, cur_sig: tuple):
         if not self.demo_queue:
@@ -299,7 +317,7 @@ class ContinuousBattlefield:
     def _produce_loop(self):
         seed = int(time.time()) % 100000
         while True:
-            model_path, label, model_sig = self._pick_model()
+            model_path, genome_path, label, model_sig = self._pick_model()
             with self.lock:
                 self._prune_stale_queue_locked(model_sig)
                 queued_games = len(self.demo_queue)
@@ -322,6 +340,8 @@ class ContinuousBattlefield:
             ]
             if model_path is not None:
                 cmd += ["--nnue", str(model_path)]
+            if genome_path is not None:
+                cmd += ["--genome", str(genome_path)]
 
             champ_game = {
                 "uid": f"champ-{demo_seq}",

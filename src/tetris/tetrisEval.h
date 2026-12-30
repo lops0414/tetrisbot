@@ -122,7 +122,8 @@ struct Weights {
 	int compound_tslot_bonus = 985; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）
 	int compound_bridge_bonus = 350; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
 	int tst_setup_bonus = 350;
-	int t_valley_safe = 70, t_valley_cheese = 36;
+	int t_valley_safe = 115, t_valley_cheese = 55;
+	int t_partial_overhang_relief = 180; // 单侧 T 槽屋檐成形时的空洞惩罚局部豁免，消除构筑 T2 断崖
 	int pc_runway[9] = { 0, 4800, 3000, 2050, 1400, 960, 660, 440, 280 };
 	int hold_t_reserve = 300, hold_i_reserve = 165;
 
@@ -131,10 +132,13 @@ struct Weights {
 	int height_safe = -72, height_cheese = -92, height_critical = -110;
 	int height_over_mid = -115, height_over_crit = -160, spawn_over_warn = -240, pending_penalty = -210;
 
-	// ---- 3) 地形轨：横纵光滑度与孤立次级井（去除了与 transition+sec_well 共线的 bump 与静态囤井 well_bonus） ----
-	int transition_safe = -70, transition_critical = -95;
+	// ---- 3) 地形轨：横纵光滑度、主开井奖励与孤立次级井（主开井与横向翻转解耦，避免惩罚干净 1 格四消/垃圾井） ----
+	int transition_safe = -42, transition_critical = -68;
+	int open_well_bonus = 85; // 主开井每行奖励（最多 4 行，安全/中盘生效，抵消干净开井的水平翻转代价）
 	int vert_trans_safe = -75, vert_trans_cheese = -95, vert_trans_critical = -120;
 	int sec_well_safe = -55, sec_well_cheese = -70, sec_well_critical = -90;
+	int leaf_b2b_bonus = 180;   // 视界叶节点保 B2B 延续势能（仅叶节点计一次，零中间步双重计费）
+	int leaf_combo_bonus = 65;  // 视界叶节点连击延续势能（仅 ren>=2 时计一次）
 
 	// ---- 4) 地形轨：正交空洞与掩埋簇（合并 cover -> blocker/extra_blocker，剔除共线的 hole_depth/downstack_effort） ----
 	int cavities_safe = -260, cavities_cheese = -320, cavities_critical = -480;
@@ -904,7 +908,7 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	return double(acc + sent * w.sent_weight);
 }
 
-inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, int /*ren*/, int rem_garb,
+inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int ren, int rem_garb,
 	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
 	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true) noexcept {
@@ -935,9 +939,11 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, 
 		pc_need = detail::compute_pc_need_raw(nm.data, nm.count, nm.top, rem_garb, cur_id, next_ids, hold_id);
 	}
 
+	const int eff_ren_leaf = (w.leaf_combo_bonus != 0 && ren >= 2) ? (std::min)(7, ren) : 0;
+	const unsigned eff_b2b_leaf = (w.leaf_b2b_bonus != 0 && b2b) ? 1U : 0U;
 	std::uint64_t key = 0ULL;
 	if (use_tt) {
-		// 紧凑且完备的缓存键：仅编码真正影响纯地形轨评估的状态（已剥离 b2b/ren/cur_nid），TT 命中率更高且同步缓存 out_special！
+		// 紧凑且完备的缓存键：编码全部影响叶地形轨评估的状态（含叶续 b2b/combo 与 out_special 同步缓存）
 		const unsigned hold_ti = (hold_p == Piece::T) ? 1U : (hold_p == Piece::I ? 2U : 0U);
 		const std::uint64_t ctx = (std::uint64_t((std::min)(31, rem_garb)) << 0)
 			| (std::uint64_t(t_supply) << 5)
@@ -948,7 +954,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, 
 			| (std::uint64_t(ts_iters & 3) << 24)
 			| (std::uint64_t((std::min)(15, t_dist)) << 26)
 			| (std::uint64_t(hold_ti) << 30)
-			| (std::uint64_t((std::min)(31, cheese_h)) << 32);
+			| (std::uint64_t((std::min)(31, cheese_h)) << 32)
+			| (std::uint64_t(eff_b2b_leaf) << 37)
+			| (std::uint64_t(eff_ren_leaf) << 38);
 		key = nm.hash64(ctx);
 		int cached = 0;
 		bool cached_sp = false;
@@ -972,7 +980,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, 
 		if (ts_info.count > 0) work_ptr = &work_copy;
 		const int* tab = (tier == 1) ? w.tslot_cheese : w.tslot_safe;
 		double ts_bonus = double(ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3]) * t_prox;
-		if (ts_info.partial_roof > 0) ts_bonus += double(tab[std::clamp(ts_info.partial_lines, 0, 1)]) * t_prox;
+		if (ts_info.partial_roof > 0) {
+			ts_bonus += double(tab[std::clamp(ts_info.partial_lines, 0, 1)] + w.t_partial_overhang_relief) * t_prox;
+		}
 		// SwiGLU 自门控复合 T-Slot 奖励：仅在确实命中复合/桥梁 T-Slot 时才计算 sigmoid
 		if (ts_info.compound > 0) {
 			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
@@ -1018,10 +1028,13 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, 
 		score -= 160.0 * sd * sd;
 	}
 
-	// 2) 横纵光滑度与孤立次级井（纯正交三项）
-	const auto hs = std::views::counted(h, kWidth);
-	const int wx = static_cast<int>(std::ranges::min_element(hs) - hs.begin());
+	// 2) 横纵光滑度、主开井奖励与孤立次级井（纯正交，主开井与横向翻转解耦）
+	const auto [well_d, wx] = detail::get_well_raw(work.data, h);
 	score += double((tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w));
+	if (tier < 2 && well_d > 0 && w.open_well_bonus != 0) {
+		const int eff_wd = (std::min)(4, well_d);
+		score += double((tier == 0 ? w.open_well_bonus : (w.open_well_bonus / 2)) * eff_wd);
+	}
 	score += double(detail::tier_pick(tier, w.vert_trans_safe, w.vert_trans_cheese, w.vert_trans_critical)
 		* detail::get_vert_trans_excess_raw(work.data, maxh_w));
 	if (!ts_info.has_roof && !tst_setup) {
@@ -1039,10 +1052,14 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool /*b2b*/, 
 		+ detail::tier_pick(tier, w.blocker_safe, w.blocker_cheese, w.blocker_critical) * hm.top_blocker
 		+ detail::tier_pick(tier, w.extra_blocker_safe, w.extra_blocker_cheese, w.extra_blocker_critical) * hm.extra_blocker);
 
-	// 4) 战略暂存价值（保 T 蓄势 TSD / 保 I 留四消与下挖保险）
+	// 4) 战略暂存与视界叶续价值（保 T/I + 叶节点保 B2B / 连击延续势能）
 	if (tier < 2) {
 		if (hold_p == Piece::T) score += double(w.hold_t_reserve);
 		else if (hold_p == Piece::I) score += double(w.hold_i_reserve);
+		if (eff_b2b_leaf) score += double(tier == 0 ? w.leaf_b2b_bonus : (w.leaf_b2b_bonus / 2));
+	}
+	if (eff_ren_leaf >= 2) {
+		score += double(w.leaf_combo_bonus * (eff_ren_leaf - 1));
 	}
 
 	// 5) 洁净 9/10 行（垃圾井/消行井）可及性

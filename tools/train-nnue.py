@@ -300,8 +300,9 @@ def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, ma
     return ctx
 
 
-def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, max_groups: int = 360000):
+def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, max_groups: int = 360000, val_frac: float = 0.08):
     chunks = []
+    is_val_chunk = []
     gid_offset = 0
     total_samples = 0
     for path in paths:
@@ -322,12 +323,22 @@ def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, ma
         total_samples += len(arr)
         splits = np.flatnonzero(np.diff(gids)) + 1
         starts, ends = np.concatenate(([0], splits)), np.concatenate((splits, [len(arr)]))
+        shard_chunks = []
         for s, e in zip(starts, ends):
             if int(e - s) >= 2:
-                chunks.append((arr, int(s), int(min(e, s + max_k))))
+                shard_chunks.append((arr, int(s), int(min(e, s + max_k))))
+        # Zero-leakage deterministic per-shard tail holdout: each shard's last val_frac groups are ALWAYS val,
+        # never trained on in any round even when resuming across appended shards!
+        sn = len(shard_chunks)
+        sv = max(1, int(round(sn * val_frac))) if sn >= 12 else 0
+        cut = sn - sv
+        for idx_c, ch in enumerate(shard_chunks):
+            chunks.append(ch)
+            is_val_chunk.append(idx_c >= cut)
 
     if len(chunks) > max_groups:
         chunks = chunks[-max_groups:]
+        is_val_chunk = is_val_chunk[-max_groups:]
     G = len(chunks)
     assert G > 0, "No valid training groups loaded"
     print(f"[Data] Loaded {len(paths)} shard(s): {total_samples:,} samples -> {G:,} groups", flush=True)
@@ -394,9 +405,11 @@ def load_grouped_datasets(paths: list[str], max_k: int, device: torch.device, ma
         print(f"[Data] Defensive dedup merged {merged_twins:,} duplicate candidate row(s)", flush=True)
     print(f"[Data] Policy-labeled (winning/expert) groups: {int(has_pol.sum()):,}/{G:,} ({100.0*has_pol.mean():.1f}%)", flush=True)
 
+    is_val = np.asarray(is_val_chunk, dtype=np.bool_)
     return {k: torch.from_numpy(v).to(device) for k, v in dict(
         rows=rows, cur=cur, hold=hold, next_q=next_q, b2b=b2b, combo=combo,
-        pending=pending, max_h=max_h, meta=meta, val_tgt=val_tgt, pol_tgt=pol_tgt, mask=mask, has_pol=has_pol
+        pending=pending, max_h=max_h, meta=meta, val_tgt=val_tgt, pol_tgt=pol_tgt, mask=mask, has_pol=has_pol,
+        is_val=is_val,
     ).items()}
 
 
@@ -448,6 +461,8 @@ def main():
     ap.add_argument("--h3", type=int, default=H3, choices=[32, 64])
     ap.add_argument("--dropout", type=float, default=0.10)
     ap.add_argument("--val-weight", type=float, default=1.25)
+    ap.add_argument("--loss-v-rank", type=float, default=0.0,
+                    help="Optional value-to-policy ranking consistency weight (default 0.0 to prevent cross-head contamination)")
     ap.add_argument("--patience", type=int, default=5)
     ap.add_argument("--min-epochs", type=int, default=8)
     ap.add_argument("--escape-mode", choices=["none", "perturb", "fresh"], default="none")
@@ -468,12 +483,15 @@ def main():
 
     ds = load_grouped_datasets(args.data, args.max_k, device, max_groups=args.max_groups)
     G, K = ds["rows"].shape[0], args.max_k
-    # Deterministic per-data-size split for fair val comparisons across epochs
-    gen = torch.Generator(device=device).manual_seed(20260501 + G)
-    perm_all = torch.randperm(G, generator=gen, device=device)
-    val_n = max(1, min(12000, int(G * 0.06))) if G >= 20 else 0
-    val_idx, tr_idx = perm_all[:val_n], perm_all[val_n:]
-    tr_n = tr_idx.shape[0]
+    # Zero-leakage deterministic per-shard tail split (strictly disjoint across all resume rounds!)
+    is_val_t = ds["is_val"]
+    val_idx = torch.nonzero(is_val_t, as_tuple=False).squeeze(-1)
+    tr_idx = torch.nonzero(~is_val_t, as_tuple=False).squeeze(-1)
+    if val_idx.numel() > 14000:
+        val_idx = val_idx[-14000:]
+    val_n = int(val_idx.numel())
+    tr_n = int(tr_idx.numel())
+    print(f"[Split] Zero-leakage per-shard tail split: train={tr_n:,} groups | val={val_n:,} groups", flush=True)
 
     # Adaptive batch size: ensure >= 24 gradient steps/epoch for sharp generalization & fast convergence
     eff_batch = args.batch_groups
@@ -522,10 +540,10 @@ def main():
         except Exception as e:
             print(f"[Anchor] Failed to load anchor checkpoint ({e}), continuing without anchor", flush=True)
 
-    # Freeze sparse row_res briefly on fresh/escape starts so dense row_proj + vertical ctx generalize first
+    # Freeze sparse row_res briefly on BOTH fresh and resume starts to prevent 2.6x row_res bloat/memorization
     res_freeze = args.res_freeze_epochs
-    if res_freeze == 0 and (not loaded or args.escape_mode in ("fresh", "perturb")):
-        res_freeze = 3
+    if res_freeze == 0:
+        res_freeze = 3 if (not loaded or args.escape_mode in ("fresh", "perturb")) else 2
 
     # Decoupled param groups: strong regularization on 10.5M sparse row_res; brisk LR on dense core
     param_groups = [
@@ -614,7 +632,7 @@ def main():
 
             loss_v = 0.85 * loss_v_abs + 0.45 * loss_v_rel
             pol_mean = (pl.masked_fill(~msk, 0.0).sum() / msk.float().sum().clamp_min(1.0))
-            loss = loss_p + args.val_weight * loss_v + 0.015 * loss_v_rank + 0.02 * pol_mean.pow(2)
+            loss = loss_p + args.val_weight * loss_v + args.loss_v_rank * loss_v_rank + 0.02 * pol_mean.pow(2)
             if augment and anchor_params and args.anchor_lambda > 0.0:
                 anchor_pen = torch.zeros((), device=device, dtype=torch.float32)
                 for n, p in net.named_parameters():
