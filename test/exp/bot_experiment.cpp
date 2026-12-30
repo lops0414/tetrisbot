@@ -171,6 +171,18 @@ void apply_genome_kv(GenomeConfig& g, std::string_view k, double dv) noexcept {
 		w.garb_open_critical = scale_i(w.garb_open_critical, dv);
 		g.has_custom_w = true;
 	}
+	else if (k == "g_garb_blk") {
+		w.garb_blk_safe = scale_i(w.garb_blk_safe, dv);
+		w.garb_blk_cheese = scale_i(w.garb_blk_cheese, dv);
+		w.garb_blk_critical = scale_i(w.garb_blk_critical, dv);
+		g.has_custom_w = true;
+	}
+	else if (k == "g_garb_open") {
+		w.garb_open_safe = scale_i(w.garb_open_safe, dv);
+		w.garb_open_cheese = scale_i(w.garb_open_cheese, dv);
+		w.garb_open_critical = scale_i(w.garb_open_critical, dv);
+		g.has_custom_w = true;
+	}
 	else if (k == "g_tslot") {
 		for (int i = 0; i < 4; ++i) {
 			w.tslot_safe[i] = scale_i(w.tslot_safe[i], dv);
@@ -184,10 +196,15 @@ void apply_genome_kv(GenomeConfig& g, std::string_view k, double dv) noexcept {
 	else if (k == "g_tvalley") {
 		w.t_valley_safe = scale_i(w.t_valley_safe, dv);
 		w.t_valley_cheese = scale_i(w.t_valley_cheese, dv);
-		w.t_partial_overhang_relief = scale_i(w.t_partial_overhang_relief, dv);
 		g.has_custom_w = true;
 	}
 	else if (k == "t_partial_overhang_relief") { w.t_partial_overhang_relief = to_i(dv); g.has_custom_w = true; }
+	else if (k == "mini_b2b_bonus") { w.mini_b2b_bonus = to_i(dv); g.has_custom_w = true; }
+	else if (k == "g_ts1") {
+		w.ts_action_safe[0] = scale_i(w.ts_action_safe[0], dv);
+		w.ts_action_cheese[0] = scale_i(w.ts_action_cheese[0], dv);
+		g.has_custom_w = true;
+	}
 	else if (k == "g_hold") {
 		w.hold_t_reserve = scale_i(w.hold_t_reserve, dv);
 		w.hold_i_reserve = scale_i(w.hold_i_reserve, dv);

@@ -219,41 +219,41 @@ struct Belief {
 };
 
 struct SearchParams {
-	// 1) 爆发超线性激励与节奏护栏（可进化，默认保留 7-ply 反空摆底线，CMA-ES 可按实测胜率自由升降）
-	double burst_lin = 0.35, burst_quad = 0.03;
+	// 1) 爆发超线性激励与节奏护栏（保留 7-ply 反空摆单测底线，CMA-ES 可按胜率自由调节）
+	double burst_lin = 0.28, burst_quad = 0.03;
 	int tempo_dry_start = 5;
-	double tempo_dry_lin = 1.25, tempo_dry_quad = 0.35;
-	double tempo_atk_pen = 1.15;
+	double tempo_dry_lin = 1.20, tempo_dry_quad = 0.35;
+	double tempo_atk_pen = 0.95;
 
-	// 2) NNUE 融合门控（严格修复 P0-1/P0-2：禁止将无跨状态校准的 policy_logit 注入叶节点地形，默认 d<=2 降本增效）
-	double nn_heur_leaf_scale = 1.00;
+	// 2) NNUE 融合门控（固化 Wave-1 冠军无泄漏残差配比：175k sims/s，APP+0.035 / APL+0.083）
+	double nn_heur_leaf_scale = 0.92;
 	double nn_leaf_pol_scale = 0.00;
-	double nn_leaf_val_scale = 1.20;
-	double nn_leaf_cap = 3.50;
-	double nn_prior_heur_w = 0.45;
-	double nn_prior_pol_w = 1.65;
+	double nn_leaf_val_scale = 1.24;
+	double nn_leaf_cap = 3.18;
+	double nn_prior_heur_w = 0.53;
+	double nn_prior_pol_w = 1.82;
 	double nn_prior_val_w = 0.50;
-	double nn_root_pol_scale = 0.25;
+	double nn_root_pol_scale = 0.20;
 	double nn_root_pol_cap = 0.80;
 	int nn_max_depth = 2;
 	bool nn_horizon_enable = false;
 
-	// 3) 纯 PW-HBTS 搜索超参（严守 RULE-12 / RULE-15：C7/C10 无限时间完备底线不可触碰）
-	double spread_c = 0.24;
-	double bv_w_base = 0.68, bv_w_prog = 0.20;
-	double getbest_bv_w = 0.82;
-	int d0_min_top_cap = 26, d0_check_lim = 6;
+	// 3) 纯 PW-HBTS 搜索超参（固化 Wave-1 冠军，严守 RULE-12 / RULE-15）
+	double spread_c = 0.23;
+	double bv_w_base = 0.49, bv_w_prog = 0.20;
+	double getbest_bv_w = 0.81;
+	int d0_min_top_cap = 29, d0_check_lim = 6;
 	int d1_min_top_cap = 8, d1_check_lim = 4;
 	int d2_min_top_cap = 4, d2_check_lim = 3;
-	int inherit_n_cap = 8;
+	int inherit_n_cap = 10;
 };
 
 struct Schedule {
 	double omega = 0.65, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
 	double n0_min = 1.0, n0_max = 4.0, child_n0_cap = 2.0, pw_coef = 2.0, pw_pow = 0.42;
-	double anytime_eps_coef = 0.25;
-	// 分层无上界幂律渐进加宽系数（pw_d*_pow 强约束 >= 0.16，严守 RULE-15 C7/C10 n -> ∞ 发散）
-	double pw_d0_c = 1.50, pw_d0_pow = 0.35;
+	double anytime_eps_coef = 0.34;
+	// 分层无上界幂律渐进加宽系数（pw_d*_pow 强约束 >= 0.16，严守 RULE-15 C7/C10 完备性）
+	double pw_d0_c = 1.52, pw_d0_pow = 0.35;
 	double pw_d1_c = 1.25, pw_d1_pow = 0.31;
 	double pw_d2_c = 1.08, pw_d2_pow = 0.28;
 	double pw_d3_c = 1.00, pw_d3_pow = 0.26;

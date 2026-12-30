@@ -89,54 +89,58 @@ class GeneSpec:
         return round(v, 4)
 
 
-# 34-dim Orthogonal Genome (27 Phase-A Eval/Tempo/PW-HBTS + 7 Phase-B NNUE Fusion)
+# 38-dim Orthogonal Wave-2 Genome (centered on baked Wave-1 120g Champion + new T-Mini/T2/Split-Garb genes)
 GENOME_SPECS: list[GeneSpec] = [
-    # --- Terrain & Downstack (10) ---
-    GeneSpec("g_height", 1.00, 0.45, 1.85, "log", "A"),
-    GeneSpec("g_htrans", 1.00, 0.25, 2.20, "log", "A"),
-    GeneSpec("g_vtrans", 1.00, 0.35, 2.00, "log", "A"),
-    GeneSpec("g_secwell", 1.00, 0.25, 2.20, "log", "A"),
-    GeneSpec("open_well_bonus", 85.0, 0.0, 220.0, "int", "A"),
-    GeneSpec("g_cav", 1.00, 0.45, 2.00, "log", "A"),
-    GeneSpec("g_hlines", 1.00, 0.40, 2.00, "log", "A"),
-    GeneSpec("g_blk", 1.00, 0.45, 2.00, "log", "A"),
-    GeneSpec("g_overhang", 1.00, 0.35, 2.00, "log", "A"),
-    GeneSpec("g_garb", 1.00, 0.35, 2.20, "log", "A"),
-    # --- T-Spin / B2B / APL / Discipline (11) ---
-    GeneSpec("g_tslot", 1.00, 0.45, 2.00, "log", "A"),
-    GeneSpec("g_tvalley", 1.00, 0.25, 2.50, "log", "A"),
-    GeneSpec("g_hold", 1.00, 0.30, 2.20, "log", "A"),
-    GeneSpec("g_atk", 1.00, 0.50, 2.00, "log", "A"),
-    GeneSpec("g_tspin", 1.00, 0.55, 1.90, "log", "A"),
-    GeneSpec("g_tetris", 1.00, 0.45, 2.00, "log", "A"),
-    GeneSpec("g_b2b", 1.00, 0.45, 2.00, "log", "A"),
-    GeneSpec("g_combo", 1.00, 0.40, 2.00, "log", "A"),
-    GeneSpec("g_clear_pen", 1.00, 0.25, 2.20, "log", "A"),
-    GeneSpec("g_waste", 1.00, 0.30, 2.20, "log", "A"),
-    GeneSpec("leaf_b2b_bonus", 180.0, 0.0, 420.0, "int", "A"),
-    GeneSpec("leaf_combo_bonus", 65.0, 0.0, 180.0, "int", "A"),
+    # --- Terrain & Downstack (11) ---
+    GeneSpec("g_height", 1.00, 0.50, 1.85, "log", "A"),
+    GeneSpec("g_htrans", 1.00, 0.45, 1.85, "log", "A"),
+    GeneSpec("g_vtrans", 1.00, 0.45, 1.85, "log", "A"),
+    GeneSpec("g_secwell", 1.00, 0.40, 2.00, "log", "A"),
+    GeneSpec("open_well_bonus", 60.0, 0.0, 200.0, "int", "A"),
+    GeneSpec("g_cav", 1.00, 0.50, 1.85, "log", "A"),
+    GeneSpec("g_hlines", 1.00, 0.50, 1.85, "log", "A"),
+    GeneSpec("g_blk", 1.00, 0.50, 1.85, "log", "A"),
+    GeneSpec("g_overhang", 1.00, 0.45, 1.85, "log", "A"),
+    GeneSpec("g_garb_blk", 1.00, 0.40, 2.60, "log", "A"),
+    GeneSpec("g_garb_open", 1.00, 0.40, 2.60, "log", "A"),
+    # --- T-Spin / T-Mini / B2B / APL / Discipline (14) ---
+    GeneSpec("g_tslot", 1.00, 0.50, 1.85, "log", "A"),
+    GeneSpec("g_tvalley", 1.00, 0.35, 2.40, "log", "A"),
+    GeneSpec("t_partial_overhang_relief", 320.0, 0.0, 750.0, "int", "A"),
+    GeneSpec("mini_b2b_bonus", 280.0, -80.0, 680.0, "int", "A"),
+    GeneSpec("g_ts1", 1.00, 0.55, 2.10, "log", "A"),
+    GeneSpec("g_hold", 1.00, 0.45, 2.00, "log", "A"),
+    GeneSpec("g_atk", 1.00, 0.55, 1.85, "log", "A"),
+    GeneSpec("g_tspin", 1.00, 0.60, 1.85, "log", "A"),
+    GeneSpec("g_tetris", 1.00, 0.50, 1.90, "log", "A"),
+    GeneSpec("g_b2b", 1.00, 0.45, 2.20, "log", "A"),
+    GeneSpec("g_combo", 1.00, 0.50, 1.90, "log", "A"),
+    GeneSpec("g_clear_pen", 1.00, 0.45, 1.90, "log", "A"),
+    GeneSpec("g_waste", 1.00, 0.45, 1.90, "log", "A"),
+    GeneSpec("leaf_b2b_bonus", 118.0, 0.0, 380.0, "int", "A"),
+    GeneSpec("leaf_combo_bonus", 38.0, 0.0, 160.0, "int", "A"),
     # --- Chain Tempo / Burst Rail (4) ---
-    GeneSpec("tempo_dry_start", 5.0, 5.0, 10.0, "int", "A"),
-    GeneSpec("tempo_dry_lin", 1.25, 0.0, 2.20, "lin", "A"),
-    GeneSpec("tempo_atk_pen", 1.15, 0.0, 2.00, "lin", "A"),
-    GeneSpec("burst_lin", 0.35, 0.0, 1.20, "lin", "A"),
+    GeneSpec("tempo_dry_start", 7.0, 5.0, 10.0, "int", "A"),
+    GeneSpec("tempo_dry_lin", 1.16, 0.0, 2.20, "lin", "A"),
+    GeneSpec("tempo_atk_pen", 0.65, 0.0, 1.80, "lin", "A"),
+    GeneSpec("burst_lin", 0.22, 0.0, 1.00, "lin", "A"),
     # --- Pure PW-HBTS Search & C7/C10 Schedule (9, RULE-12 & RULE-15 compliant) ---
-    GeneSpec("spread_c", 0.24, 0.05, 0.55, "lin", "A"),
-    GeneSpec("bv_w_base", 0.68, 0.45, 0.88, "lin", "A"),
-    GeneSpec("getbest_bv_w", 0.82, 0.55, 0.98, "lin", "A"),
-    GeneSpec("d0_min_top_cap", 26.0, 10.0, 44.0, "int", "A"),
+    GeneSpec("spread_c", 0.23, 0.05, 0.50, "lin", "A"),
+    GeneSpec("bv_w_base", 0.49, 0.35, 0.85, "lin", "A"),
+    GeneSpec("getbest_bv_w", 0.81, 0.55, 0.98, "lin", "A"),
+    GeneSpec("d0_min_top_cap", 29.0, 12.0, 46.0, "int", "A"),
     GeneSpec("d0_check_lim", 6.0, 3.0, 9.0, "int", "A"),
-    GeneSpec("inherit_n_cap", 8.0, 3.0, 16.0, "int", "A"),
-    GeneSpec("pw_d0_c", 1.50, 1.00, 2.40, "lin", "A"),
-    GeneSpec("pw_d0_pow", 0.35, 0.22, 0.44, "lin", "A"),
-    GeneSpec("anytime_eps", 0.25, 0.05, 0.35, "lin", "A"),
+    GeneSpec("inherit_n_cap", 10.0, 4.0, 18.0, "int", "A"),
+    GeneSpec("pw_d0_c", 1.52, 1.00, 2.40, "lin", "A"),
+    GeneSpec("pw_d0_pow", 0.28, 0.20, 0.42, "lin", "A"),
+    GeneSpec("anytime_eps", 0.34, 0.05, 0.40, "lin", "A"),
     # --- Phase B: NNUE Fusion Gate (7, strictly decoupled policy/value) ---
-    GeneSpec("nn_heur_leaf_scale", 1.00, 0.65, 1.25, "lin", "B"),
-    GeneSpec("nn_leaf_val_scale", 1.20, 0.00, 3.20, "lin", "B"),
-    GeneSpec("nn_leaf_cap", 3.50, 0.50, 5.50, "lin", "B"),
-    GeneSpec("nn_prior_heur_w", 0.45, 0.15, 0.95, "lin", "B"),
-    GeneSpec("nn_prior_pol_w", 1.65, 0.10, 2.80, "lin", "B"),
-    GeneSpec("nn_root_pol_scale", 0.25, 0.00, 0.85, "lin", "B"),
+    GeneSpec("nn_heur_leaf_scale", 0.92, 0.65, 1.25, "lin", "B"),
+    GeneSpec("nn_leaf_val_scale", 1.24, 0.00, 3.20, "lin", "B"),
+    GeneSpec("nn_leaf_cap", 3.18, 0.50, 5.50, "lin", "B"),
+    GeneSpec("nn_prior_heur_w", 0.53, 0.15, 0.95, "lin", "B"),
+    GeneSpec("nn_prior_pol_w", 1.82, 0.20, 2.80, "lin", "B"),
+    GeneSpec("nn_root_pol_scale", 0.20, 0.00, 0.85, "lin", "B"),
     GeneSpec("nn_max_depth", 2.0, 0.0, 3.0, "int", "B"),
 ]
 
@@ -519,6 +523,52 @@ def write_status(run_dir: Path, round_num: int, phase_txt: str, stage: str, gen:
     write_json_atomic(run_dir / "status.json", doc)
 
 
+def eval_dual_seed(
+    genome_path: Path,
+    total_games: int,
+    anchor_seed: int,
+    unseen_seed: int,
+    eval_ms: int,
+    threads: int,
+    zzz_level: int,
+    nnue_path: Path | None = None,
+    live_out: Path | None = None,
+) -> tuple[dict[str, float], float, float]:
+    """
+    Zero Winner's Curse dual-seed confirmation:
+      - Half games on fixed anchor_seed (apples-to-apples continuity)
+      - Half games on fresh rotating unseen_seed (strict out-of-sample generalization!)
+    """
+    g1 = max(2, (total_games // 2) & ~1)
+    g2 = max(2, (total_games - g1) & ~1)
+    m1 = eval_candidate(genome_path, g1, anchor_seed, eval_ms, threads, zzz_level, nnue_path=nnue_path, live_out=live_out)
+    m2 = eval_candidate(genome_path, g2, unseen_seed, eval_ms, threads, zzz_level, nnue_path=nnue_path, live_out=None)
+    if not m1 or not m2:
+        return (m1 or m2), float((m1 or {}).get("wr", 0.0)), float((m2 or {}).get("wr", 0.0))
+    n1, n2 = float(m1.get("games", g1)), float(m2.get("games", g2))
+    nt = max(1.0, n1 + n2)
+    comb: dict[str, float] = {}
+    sum_keys = {"games", "wins", "losses", "draws", "time", "wall_s", "zzz_err"}
+    for k in set(m1.keys()) | set(m2.keys()):
+        v1 = float(m1.get(k, 0.0))
+        v2 = float(m2.get(k, 0.0))
+        if k in sum_keys:
+            comb[k] = round(v1 + v2, 4)
+        else:
+            comb[k] = round((v1 * n1 + v2 * n2) / nt, 4)
+    wr = (comb.get("wins", 0.0) + 0.5 * comb.get("draws", 0.0)) / nt
+    comb["wr"] = round(wr, 4)
+    comb["wr_pct"] = round(wr * 100.0, 2)
+    wr_c = max(0.02, min(0.98, wr))
+    elo = 1500.0 + 400.0 * math.log10(wr_c / (1.0 - wr_c))
+    comb["elo_est"] = round(elo, 1)
+    comb["elo"] = round(elo, 1)
+    comb["b2b_pct"] = comb.get("b2b", 0.0)
+    comb["tetris"] = comb.get("t4", 0.0)
+    comb["survival"] = 1.0
+    return comb, float(m1.get("wr", 0.0)), float(m2.get("wr", 0.0))
+
+
 def train_phase_b_nnue(
     run_dir: Path,
     champ_genome_path: Path,
@@ -528,41 +578,56 @@ def train_phase_b_nnue(
     zzz_level: int,
     prev_pt: Path | None = None,
     gen_games: int = 32,
-    gen_budget: int = 900,
+    gen_budget: int = 1000,
+    num_new_shards: int = 1,
+    gen_nnue_path: Path | None = None,
 ) -> Path | None:
     """Phase B: Generate clean on-policy champion shards + train leak-free RTX 4060 Residual NNUE."""
     pool_dir.mkdir(parents=True, exist_ok=True)
-    shard_path = pool_dir / f"evolve_shard_{nnue_idx:03d}.bin"
-    tmp_shard = pool_dir / f".tmp_evolve_shard_{nnue_idx:03d}.bin"
-    seed = 77001 + nnue_idx * 9199
-    print(f"\n[Phase B] Generating on-policy shard #{nnue_idx} ({gen_games}g @ budget={gen_budget}) with champ_genome...", flush=True)
-    gen_cmd = [
-        str(BOT),
-        "--mode", "zzz-gen",
-        "--gen-data", str(tmp_shard),
-        "--imitate-zzz",
-        "--zzz-dll", str(ZZZ_DLL),
-        "--zzz-worker", str(ZZZ_WORKER),
-        "--zzz-level", str(zzz_level),
-        "--games", str(gen_games),
-        "--pieces", "320",
-        "--budget", str(gen_budget),
-        "--seed", str(seed),
-        "--threads", str(threads),
-        "--genome", str(champ_genome_path),
-    ]
-    rc, out = run_cmd(gen_cmd, log_file=run_dir / f"phaseb_gen_{nnue_idx}.log")
-    if rc != 0 or not tmp_shard.exists() or tmp_shard.stat().st_size < 4096:
-        print(f"[Phase B] Shard generation failed rc={rc}", flush=True)
-        return None
-    os.replace(tmp_shard, shard_path)
-    for line in out.splitlines():
-        if "ZZZ_GEN_SUMMARY" in line:
-            print(f"  {line}", flush=True)
+    existing = sorted(pool_dir.glob("evolve_shard_*.bin"))
+    next_sid = 1
+    for p in existing:
+        m = re.search(r"evolve_shard_(\d+)\.bin$", p.name)
+        if m:
+            next_sid = max(next_sid, int(m.group(1)) + 1)
 
-    shards = sorted(str(p) for p in pool_dir.glob("evolve_shard_*.bin"))
+    for s_i in range(max(1, num_new_shards)):
+        sid = next_sid + s_i
+        shard_path = pool_dir / f"evolve_shard_{sid:03d}.bin"
+        tmp_shard = pool_dir / f".tmp_evolve_shard_{sid:03d}.bin"
+        seed = 77001 + sid * 9199
+        print(f"\n[Phase B] Generating on-policy shard #{sid} ({gen_games}g @ budget={gen_budget}, nnue={gen_nnue_path.name if gen_nnue_path else '0NN'})...", flush=True)
+        gen_cmd = [
+            str(BOT),
+            "--mode", "zzz-gen",
+            "--gen-data", str(tmp_shard),
+            "--imitate-zzz",
+            "--zzz-dll", str(ZZZ_DLL),
+            "--zzz-worker", str(ZZZ_WORKER),
+            "--zzz-level", str(zzz_level),
+            "--games", str(gen_games),
+            "--pieces", "320",
+            "--budget", str(gen_budget),
+            "--seed", str(seed),
+            "--threads", str(threads),
+            "--genome", str(champ_genome_path),
+        ]
+        if gen_nnue_path is not None and gen_nnue_path.exists():
+            gen_cmd += ["--nnue", str(gen_nnue_path)]
+        rc, out = run_cmd(gen_cmd, log_file=run_dir / f"phaseb_gen_{sid}.log")
+        if rc != 0 or not tmp_shard.exists() or tmp_shard.stat().st_size < 4096:
+            print(f"[Phase B] Shard #{sid} generation failed rc={rc}", flush=True)
+            continue
+        os.replace(tmp_shard, shard_path)
+        for line in out.splitlines():
+            if "ZZZ_GEN_SUMMARY" in line:
+                print(f"  {line}", flush=True)
+
+    shards = sorted(str(p) for p in pool_dir.glob("evolve_shard_*.bin"))[-10:]
+    if not shards:
+        return None
     out_nnue = run_dir / f"evolve_nnue_v{nnue_idx}.nnue"
-    print(f"[Phase B] Training leak-free RTX 4060 Residual NNUE on {len(shards)} shard(s) -> {out_nnue.name}...", flush=True)
+    print(f"[Phase B] Training leak-free RTX 4060 Residual NNUE v{nnue_idx} on {len(shards)} shard(s) -> {out_nnue.name}...", flush=True)
     tr_cmd = [
         sys.executable, str(TRAIN_NNUE),
         "--data", *shards,
@@ -570,12 +635,12 @@ def train_phase_b_nnue(
         "--progress", str(run_dir / "train_progress.json"),
         "--mode", "rl",
         "--h1", "128", "--h2", "64", "--h3", "64",
-        "--epochs", "24",
-        "--min-epochs", "8",
-        "--patience", "5",
+        "--epochs", "28",
+        "--min-epochs", "10",
+        "--patience", "6",
         "--batch-groups", "1024",
-        "--lr", "1.6e-3",
-        "--val-weight", "1.35",
+        "--lr", "1.5e-3",
+        "--val-weight", "1.40",
         "--loss-v-rank", "0.0",
         "--res-freeze-epochs", "3",
         "--escape-mode", "none" if (prev_pt and prev_pt.exists()) else "fresh",
@@ -587,7 +652,7 @@ def train_phase_b_nnue(
         print(f"[Phase B] NNUE training failed rc={rc}", flush=True)
         return None
     tail = [ln for ln in out.splitlines() if ("Epoch " in ln or "[Export]" in ln or "[EarlyStop]" in ln or "[Split]" in ln)]
-    for ln in tail[-5:]:
+    for ln in tail[-6:]:
         print(f"  {ln}", flush=True)
     return out_nnue
 
@@ -600,11 +665,14 @@ def main() -> int:
     ap.add_argument("--eval-ms", type=int, default=100, help="Fair ms/move vs ZZZ L8")
     ap.add_argument("--zzz-level", type=int, default=8)
     ap.add_argument("--screen-games", type=int, default=16, help="Stage-1 CRN paired games per candidate")
-    ap.add_argument("--confirm-games", type=int, default=40, help="Stage-2 held-out paired games for champion promotion")
+    ap.add_argument("--confirm-games", type=int, default=60, help="Stage-2 unbiased dual-seed games (30 anchor + 30 unseen)")
     ap.add_argument("--pairs", type=int, default=4, help="Antithetic mirrored pairs per generation (lambda = 2*pairs)")
     ap.add_argument("--mu", type=int, default=3, help="Top-mu elites for Sep-CMA-ES update")
     ap.add_argument("--threads", type=int, default=16, help="Parallel CPU threads (out of 22T)")
-    ap.add_argument("--heldout-seed", type=int, default=90001, help="Fixed unseen seed for 40g Stage-2 confirmation")
+    ap.add_argument("--heldout-seed", type=int, default=90001, help="Fixed anchor seed for half of Stage-2 confirmation")
+    ap.add_argument("--wave2-shards", type=int, default=3, help="Initial high-budget on-policy shards when starting directly in Phase B")
+    ap.add_argument("--nnue-refresh-every", type=int, default=4, help="Generate 2 fresh on-policy shards + retrain NNUE every K Phase-B gens")
+    ap.add_argument("--init-nnue", type=str, default="", help="Optional existing clean NNUE to warm-start Phase B immediately")
     ap.add_argument("--fresh", action="store_true", help="Archive previous round*.json/evolve_state.json and start clean")
     args = ap.parse_args()
 
@@ -612,6 +680,8 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     cand_dir = run_dir / "evolve_cands"
     cand_dir.mkdir(parents=True, exist_ok=True)
+    hof_dir = run_dir / "hall_of_fame"
+    hof_dir.mkdir(parents=True, exist_ok=True)
     pool_dir = run_dir / "evolve_nnue_pool"
 
     state_file = run_dir / "evolve_state.json"
@@ -619,6 +689,15 @@ def main() -> int:
     champ_genome_path = run_dir / "champ_genome.json"
     champ_nnue_path = run_dir / "champ.nnue"
     best_nnue_path = run_dir / "best.nnue"
+
+    warm_nnue_backup: Path | None = None
+    if args.init_nnue and Path(args.init_nnue).exists():
+        warm_nnue_backup = run_dir / "wave2_warm_init.nnue"
+        if Path(args.init_nnue).resolve() != warm_nnue_backup.resolve():
+            shutil.copyfile(args.init_nnue, warm_nnue_backup)
+            src_pt = Path(args.init_nnue).with_suffix(".pt")
+            if src_pt.exists():
+                shutil.copyfile(src_pt, warm_nnue_backup.with_suffix(".pt"))
 
     if args.fresh:
         arch = run_dir / f"archive_pre_evolve_{int(time.time())}"
@@ -634,7 +713,7 @@ def main() -> int:
     t_global_start = time.time()
     t_deadline = t_global_start + args.hours * 3600.0
     t_phase_b_start = t_global_start + args.phase_a_hours * 3600.0
-    rng = np.random.default_rng(20261230)
+    rng = np.random.default_rng(20261231)
 
     # Load or initialize state
     if state_file.exists() and not args.fresh:
@@ -653,19 +732,43 @@ def main() -> int:
         active_nnue_str = st.get("active_nnue")
         active_nnue = Path(active_nnue_str) if active_nnue_str else None
         nnue_ver = int(st.get("nnue_ver", 0))
+        last_nnue_gen = int(st.get("last_nnue_gen", 0))
         history = json.loads(hist_file.read_text(encoding="utf-8")) if hist_file.exists() else []
         print(f"[Resume] Phase={phase} Gen={cma.gen} Round={round_num} ChampWR={champ_wr*100:.1f}% Fit={champ_fitness:.1f}", flush=True)
     else:
-        phase = "PHASE_A_PURE_HBTS"
+        start_phase_b = (args.phase_a_hours <= 0.001) or (warm_nnue_backup is not None)
+        phase = "PHASE_B_NNUE_COEVOLVE" if start_phase_b else "PHASE_A_PURE_HBTS"
         init_vec = default_vector()
-        cma = SepCMAES(PHASE_A_IDX, init_vec, sigma=0.24)
+        cma = SepCMAES(PHASE_B_IDX if start_phase_b else PHASE_A_IDX, init_vec, sigma=0.20)
         write_json_atomic(champ_genome_path, vector_to_genome(init_vec))
-        write_status(run_dir, 1, "baseline_40g", "STAGE2_BEAT_ZZZ", 0)
-        print(f"\n=== [4H Closed-Loop Evolution] Baseline Verification ({args.confirm_games}g Held-Out @ {args.eval_ms}ms vs ZZZ L{args.zzz_level}, {args.threads}T) ===", flush=True)
-        base_m = eval_candidate(
-            champ_genome_path, args.confirm_games, args.heldout_seed,
+        active_nnue = None
+        nnue_ver = 0
+        last_nnue_gen = 0
+
+        if start_phase_b:
+            if warm_nnue_backup is not None and warm_nnue_backup.exists():
+                shutil.copyfile(warm_nnue_backup, champ_nnue_path)
+                active_nnue = champ_nnue_path
+            write_status(run_dir, 1, "wave2_gen_train_nnue", "STAGE2_BEAT_ZZZ", 0)
+            nnue_ver = 2
+            trained_nn = train_phase_b_nnue(
+                run_dir, champ_genome_path, pool_dir, nnue_ver,
+                threads=args.threads, zzz_level=args.zzz_level,
+                prev_pt=warm_nnue_backup.with_suffix(".pt") if (warm_nnue_backup and warm_nnue_backup.with_suffix(".pt").exists()) else None,
+                gen_games=32, gen_budget=1000,
+                num_new_shards=max(1, args.wave2_shards),
+                gen_nnue_path=active_nnue,
+            )
+            if trained_nn is not None and trained_nn.exists():
+                active_nnue = trained_nn
+                shutil.copyfile(trained_nn, champ_nnue_path)
+
+        write_status(run_dir, 1, f"baseline_{args.confirm_games}g", "STAGE2_BEAT_ZZZ", 0)
+        print(f"\n=== [Wave-2 Closed-Loop Spiral] Unbiased Baseline ({args.confirm_games}g Dual-Seed @ {args.eval_ms}ms vs ZZZ L{args.zzz_level}, {args.threads}T, NNUE={active_nnue.name if active_nnue else '0NN'}) ===", flush=True)
+        base_m, b_wr1, b_wr2 = eval_dual_seed(
+            champ_genome_path, args.confirm_games, args.heldout_seed, 55555,
             args.eval_ms, args.threads, args.zzz_level,
-            nnue_path=None, live_out=run_dir / "live.jsonl",
+            nnue_path=active_nnue, live_out=run_dir / "live.jsonl",
         )
         baseline_wr = float(base_m.get("wr", 0.0))
         baseline_fitness = compute_fitness(base_m)
@@ -676,20 +779,19 @@ def main() -> int:
         champ_fitness = baseline_fitness
         champ_round = 1
         round_num = 1
-        active_nnue = None
-        nnue_ver = 0
         history = [{
             "gen": 0, "round": 1, "phase": phase, "promoted": True,
-            "heldout_wr": baseline_wr, "heldout_fitness": round(baseline_fitness, 2),
+            "heldout_wr": baseline_wr, "anchor_wr": b_wr1, "unseen_wr": b_wr2,
+            "heldout_fitness": round(baseline_fitness, 2),
             "app": base_m.get("app"), "apl": base_m.get("apl"),
             "holes": base_m.get("holes"), "t2_100": base_m.get("t2_100"),
             "b2b": base_m.get("b2b"), "sims_s": base_m.get("sims_s"),
         }]
         print(
-            f"[Baseline 40g] WR={baseline_wr*100:.1f}% ({int(base_m.get('wins',0))}W-{int(base_m.get('losses',0))}L) "
-            f"Fit={baseline_fitness:.1f} APP={base_m.get('app',0):.3f}/{base_m.get('opp_app',0):.3f} "
-            f"APL={base_m.get('apl',0):.2f} Holes={base_m.get('holes',0):.2f} T2/100={base_m.get('t2_100',0):.2f} "
-            f"B2B={base_m.get('b2b',0):.1f}% sims/s={base_m.get('sims_s',0):.0f}",
+            f"[Baseline {args.confirm_games}g] WR={baseline_wr*100:.1f}% (anchor={b_wr1*100:.1f}%, unseen={b_wr2*100:.1f}% | "
+            f"{int(base_m.get('wins',0))}W-{int(base_m.get('losses',0))}L) Fit={baseline_fitness:.1f} "
+            f"APP={base_m.get('app',0):.3f}/{base_m.get('opp_app',0):.3f} APL={base_m.get('apl',0):.2f} "
+            f"Holes={base_m.get('holes',0):.2f} T2/100={base_m.get('t2_100',0):.2f} B2B={base_m.get('b2b',0):.1f}% sims/s={base_m.get('sims_s',0):.0f}",
             flush=True,
         )
         update_dashboard_files(
@@ -703,7 +805,8 @@ def main() -> int:
             "champ_vec": champ_vec.tolist(), "champ_metrics": champ_metrics,
             "champ_wr": champ_wr, "champ_fitness": champ_fitness, "champ_round": champ_round,
             "baseline_wr": baseline_wr, "baseline_fitness": baseline_fitness, "baseline_surv": baseline_surv,
-            "active_nnue": None, "nnue_ver": nnue_ver,
+            "active_nnue": str(active_nnue) if active_nnue else None,
+            "nnue_ver": nnue_ver, "last_nnue_gen": last_nnue_gen,
         })
 
     def save_state() -> None:
@@ -713,7 +816,7 @@ def main() -> int:
             "champ_wr": champ_wr, "champ_fitness": champ_fitness, "champ_round": champ_round,
             "baseline_wr": baseline_wr, "baseline_fitness": baseline_fitness, "baseline_surv": baseline_surv,
             "active_nnue": str(active_nnue) if active_nnue else None,
-            "nnue_ver": nnue_ver,
+            "nnue_ver": nnue_ver, "last_nnue_gen": last_nnue_gen,
         })
 
     print(f"\n[Loop] Starting closed-loop evolution: deadline={args.hours:.2f}h | Phase-B switch @ {args.phase_a_hours:.2f}h | {args.pairs*2} cands/gen x {args.screen_games}g CRN -> {args.confirm_games}g Held-Out", flush=True)
@@ -746,16 +849,23 @@ def main() -> int:
                 print("[Phase B] NNUE build failed, continuing Phase A Pure PW-HBTS evolution.", flush=True)
                 t_phase_b_start = time.time() + 1800.0
 
-        # Mid-Phase-B on-policy NNUE refresh after 6 generations in Phase B
-        if phase == "PHASE_B_NNUE_COEVOLVE" and nnue_ver == 1 and cma.gen >= 12 and rem_min > 35.0:
-            write_status(run_dir, round_num + 1, "phaseB_refresh_nnue_v2", "STAGE2_BEAT_ZZZ", cma.gen)
+        # Periodic on-policy NNUE spiral refresh every K generations in Phase B!
+        if (
+            phase == "PHASE_B_NNUE_COEVOLVE"
+            and cma.gen > 0
+            and (cma.gen - last_nnue_gen) >= args.nnue_refresh_every
+            and rem_min > 30.0
+        ):
+            write_status(run_dir, round_num + 1, f"phaseB_refresh_nnue_v{nnue_ver+1}", "STAGE2_BEAT_ZZZ", cma.gen)
             prev_pt = active_nnue.with_suffix(".pt") if active_nnue else None
             nnue_ver += 1
             new_nn = train_phase_b_nnue(
                 run_dir, champ_genome_path, pool_dir, nnue_ver,
                 threads=args.threads, zzz_level=args.zzz_level, prev_pt=prev_pt,
-                gen_games=32, gen_budget=900,
+                gen_games=32, gen_budget=1000, num_new_shards=2,
+                gen_nnue_path=champ_nnue_path if champ_nnue_path.exists() else active_nnue,
             )
+            last_nnue_gen = cma.gen
             if new_nn is not None:
                 active_nnue = new_nn
                 save_state()
@@ -851,9 +961,10 @@ def main() -> int:
                 break
             vp = cand_dir / f"confirm_{label}.json"
             write_json_atomic(vp, vector_to_genome(v_vec))
-            write_status(run_dir, round_num, f"confirm_40g_{label}", "STAGE2_BEAT_ZZZ", gen_id)
-            cm = eval_candidate(
-                vp, args.confirm_games, args.heldout_seed,
+            unseen_seed = 600001 + round_num * 7919
+            write_status(run_dir, round_num, f"confirm_{args.confirm_games}g_{label}", "STAGE2_BEAT_ZZZ", gen_id)
+            cm, c_wr_anchor, c_wr_unseen = eval_dual_seed(
+                vp, args.confirm_games, args.heldout_seed, unseen_seed,
                 args.eval_ms, args.threads, args.zzz_level,
                 nnue_path=active_nnue if phase == "PHASE_B_NNUE_COEVOLVE" else None,
                 live_out=run_dir / "live.jsonl",
@@ -861,8 +972,12 @@ def main() -> int:
             c_wr = float(cm.get("wr", 0.0))
             c_fit = compute_fitness(cm)
             best_confirm_m = cm
-            # Strict Held-Out WR Ratchet: NEVER allow WR regression!
-            is_better = (c_wr > champ_wr + 1e-6) or (abs(c_wr - champ_wr) <= 1e-6 and c_fit > champ_fitness + 60.0)
+            # Strict Unbiased Dual-Seed WR Ratchet: NEVER allow WR regression or anchor-only fluke!
+            unseen_ok = (c_wr_unseen >= max(0.25, champ_wr - 0.06))
+            is_better = unseen_ok and (
+                (c_wr > champ_wr + 1e-6)
+                or (abs(c_wr - champ_wr) <= 1e-6 and c_fit > champ_fitness + 60.0)
+            )
             if is_better:
                 old_wr = champ_wr
                 champ_vec = v_vec.copy()
@@ -873,6 +988,7 @@ def main() -> int:
                 any_promoted = True
                 gens_since_promote = 0
                 write_json_atomic(champ_genome_path, vector_to_genome(champ_vec))
+                write_json_atomic(hof_dir / f"gen{gen_id:03d}_wr{int(round(champ_wr*1000))}.json", vector_to_genome(champ_vec))
                 if phase == "PHASE_B_NNUE_COEVOLVE" and active_nnue is not None and active_nnue.exists():
                     shutil.copyfile(active_nnue, champ_nnue_path)
                     if champ_wr >= 0.50:
@@ -880,17 +996,20 @@ def main() -> int:
                 # Gently anchor CMA-ES mean 35% toward new confirmed champion to lock in gains
                 cma.mean = 0.65 * cma.mean + 0.35 * champ_vec
                 print(
-                    f"  >>> [PROMOTED CHAMP! {label}] Held-Out {args.confirm_games}g WR: {old_wr*100:.1f}% -> {champ_wr*100:.1f}% "
-                    f"({int(cm.get('wins',0))}W-{int(cm.get('losses',0))}L) Fit={champ_fitness:.1f} "
-                    f"APP={cm.get('app',0):.3f}/{cm.get('opp_app',0):.3f} APL={cm.get('apl',0):.2f} "
+                    f"  >>> [PROMOTED CHAMP! {label}] Dual-Seed {args.confirm_games}g WR: {old_wr*100:.1f}% -> {champ_wr*100:.1f}% "
+                    f"(anchor={c_wr_anchor*100:.1f}%, unseen={c_wr_unseen*100:.1f}% | {int(cm.get('wins',0))}W-{int(cm.get('losses',0))}L) "
+                    f"Fit={champ_fitness:.1f} APP={cm.get('app',0):.3f}/{cm.get('opp_app',0):.3f} APL={cm.get('apl',0):.2f} "
                     f"Holes={cm.get('holes',0):.2f} T2/100={cm.get('t2_100',0):.2f} B2B={cm.get('b2b',0):.1f}% <<<",
                     flush=True,
                 )
             else:
-                reject_reason = f"heldout_wr({c_wr*100:.1f}%<={champ_wr*100:.1f}%)"
+                reject_reason = (
+                    f"unseen_low({c_wr_unseen*100:.1f}%)" if not unseen_ok
+                    else f"dual_wr({c_wr*100:.1f}%<={champ_wr*100:.1f}%)"
+                )
                 print(
-                    f"  [Held-Out {args.confirm_games}g {label}] WR={c_wr*100:.1f}% Fit={c_fit:.1f} "
-                    f"(Champ={champ_wr*100:.1f}% / {champ_fitness:.1f}) -> KEPT CHAMP",
+                    f"  [Dual-Seed {args.confirm_games}g {label}] WR={c_wr*100:.1f}% (anchor={c_wr_anchor*100:.1f}%, unseen={c_wr_unseen*100:.1f}%) "
+                    f"Fit={c_fit:.1f} (Champ={champ_wr*100:.1f}% / {champ_fitness:.1f}) -> KEPT CHAMP",
                     flush=True,
                 )
 

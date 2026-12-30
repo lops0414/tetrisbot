@@ -116,53 +116,53 @@ struct Weights {
 		return w;
 	}
 
-	// ---- 1) 地形轨：T-Slot / 复合槽 / PC 跑道 / 战略留子（已按去 ts_gate 后的正交量纲重标定，纸面槽分 <= 真实引爆 28.6%） ----
-	int tslot_safe[4] = { 260, 665, 1710, 2680 };
-	int tslot_cheese[4] = { 75, 365, 1075, 1740 };
-	int compound_tslot_bonus = 985; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）
-	int compound_bridge_bonus = 350; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
-	int tst_setup_bonus = 350;
-	int t_valley_safe = 115, t_valley_cheese = 55;
-	int t_partial_overhang_relief = 180; // 单侧 T 槽屋檐成形时的空洞惩罚局部豁免，消除构筑 T2 断崖
+	// ---- 1) 地形轨：T-Slot / 复合槽 / PC 跑道 / 战略留子（已固化 Wave-1 120 局盲测冠军参数） ----
+	int tslot_safe[4] = { 452, 1156, 2971, 4657 };
+	int tslot_cheese[4] = { 130, 634, 1868, 3024 };
+	int compound_tslot_bonus = 1712; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）
+	int compound_bridge_bonus = 608; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
+	int tst_setup_bonus = 608;
+	int t_valley_safe = 66, t_valley_cheese = 32;
+	int t_partial_overhang_relief = 320; // 单侧 T 槽屋檐成形时的空洞惩罚独立豁免，平滑预构 T2 梯度
 	int pc_runway[9] = { 0, 4800, 3000, 2050, 1400, 960, 660, 440, 280 };
-	int hold_t_reserve = 300, hold_i_reserve = 165;
+	int hold_t_reserve = 355, hold_i_reserve = 195;
 
-	// ---- 2) 地形轨：高度与出生区安全（去除了冗余的 hmin / dome / headroom） ----
-	// 危急期单行侧边高度边际 = -(110+115+160) = -385，严格低于 1 洞成本 (-480 - 360 - 240 - 325 = -1405)，确保高空宁可整齐堆高也绝不造洞！
-	int height_safe = -72, height_cheese = -92, height_critical = -110;
-	int height_over_mid = -115, height_over_crit = -160, spawn_over_warn = -240, pending_penalty = -210;
+	// ---- 2) 地形轨：高度与出生区安全 ----
+	int height_safe = -46, height_cheese = -59, height_critical = -71;
+	int height_over_mid = -74, height_over_crit = -103, spawn_over_warn = -155, pending_penalty = -210;
 
-	// ---- 3) 地形轨：横纵光滑度、主开井奖励与孤立次级井（主开井与横向翻转解耦，避免惩罚干净 1 格四消/垃圾井） ----
-	int transition_safe = -42, transition_critical = -68;
-	int open_well_bonus = 85; // 主开井每行奖励（最多 4 行，安全/中盘生效，抵消干净开井的水平翻转代价）
-	int vert_trans_safe = -75, vert_trans_cheese = -95, vert_trans_critical = -120;
-	int sec_well_safe = -55, sec_well_cheese = -70, sec_well_critical = -90;
-	int leaf_b2b_bonus = 180;   // 视界叶节点保 B2B 延续势能（仅叶节点计一次，零中间步双重计费）
-	int leaf_combo_bonus = 65;  // 视界叶节点连击延续势能（仅 ren>=2 时计一次）
+	// ---- 3) 地形轨：横纵光滑度、主开井奖励与孤立次级井 ----
+	int transition_safe = -83, transition_critical = -134;
+	int open_well_bonus = 60; // 主开井每行奖励（最多 4 行，安全/中盘生效）
+	int vert_trans_safe = -150, vert_trans_cheese = -190, vert_trans_critical = -240;
+	int sec_well_safe = -60, sec_well_cheese = -76, sec_well_critical = -98;
+	int leaf_b2b_bonus = 118;   // 视界叶节点保 B2B 延续势能（仅叶节点计一次）
+	int leaf_combo_bonus = 38;  // 视界叶节点连击延续势能（仅 ren>=2 时计一次）
 
-	// ---- 4) 地形轨：正交空洞与掩埋簇（合并 cover -> blocker/extra_blocker，剔除共线的 hole_depth/downstack_effort） ----
-	int cavities_safe = -260, cavities_cheese = -320, cavities_critical = -480;
-	int hole_lines_safe = -240, hole_lines_cheese = -290, hole_lines_critical = -360;
-	int overhangs_safe = -150, overhangs_cheese = -200, overhangs_critical = -320;
-	int blocker_safe = -104, blocker_cheese = -173, blocker_critical = -325;
-	int extra_blocker_safe = -69, extra_blocker_cheese = -113, extra_blocker_critical = -195;
-	int garb_blk_safe = -58, garb_blk_cheese = -98, garb_blk_critical = -144;
-	int garb_open_safe = 52, garb_open_cheese = 92, garb_open_critical = 126;
+	// ---- 4) 地形轨：正交空洞与掩埋簇（Wave-1 进化将 self_holes 从 0.91 砍半至 0.51） ----
+	int cavities_safe = -404, cavities_cheese = -497, cavities_critical = -745;
+	int hole_lines_safe = -374, hole_lines_cheese = -452, hole_lines_critical = -561;
+	int overhangs_safe = -191, overhangs_cheese = -255, overhangs_critical = -408;
+	int blocker_safe = -140, blocker_cheese = -233, blocker_critical = -438;
+	int extra_blocker_safe = -93, extra_blocker_cheese = -152, extra_blocker_critical = -263;
+	int garb_blk_safe = -34, garb_blk_cheese = -58, garb_blk_critical = -85;
+	int garb_open_safe = 31, garb_open_cheese = 54, garb_open_critical = 75;
 
-	// ---- 5) 动作轨：攻击 / B2B / Combo / 消行 / 留子纪律（B2B 与 Combo 唯一归口动作轨并完成联合重标定，零双轨双重计费） ----
+	// ---- 5) 动作轨：攻击 / B2B / Combo / 消行 / T-Mini 保 B2B / 留子纪律 ----
 	int pc_bonus = 5000;
-	int ts_action_safe[3] = { 595, 2775, 5420 };
-	int ts_action_cheese[3] = { 750, 2775, 5225 };
-	int mini_critical = 140, mini_cheese = 40, mini_safe2 = -40, mini_safe1 = -160;
-	int tetris_bonus = 1250, clear_critical = 280, clear_cheese = 165;
-	int safe_clear[3] = { -380, -320, -140 };
+	int ts_action_safe[3] = { 655, 3056, 5969 };
+	int ts_action_cheese[3] = { 826, 3056, 5754 };
+	int mini_critical = 140, mini_cheese = 95, mini_safe2 = 160, mini_safe1 = -60;
+	int mini_b2b_bonus = 280; // T-Spin Mini 保/续 B2B 战术奖励（补齐 T-Mini 1.68 vs ZZZ 4.59 差距）
+	int tetris_bonus = 1002, clear_critical = 280, clear_cheese = 165;
+	int safe_clear[3] = { -554, -467, -204 };
 	int dirty_clear[3] = { -45, -25, 0 }; // 存在空洞时果断下挖解封，抑制低效碎双消
-	int pending_cancel = 220, canceled_bonus = 500;
-	int combo_safe = 365, combo_cheese = 330, combo_tetris = 605;
-	int b2b_hit_safe = 1295, b2b_hit_cheese = 965;
-	int b2b_break_safe = -910, b2b_break_cheese = -525;
-	int t_penalty_safe = -550, t_penalty_cheese = -185;
-	int i_penalty = -175, hold_penalty = -6, sent_weight = 480;
+	int pending_cancel = 220, canceled_bonus = 575;
+	int combo_safe = 442, combo_cheese = 400, combo_tetris = 733;
+	int b2b_hit_safe = 583, b2b_hit_cheese = 434;
+	int b2b_break_safe = -410, b2b_break_cheese = -236;
+	int t_penalty_safe = -591, t_penalty_cheese = -199;
+	int i_penalty = -188, hold_penalty = -6, sent_weight = 552;
 	int soft_drop_base = -45, soft_drop_step = -5, soft_drop_cap = -120;
 	int low_burn_bonus = 45;
 };
@@ -823,7 +823,11 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	if (pc) acc += w.pc_bonus;
 	else if (clear > 0) {
 		if (spin == 2) acc += (tier >= 1 ? w.ts_action_cheese : w.ts_action_safe)[(std::min)(2, clear - 1)];
-		else if (spin == 1) acc += tier == 2 ? clear * w.mini_critical : (tier == 1 ? clear * w.mini_cheese : (clear >= 2 ? w.mini_safe2 : (pre_b2b ? 30 : w.mini_safe1)));
+		else if (spin == 1) {
+			acc += tier == 2 ? clear * w.mini_critical
+				: (tier == 1 ? clear * w.mini_cheese : (clear >= 2 ? w.mini_safe2 : w.mini_safe1));
+			if (pre_b2b || clear >= 2) acc += w.mini_b2b_bonus;
+		}
 		else if (clear >= 4) acc += (tier == 2 ? (w.tetris_bonus + 2 * w.clear_critical) : w.tetris_bonus);
 		else if (tier == 2) acc += clear * w.clear_critical;
 		else if (active_combo) {
@@ -886,6 +890,10 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 			if (spin == 2 && clear == 1) {
 				if (!pre_b2b && pre_pend == 0 && nren < 2 && mh < cheese_h - 2) acc += -80;
 			}
+			else if (spin == 1 && clear >= 1) {
+				// T-Spin Mini 保/续 B2B 或双消豁免废 T 惩罚；无 B2B 干打单消仅收轻罚避免误杀战术保 B2B
+				if (!pre_b2b && clear == 1 && pre_pend == 0 && nren < 2) acc += w.t_penalty_safe / 3;
+			}
 			else if (!(spin == 2 && clear >= 2)) {
 				const int base_tp = (tier == 0 ? w.t_penalty_safe : (w.t_penalty_safe * 4 / 5));
 				acc += on_pc_runway ? (base_tp / 6) : base_tp;
@@ -897,7 +905,7 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		}
 	}
 	else if (!pc && tier == 1 && !combo_ext_t) {
-		if (land.type == Piece::T && !(spin == 2 && clear >= 1)) acc += w.t_penalty_cheese;
+		if (land.type == Piece::T && !(spin >= 1 && clear >= 1)) acc += w.t_penalty_cheese;
 	}
 	if (!pc && use_hold) acc += w.hold_penalty;
 	const bool is_tspin_clear = (land.type == Piece::T && spin > 0 && clear > 0);
