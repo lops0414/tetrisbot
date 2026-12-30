@@ -464,7 +464,7 @@ public:
 	}
 
 	// 树继承校验键：锚定当前可见物理状态（盘面/当前块/Hold/前两预览块/挂起垃圾/B2B/Combo），
-	// 允许队列尾部新补入的未知块变化而不破坏子树继承，同时防止跨局不同序列误命中
+	// 移除 dry_streak_ 以根治 TetrisDelegator::run 每次重建 env 导致静默步 0% 继承率 Bug！
 	[[nodiscard]] std::uint64_t inherit_key() const noexcept {
 		const std::uint64_t ctx = (static_cast<std::uint64_t>(static_cast<int>(cur_) + 2) << 0)
 			| (static_cast<std::uint64_t>(static_cast<int>(hold_) + 2) << 4)
@@ -474,7 +474,6 @@ public:
 			| (static_cast<std::uint64_t>(b2b_ > 0 ? 1 : 0) << 17)
 			| (static_cast<std::uint64_t>((std::min)(15, combo_)) << 18)
 			| (static_cast<std::uint64_t>((std::min)(63, up_att_)) << 22)
-			| (static_cast<std::uint64_t>((std::min)(15, dry_streak_)) << 28)
 			| (0xA5A5ULL << 32);
 		return map_.hash64(ctx);
 	}
@@ -770,8 +769,8 @@ public:
 			else if (clear == 3) ++triple_;
 			else ++tetrises_;
 		}
-		// 严格 waste-T 定义：未打出 T-Spin Double(2) 或 T-Spin Triple(3) 的 T 块均记为浪费
-		if (act.land.type == Piece::T && !(spin == 2 && clear >= 2)) ++waste_t_;
+		// 严格 waste-T 定义：未打出 T-Spin Double(2) / Triple(3) 且非 PC 的 T 块记为浪费
+		if (act.land.type == Piece::T && !pc && !(spin == 2 && clear >= 2)) ++waste_t_;
 		if (act.land.type == Piece::I && clear < 4) ++waste_i_;
 		if (st.b2b_hit) ++b2b_hits_;
 		if (pc) ++pc_count_;
@@ -843,10 +842,11 @@ public:
 		double step_acc = evaluate_action(act.land, act.use_hold, clear,
 			pre_b2b > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, pre_pend, mh, weights_, burned,
 			post_roof_h, rose_lines, post_raw_h, post_self_h, pre_roof_h, pre_raw_h);
-		// 轻微正收益时间折扣（连击续爆 >=2 豁免折扣，常规非连击保留快节奏压迫）
-		if (step_acc > 0.0 && search_depth_ > 0 && st.combo < 2) {
+		// 平滑正收益时间折扣（消除 combo==2 的 +1000 断崖绕路激励，长连击 >=3 仅温和减半折扣）
+		if (step_acc > 0.0 && search_depth_ > 0) {
 			static constexpr double kDisc[10] = { 1.0, 0.97, 0.94, 0.91, 0.88, 0.86, 0.83, 0.81, 0.78, 0.76 };
-			step_acc *= kDisc[(std::min)(9, search_depth_)];
+			const double d0 = kDisc[(std::min)(9, search_depth_)];
+			step_acc *= (st.combo >= 3) ? (0.5 * (1.0 + d0)) : d0;
 		}
 		acc_eval_ += step_acc;
 		last_step_acc_ = step_acc / 100.0;
@@ -1044,7 +1044,7 @@ public:
 			double step_acc = evaluate_action(act.land, act.use_hold, clear,
 				b2b_ > 0, st.b2b > 0, st.b2b_hit, st.combo, pc, canceled, sent, up_att_, eff_mh, weights_, burned,
 				hs.roof_holes, imm_rise, hs.raw_holes, hs.self_holes, pre_roof_h, pre_raw_h);
-			if (step_acc > 0.0 && st.combo < 2) step_acc *= disc;
+			if (step_acc > 0.0) step_acc *= (st.combo >= 3) ? (0.5 * (1.0 + disc)) : disc;
 
 			const int next_chain_atk = path_attack_ + st.attack;
 			const int next_dry = (st.attack > 0) ? 0 : (dry_streak_ + 1);
@@ -1713,6 +1713,7 @@ struct TreeNode {
 	Action action{};
 	std::uint32_t parent = kInvalidNode;
 	std::uint32_t first_child = kInvalidNode, next_sibling = kInvalidNode;
+	std::uint32_t pv_child = kInvalidNode; // 显式追踪主变子节点，跨步继承不丢失既定战术路线！
 	std::size_t depth = 0, n = 0;
 	pw::Belief<true> belief{};
 	double best_v = -1e30;     // 确定性子树最优 Bellman 价值（避免探索坏兄弟拉低顶尖战术线）
@@ -1740,7 +1741,7 @@ struct TreeNode {
 
 	void reset() noexcept {
 		action = Action{};
-		parent = first_child = next_sibling = kInvalidNode;
+		parent = first_child = next_sibling = pv_child = kInvalidNode;
 		depth = n = 0;
 		best_v = -1e30;
 		has_best = false;
@@ -1772,6 +1773,7 @@ public:
 		pw::TetrisEnv::MoveDefenseInfo defense{};
 		double best_v = -1e30;
 		bool has_best = false;
+		bool is_prev_pv = false;
 		float root_pol_bonus = 0.0f;
 	};
 
@@ -1824,6 +1826,7 @@ public:
 					it->visits += st.visits;
 					it->belief.merge_obs(st.belief);
 					it->all_dead = it->all_dead && st.all_dead;
+					it->is_prev_pv = it->is_prev_pv || st.is_prev_pv;
 					if (st.has_best && (!it->has_best || st.best_v > it->best_v)) {
 						it->best_v = st.best_v;
 						it->has_best = true;
@@ -1880,7 +1883,18 @@ public:
 		}
 
 		if (!result.roots.empty()) {
+			// C8 严格落实根节点访问次数置信度 (min_rel) + 贝叶斯置信下界 (LCB) + 跨步主变滞回（杜绝 1-visit 噪点翻盘与反复横跳！）
 			const std::size_t min_rel = (std::max)(std::size_t{ 4 }, sum_visits / 20);
+			const double gbw = std::clamp(static_ctx.params.getbest_bv_w, 0.30, 0.95);
+			auto score_root = [&](const ActionStats& s) noexcept -> double {
+				const double conf = double(s.visits) / (double(s.visits) + 12.0);
+				const double gbw_eff = gbw * conf;
+				const double base = s.has_best ? (gbw_eff * s.best_v + (1.0 - gbw_eff) * s.ci.mean) : s.ci.mean;
+				const double lcb = 0.15 * s.ci.std_dev;
+				const double pol = static_cast<double>(s.root_pol_bonus) / (1.0 + double(s.visits) / 25.0);
+				const double pv_hyst = s.is_prev_pv ? 0.20 : 0.0;
+				return base - lcb + pol + pv_hyst;
+			};
 			std::sort(result.roots.begin(), result.roots.end(), [&](const ActionStats& a, const ActionStats& b) {
 				// 1) 绝对禁止选择必然当步顶死自杀的走法
 				if (a.defense.lethal_now != b.defense.lethal_now) return !a.defense.lethal_now;
@@ -1895,20 +1909,12 @@ public:
 					if (a.defense.clear != b.defense.clear) return a.defense.clear > b.defense.clear;
 					if (a.defense.post_roof != b.defense.post_roof) return a.defense.post_roof < b.defense.post_roof;
 				}
-				// 5) 同等生存保障下：确定性前缀的 best_v 为物理可复现的满 7 层下界证明，直接按最优线择优；
-				//    仅在随机分支（无确定性证明）时按可靠访问量 + 置信下界防噪
-				const double gbw = std::clamp(static_ctx.params.getbest_bv_w, 0.30, 1.0);
-				if (a.has_best && b.has_best) {
-					const double la = gbw * a.best_v + (1.0 - gbw) * a.ci.mean + static_cast<double>(a.root_pol_bonus);
-					const double lb = gbw * b.best_v + (1.0 - gbw) * b.ci.mean + static_cast<double>(b.root_pol_bonus);
-					if (std::abs(la - lb) > 1e-9) return la > lb;
-					return a.visits > b.visits;
-				}
+				// 5) 严格先验访问置信门控：未达 min_rel 的低访试探分支绝不可凭单次 best_v 抢劫高访主力分支！
 				const bool ra = a.visits >= min_rel, rb = b.visits >= min_rel;
 				if (ra != rb) return ra;
 				if (ra && rb) {
-					const double la = (a.has_best ? (gbw * a.best_v + (1.0 - gbw) * a.ci.mean) : (a.ci.mean - 0.15 * a.ci.std_dev)) + static_cast<double>(a.root_pol_bonus);
-					const double lb = (b.has_best ? (gbw * b.best_v + (1.0 - gbw) * b.ci.mean) : (b.ci.mean - 0.15 * b.ci.std_dev)) + static_cast<double>(b.root_pol_bonus);
+					const double la = score_root(a);
+					const double lb = score_root(b);
 					if (std::abs(la - lb) > 1e-9) return la > lb;
 				}
 				return a.visits > b.visits;
@@ -2019,10 +2025,12 @@ private:
 						out.parent = (ni == 0) ? kInvalidNode : remap[src[oi].parent];
 						out.first_child = kInvalidNode;
 						out.next_sibling = kInvalidNode;
-						// 跨步平移后新增 1 块已知预览，保留全部动作缓存（零重算）并清空旧视界 solved/best_v 避免跨视界错位
+						// 跨步平移后新增 1 块已知预览，保留全部动作缓存并重映射 pv_child，确保下回合优先复核既定主变！
 						out.solved = false;
 						out.has_best = false;
 						out.best_v = -1e30;
+						const std::uint32_t opv = src[oi].pv_child;
+						out.pv_child = (opv != kInvalidNode && opv < used) ? remap[opv] : kInvalidNode;
 						// 同步衰减访问计数 n（避免旧步 n=500+ 饿死新子节点与提前撑爆 eff_pw）
 						const std::size_t n_cap = (std::max)(std::size_t{ 2 }, inherit_n_cap);
 						out.n = (std::min)(out.n, n_cap);
@@ -2411,6 +2419,17 @@ private:
 							return nid;
 					}
 
+					// 优先复核上一步继承的主变子节点 pv_child（确保本步先在新 7 层视界下验证既定战术路线，杜绝无故遗忘主变！）
+					if (u.depth == 0 && p < 0.35 && u.pv_child != kInvalidNode) {
+						const TreeNode& pvc = arena[u.pv_child];
+						if (!pvc.dead && !pvc.solved && (!under_up || !any_safe || pvc.safe_vs_up)
+							&& !pvc.has_best) {
+							env.step(pvc.action);
+							cur_id = u.pv_child;
+							continue;
+						}
+					}
+
 					// 有限预算冷启动最小样本均衡（仅作用于有限前序采样，不设上限阻断且与永不关闭的 C10 anytime_eps 互补，
 					// 防止 100ms 有限预算下浅层单分支劫持 90% 算力而漏算多步 TSD/PC，对 n -> ∞ 渐近完备性零影响）
 					if (u.depth <= 2 && p < 0.72
@@ -2611,6 +2630,7 @@ private:
 
 			const auto [inh_n, inh_v, inh_md] = dyn.prepare_root(base_env, budget, root_board, root_prior,
 				static_cast<std::size_t>((std::max)(2, static_ctx.params.inherit_n_cap)));
+			const std::uint32_t inherited_pv_cid = (dyn.used > 0) ? dyn.arena()[0].pv_child : kInvalidNode;
 			inherited_nodes = inh_n;
 			inherited_visits = inh_v;
 			max_depth = inh_md;
@@ -2715,16 +2735,16 @@ private:
 				for (std::uint32_t cid = arena[lid].parent; cid != kInvalidNode; cid = arena[cid].parent) {
 					TreeNode& u = arena[cid];
 					double best_ch = -1e30;
-					bool found_ch = false;
+					std::uint32_t best_cid = kInvalidNode;
 					for (std::uint32_t ch_id = u.first_child; ch_id != kInvalidNode; ch_id = arena[ch_id].next_sibling) {
 						const TreeNode& ch = arena[ch_id];
 						if (!ch.dead && ch.has_best && ch.best_v > best_ch) {
 							best_ch = ch.best_v;
-							found_ch = true;
+							best_cid = ch_id;
 						}
 					}
-					if (found_ch) { u.best_v = best_ch; u.has_best = true; }
-					else { u.has_best = false; u.best_v = -1e30; }
+					if (best_cid != kInvalidNode) { u.best_v = best_ch; u.has_best = true; u.pv_child = best_cid; }
+					else { u.has_best = false; u.best_v = -1e30; u.pv_child = kInvalidNode; }
 					const double v_back = (det_leaf && u.has_best) ? (0.70 * u.best_v + 0.30 * r0) : r0;
 					u.belief.update(v_back);
 					u.n += 1;
@@ -2735,7 +2755,7 @@ private:
 			for (std::uint32_t cid = arena[rid].first_child; cid != kInvalidNode; cid = arena[cid].next_sibling) {
 				const TreeNode& ch = arena[cid];
 				++root_expanded;
-				stats.push_back(ActionStats{ ch.action, ch.n, ch.belief.ci95(), ch.belief, ch.dead, {}, ch.best_v, ch.has_best, ch.root_pol_bonus });
+				stats.push_back(ActionStats{ ch.action, ch.n, ch.belief.ci95(), ch.belief, ch.dead, {}, ch.best_v, ch.has_best, (cid == inherited_pv_cid), ch.root_pol_bonus });
 			}
 			pw::detail::flush_tt_stats();
 		}

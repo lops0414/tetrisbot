@@ -116,16 +116,16 @@ struct Weights {
 		return w;
 	}
 
-	// ---- 1) 地形轨：T-Slot / 复合槽 / PC 跑道 / 战略留子（已固化 Wave-1 120 局盲测冠军参数） ----
-	int tslot_safe[4] = { 452, 1156, 2971, 4657 };
-	int tslot_cheese[4] = { 130, 634, 1868, 3024 };
-	int compound_tslot_bonus = 1712; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）
-	int compound_bridge_bonus = 608; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
-	int tst_setup_bonus = 608;
-	int t_valley_safe = 66, t_valley_cheese = 32;
+	// ---- 1) 地形轨：T-Slot / 复合槽 / PC 跑道 / 战略留子（严控纸面槽分 <= 真实 TSD 引爆 52%，杜绝视界屯槽与废 T 盖帽） ----
+	int tslot_safe[4] = { 340, 880, 2150, 3400 };
+	int tslot_cheese[4] = { 100, 480, 1400, 2300 };
+	int compound_tslot_bonus = 1250; // 每层复合 T-Slot 链（STSD / Imperial Cross / DT / BT / C-Spin）
+	int compound_bridge_bonus = 450; // 1 层成型 T-Slot 下方已露出第 2 层屋檐的过渡桥梁奖励
+	int tst_setup_bonus = 480;
+	int t_valley_safe = 90, t_valley_cheese = 42;
 	int t_partial_overhang_relief = 320; // 单侧 T 槽屋檐成形时的空洞惩罚独立豁免，平滑预构 T2 梯度
 	int pc_runway[9] = { 0, 4800, 3000, 2050, 1400, 960, 660, 440, 280 };
-	int hold_t_reserve = 355, hold_i_reserve = 195;
+	int hold_t_reserve = 520, hold_i_reserve = 195;
 
 	// ---- 2) 地形轨：高度与出生区安全 ----
 	int height_safe = -46, height_cheese = -59, height_critical = -71;
@@ -161,8 +161,8 @@ struct Weights {
 	int combo_safe = 442, combo_cheese = 400, combo_tetris = 733;
 	int b2b_hit_safe = 583, b2b_hit_cheese = 434;
 	int b2b_break_safe = -410, b2b_break_cheese = -236;
-	int t_penalty_safe = -591, t_penalty_cheese = -199;
-	int i_penalty = -188, hold_penalty = -6, sent_weight = 552;
+	int t_penalty_safe = -920, t_penalty_cheese = -380;
+	int i_penalty = -188, hold_penalty = -28, sent_weight = 552;
 	int soft_drop_base = -45, soft_drop_step = -5, soft_drop_cap = -120;
 	int low_burn_bonus = 45;
 };
@@ -881,8 +881,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (tier == 0) acc += clean_board ? w.b2b_break_safe : (w.b2b_break_safe / 2);
 		else acc += w.b2b_break_cheese;
 	}
-	// 严格 waste-T/I 评估（PC 跑道与保 B2B 的 T1 豁免，避免开局 4 行 PC 因惩罚 T/I 自毁）
-	const bool on_pc_runway = (!pc && mh <= 4 && pre_pend == 0 && post_raw_holes == 0);
+	// 严格 waste-T/I 评估（修复开局/低盘面 mh<=4 无条件 /6 废 T 绕过漏洞！仅极低无洞真 PC 窗口允许减半）
+	const bool on_pc_runway = (!pc && mh <= 3 && pre_pend == 0 && post_raw_holes == 0);
 	const bool combo_ext_t = (clear > 0 && nren >= 4);
 	const bool combo_ext_i = (clear > 0 && nren >= 2);
 	if (!pc && !need_downstack) {
@@ -896,12 +896,12 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 			}
 			else if (!(spin == 2 && clear >= 2)) {
 				const int base_tp = (tier == 0 ? w.t_penalty_safe : (w.t_penalty_safe * 4 / 5));
-				acc += on_pc_runway ? (base_tp / 6) : base_tp;
+				acc += on_pc_runway ? (base_tp / 2) : base_tp;
 			}
 		}
 		if (!combo_ext_i && land.type == Piece::I && clear < 4) {
 			const int base_ip = (tier == 0 ? w.i_penalty : (w.i_penalty * 4 / 5));
-			acc += on_pc_runway ? (base_ip / 6) : base_ip;
+			acc += on_pc_runway ? (base_ip / 2) : base_ip;
 		}
 	}
 	else if (!pc && tier == 1 && !combo_ext_t) {
@@ -920,14 +920,18 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
 	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true) noexcept {
+	// 修复“幻影 bag_mask 永含 T”漏洞：若 hold/cur/next_q 均无 T，严禁虚报 t_dist=6 (0.87) 与 t_supply=1，
+	// 直接将纸面槽折价压低至 0.46，彻底终结“用刚拿到的 T 去盖屋檐换高额纸面 T-Slot”！
 	const int t_dist = [&]() noexcept {
 		if (hold_p == Piece::T || cur_p == Piece::T) return 0;
 		if (const auto it = std::ranges::find(next_q, Piece::T); it != next_q.end())
 			return static_cast<int>(it - next_q.begin()) + 1;
-		return ((bag_mask & (1u << piece_id(Piece::T))) != 0u) ? 6 : 9;
+		return 8;
 	}();
 	const bool has_t_next = (t_dist <= 5);
-	const double t_prox = std::clamp(1.26 - 0.065 * double(t_dist), 0.68, 1.26);
+	const double t_prox = has_t_next
+		? std::clamp(1.26 - 0.065 * double(t_dist), 0.85, 1.26)
+		: 0.46;
 	const int tier = detail::tier_of(eff_mh, rem_garb, w);
 	const int crit_h = w.critical_height;
 	const int cheese_h = w.cheese_height;
@@ -937,7 +941,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	const int safe_cap_h = (std::max)(4, crit_h - 4);
 	const int danger_start_h = (std::max)(3, crit_h - 7);
 
-	const int t_supply = (hold_p == Piece::T ? 1 : 0) + ((has_t_next || ((bag_mask & (1u << piece_id(Piece::T))) != 0u)) ? 1 : 0);
+	const int t_supply = (hold_p == Piece::T ? 1 : 0) + (has_t_next ? 1 : 0);
 	const int ts_iters = (tier == 2) ? 0 : (std::min)(max_ts_iters, (tier == 1 ? 2 : 3));
 	const int cur_id = piece_id(cur_p), hold_id = piece_id(hold_p);
 	int pc_need = 0;
