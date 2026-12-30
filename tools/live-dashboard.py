@@ -525,15 +525,39 @@ def poll_gpu_loop():
         time.sleep(1.5)
 
 
-def get_lan_ip() -> str:
+def get_lan_ips() -> list[str]:
+    ips: list[str] = []
+    # 1) Enumerate all non-loopback IPv4 addresses bound on this host
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith(("127.", "169.254.")) and ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    # 2) Also probe default-route outbound IP
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         ip = s.getsockname()[0]
         s.close()
-        return ip
+        if ip and not ip.startswith(("127.", "169.254.")) and ip not in ips:
+            ips.append(ip)
     except Exception:
-        return "127.0.0.1"
+        pass
+    # Prefer typical physical LAN subnets (192.168.x.x -> 10.x.x.x -> others/virtual)
+    def _rank(ip: str) -> tuple[int, str]:
+        if ip.startswith("192.168."):
+            return (0, ip)
+        if ip.startswith("10."):
+            return (1, ip)
+        return (2, ip)
+    ips.sort(key=_rank)
+    return ips or ["127.0.0.1"]
+
+
+def get_lan_ip() -> str:
+    return get_lan_ips()[0]
 
 
 def read_json(path: Path):
@@ -740,8 +764,9 @@ def main():
     BATTLEFIELD = ContinuousBattlefield(Handler.run_dir, Handler.live_path)
     BATTLEFIELD.start()
     threading.Thread(target=poll_gpu_loop, daemon=True).start()
-    lan_ip = get_lan_ip()
-    print(f"Dashboard listening on http://127.0.0.1:{a.port}/ and http://{lan_ip}:{a.port}/", flush=True)
+    lan_ips = get_lan_ips()
+    urls = [f"http://127.0.0.1:{a.port}/"] + [f"http://{ip}:{a.port}/" for ip in lan_ips if ip != "127.0.0.1"]
+    print(f"Dashboard listening on {a.host}:{a.port} -> " + " | ".join(urls), flush=True)
     QuietServer((a.host, a.port), Handler).serve_forever()
 
 
