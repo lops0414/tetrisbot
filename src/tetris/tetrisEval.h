@@ -687,16 +687,25 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 
 		TetrisMap next_map = cur_map;
 		const int cl = static_cast<int>(piece->attach(next_map));
-		info.has_roof = true;
 		if (cl >= 2) {
+			info.has_roof = true;
 			++info.count;
 			if (cl == 2) ++info.t2_slots;
 			else ++info.t3_slots;
 			work = next_map; // 迭代更新虚拟棋盘，探测下层自然形成的复合 T-Slot！
 		}
 		else {
-			++info.partial_roof;
-			info.partial_lines = cl;
+			// 半成型屋檐严格校验：T-stem 下方坐实地板（禁止深坑上方悬空假屋檐）且屋檐顶未被深埋（top <= y + 4）
+			const bool grounded = (piece->getDrop(cur_map) == 0)
+				&& (piece->rs != 2 || piece->y <= 0 || cur_map(piece->x + 1, piece->y - 1));
+			const bool unburied = (piece->x >= 0 && piece->x + 2 < kBoardW
+				&& cur_map.top[piece->x] <= piece->y + 4
+				&& cur_map.top[piece->x + 2] <= piece->y + 4);
+			if (grounded && unburied) {
+				info.has_roof = true;
+				++info.partial_roof;
+				info.partial_lines = cl;
+			}
 			break;
 		}
 	}
@@ -721,20 +730,33 @@ inline bool has_tst_setup_map(const TetrisMap& cb, const int h[10], int max_base
 	});
 }
 
+// 几何分离式评估置换表：16 字节严格对齐（256KB 常驻 L2 缓存，零跨缓存行），
+// 仅按 (nm.data, tier, ts_iters, crit_h, weights_sig) 缓存纯盘面几何特征与 T-Slot
 struct EvalTT {
-	static constexpr std::size_t kSize = 32768, kMask = kSize - 1;
-	struct Entry { std::uint64_t key = 0; int val = 0; std::uint8_t special = 0; };
+	static constexpr std::size_t kSize = 16384, kMask = kSize - 1;
+	struct GeomVal {
+		std::int16_t geom_score = 0;
+		std::int16_t ts_base_raw = 0;
+		std::uint8_t maxh_w = 0;
+		std::uint8_t raw_spawn_h = 0;
+		std::uint8_t ts_meta = 0; // low4: ts_count, high4: ts_compound
+		std::uint8_t flags = 0;   // bit0:has_roof, bit1:has_partial_roof, bit2:tst_setup, bit3:zero_cavities
+	};
+	struct alignas(16) Entry {
+		std::uint64_t key = 0;
+		GeomVal val{};
+	};
 	std::array<Entry, kSize> tab{};
 	std::uint64_t lookups = 0, hits = 0;
 	void clear() noexcept { tab.fill(Entry{}); }
-	bool probe(std::uint64_t k, int& out, bool& out_sp) noexcept {
+	bool probe(std::uint64_t k, GeomVal& out) noexcept {
 		++lookups;
 		const auto& e = tab[k & kMask];
-		if (e.key == k) { ++hits; out = e.val; out_sp = (e.special != 0U); return true; }
+		if (e.key == k) { ++hits; out = e.val; return true; }
 		return false;
 	}
-	void store(std::uint64_t k, int v, bool sp) noexcept {
-		tab[k & kMask] = { k, v, sp ? std::uint8_t{ 1 } : std::uint8_t{ 0 } };
+	void store(std::uint64_t k, const GeomVal& v) noexcept {
+		tab[k & kMask] = { k, v };
 	}
 };
 
@@ -920,18 +942,30 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
 	int max_ts_iters = 3, const detail::FastHoleStats* pre_hs = nullptr, bool use_tt = true) noexcept {
-	// 修复“幻影 bag_mask 永含 T”漏洞：若 hold/cur/next_q 均无 T，严禁虚报 t_dist=6 (0.87) 与 t_supply=1，
-	// 直接将纸面槽折价压低至 0.46，彻底终结“用刚拿到的 T 去盖屋檐换高额纸面 T-Slot”！
-	const int t_dist = [&]() noexcept {
-		if (hold_p == Piece::T || cur_p == Piece::T) return 0;
-		if (const auto it = std::ranges::find(next_q, Piece::T); it != next_q.end())
-			return static_cast<int>(it - next_q.begin()) + 1;
-		return 8;
-	}();
+	// 严格区分“已证实无 T（防废 T 盖帽 -> 0.46）”与“深度视界未知 Piece::None（7-Bag 温和折价，既防深度囤槽又消除 -22pt 断崖）”
+	int t_dist = 8;
+	int known_non_t = 0;
+	if (hold_p == Piece::T || cur_p == Piece::T) {
+		t_dist = 0;
+	}
+	else {
+		if (cur_p != Piece::None) ++known_non_t;
+		for (int i = 0; i < 5; ++i) {
+			if (next_q[i] == Piece::T) { t_dist = i + 1; break; }
+			if (next_q[i] == Piece::None) break;
+			++known_non_t;
+		}
+	}
 	const bool has_t_next = (t_dist <= 5);
-	const double t_prox = has_t_next
-		? std::clamp(1.26 - 0.065 * double(t_dist), 0.85, 1.26)
-		: 0.46;
+	const double t_prox = [&]() noexcept {
+		if (has_t_next) return std::clamp(1.26 - 0.065 * double(t_dist), 0.85, 1.26);
+		if (known_non_t >= 4) return 0.46; // 明确已知未来 4~6 块均无 T：严格压低纸面槽防废 T
+		// 视界末尾 Piece::None：按 7-Bag 剩余是否可能含 T 温和折价（不过度高估未引爆纸面槽导致堆高）
+		const bool t_in_bag = ((bag_mask & (1u << 2)) != 0u);
+		static constexpr double kUnkInBag[4] = { 0.74, 0.68, 0.60, 0.52 };
+		static constexpr double kUnkNoBag[4] = { 0.58, 0.54, 0.50, 0.48 };
+		return (t_in_bag ? kUnkInBag : kUnkNoBag)[std::clamp(known_non_t, 0, 3)];
+	}();
 	const int tier = detail::tier_of(eff_mh, rem_garb, w);
 	const int crit_h = w.critical_height;
 	const int cheese_h = w.cheese_height;
@@ -953,83 +987,151 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 
 	const int eff_ren_leaf = (w.leaf_combo_bonus != 0 && ren >= 2) ? (std::min)(7, ren) : 0;
 	const unsigned eff_b2b_leaf = (w.leaf_b2b_bonus != 0 && b2b) ? 1U : 0U;
+
+	detail::EvalTT::GeomVal geom{};
+	bool geom_hit = false;
 	std::uint64_t key = 0ULL;
 	if (use_tt) {
-		// 紧凑且完备的缓存键：编码全部影响叶地形轨评估的状态（含叶续 b2b/combo 与 out_special 同步缓存）
-		const unsigned hold_ti = (hold_p == Piece::T) ? 1U : (hold_p == Piece::I ? 2U : 0U);
-		const std::uint64_t ctx = (std::uint64_t((std::min)(31, rem_garb)) << 0)
-			| (std::uint64_t(t_supply) << 5)
-			| (std::uint64_t(pc_need) << 8)
-			| (std::uint64_t((std::min)(31, eff_mh)) << 12)
-			| (std::uint64_t(tier) << 17)
-			| (std::uint64_t((std::min)(31, crit_h)) << 19)
-			| (std::uint64_t(ts_iters & 3) << 24)
-			| (std::uint64_t((std::min)(15, t_dist)) << 26)
-			| (std::uint64_t(hold_ti) << 30)
-			| (std::uint64_t((std::min)(31, cheese_h)) << 32)
-			| (std::uint64_t(eff_b2b_leaf) << 37)
-			| (std::uint64_t(eff_ren_leaf) << 38);
+		// 仅编码影响纯几何特征与 T-Slot 扫描的盘面参数（与 t_dist/hold/b2b/combo/rem_garb/eff_mh 解耦，跨步全深度高命中！）
+		const std::uint64_t w_sig = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(w.cavities_safe)) * 0x9E3779B1ULL)
+			^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(w.overhangs_safe)) * 0x85EBCA77ULL)
+			^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(w.tslot_safe[2])) * 0xC2B2AE3DULL)
+			^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(w.open_well_bonus)) * 0x27D4EB2FULL)
+			^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(w.t_partial_overhang_relief)) * 0x165667B1ULL);
+		const std::uint64_t ctx = (std::uint64_t(tier) << 0)
+			| (std::uint64_t(ts_iters & 3) << 2)
+			| (std::uint64_t((std::min)(31, crit_h)) << 4)
+			| (std::uint64_t((std::min)(31, cheese_h)) << 9)
+			| ((w_sig & 0xFFFFFFFFULL) << 16);
 		key = nm.hash64(ctx);
-		int cached = 0;
-		bool cached_sp = false;
-		if (detail::tls_tt.probe(key, cached, cached_sp)) {
-			if (out_special) *out_special = cached_sp;
-			return cached;
-		}
+		geom_hit = detail::tls_tt.probe(key, geom);
 	}
 
-	double score = 0.0;
-	const std::uint16_t roof_hcols = (ts_iters > 0 && nm.roof >= 2)
-		? (pre_hs ? pre_hs->roof_hcols : detail::roof_cols_mask(nm))
-		: std::uint16_t{ 0U };
+	if (!geom_hit) {
+		const std::uint16_t roof_hcols = (ts_iters > 0 && nm.roof >= 2)
+			? (pre_hs ? pre_hs->roof_hcols : detail::roof_cols_mask(nm))
+			: std::uint16_t{ 0U };
 
-	TSlotInfo ts_info{};
-	TetrisMap work_copy{};
-	const TetrisMap* work_ptr = &nm;
-	// 无损屋檐预过滤：tslot_tsd/tst 均严格要求至少存在 1 个带屋顶封闭空洞，无屋檐时零拷贝直接跳过
-	if (ts_iters > 0 && nm.roof >= 2 && roof_hcols != 0U) {
-		ts_info = detail::scan_tslots_impl(nm, work_copy, ts_iters, roof_hcols);
-		if (ts_info.count > 0) work_ptr = &work_copy;
-		const int* tab = (tier == 1) ? w.tslot_cheese : w.tslot_safe;
-		double ts_bonus = double(ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3]) * t_prox;
-		if (ts_info.partial_roof > 0) {
-			ts_bonus += double(tab[std::clamp(ts_info.partial_lines, 0, 1)] + w.t_partial_overhang_relief) * t_prox;
+		TSlotInfo ts_info{};
+		TetrisMap work_copy{};
+		const TetrisMap* work_ptr = &nm;
+		int ts_base_raw = 0;
+		// 无损屋檐预过滤：tslot_tsd/tst 均严格要求至少存在 1 个带屋顶封闭空洞，无屋檐时零拷贝直接跳过
+		if (ts_iters > 0 && nm.roof >= 2 && roof_hcols != 0U) {
+			ts_info = detail::scan_tslots_impl(nm, work_copy, ts_iters, roof_hcols);
+			if (ts_info.count > 0) work_ptr = &work_copy;
+			const int* tab = (tier == 1) ? w.tslot_cheese : w.tslot_safe;
+			ts_base_raw = ts_info.t2_slots * tab[2] + ts_info.t3_slots * tab[3];
+			if (ts_info.partial_roof > 0) {
+				// 经过 grounded + unburied 严格过滤的合法半成型屋檐恢复平滑 TSD 预构梯度，保住 T2/T3 产能
+				ts_base_raw += tab[std::clamp(ts_info.partial_lines, 0, 1)] + w.t_partial_overhang_relief;
+			}
 		}
-		// SwiGLU 自门控复合 T-Slot 奖励：仅在确实命中复合/桥梁 T-Slot 时才计算 sigmoid
-		if (ts_info.compound > 0) {
+
+		const TetrisMap& work = *work_ptr;
+		const int* h = work.top;
+		const bool tst_setup = (tier == 0 && ts_iters >= 2 && ts_info.count == 0
+			&& (work_ptr != &nm || roof_hcols != 0U) && detail::has_tst_setup_map(work, h, danger_start_h));
+
+		int gscore = 0;
+		if (tier < 2 && !ts_info.has_roof) {
+			const int valleys = static_cast<int>(std::ranges::count_if(detail::kInnerCols, [&](int x) noexcept {
+				return h[x - 1] >= h[x] + 1 && h[x + 1] >= h[x] + 1
+					&& (std::min)(h[x - 1], h[x + 1]) - h[x] == 1
+					&& !work.is_occupied(x, h[x]);
+			}));
+			gscore += (tier == 0 ? w.t_valley_safe : w.t_valley_cheese) * (std::min)(valleys, 2);
+		}
+
+		const int maxh_w = work.roof;
+		const int raw_spawn_h = std::ranges::max(std::views::counted(h + 3, 4));
+
+		// 2) 横纵光滑度、主开井奖励与孤立次级井（纯正交，主开井与横向翻转解耦）
+		const auto [well_d, wx] = detail::get_well_raw(work.data, h);
+		gscore += (tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w);
+		if (tier < 2 && well_d > 0 && w.open_well_bonus != 0) {
+			const int eff_wd = (std::min)(4, well_d);
+			gscore += (tier == 0 ? w.open_well_bonus : (w.open_well_bonus / 2)) * eff_wd;
+		}
+		gscore += detail::tier_pick(tier, w.vert_trans_safe, w.vert_trans_cheese, w.vert_trans_critical)
+			* detail::get_vert_trans_excess_raw(work.data, maxh_w);
+		if (!ts_info.has_roof && !tst_setup) {
+			if (const int sec_well = detail::get_sec_well_sum_raw(work.data, h, wx, maxh_w); sec_well > 0)
+				gscore += detail::tier_pick(tier, w.sec_well_safe, w.sec_well_cheese, w.sec_well_critical) * sec_well;
+		}
+
+		// 3) 正交空洞与掩埋深度（已吸收冗余 cover，消除多头叠加）
+		const std::uint64_t* pre_c9 = (pre_hs && work_ptr == &nm) ? &pre_hs->clean9_rows : nullptr;
+		const std::uint16_t pre_eh = (pre_hs && work_ptr == &nm) ? pre_hs->empty_hcols : 0x3FFU;
+		const auto hm = detail::get_hole_metrics_raw(work.data, h, wx, pre_c9, pre_eh);
+		gscore += detail::tier_pick(tier, w.cavities_safe, w.cavities_cheese, w.cavities_critical) * hm.cavities
+			+ detail::tier_pick(tier, w.hole_lines_safe, w.hole_lines_cheese, w.hole_lines_critical) * hm.hole_lines
+			+ detail::tier_pick(tier, w.overhangs_safe, w.overhangs_cheese, w.overhangs_critical) * hm.overhangs
+			+ detail::tier_pick(tier, w.blocker_safe, w.blocker_cheese, w.blocker_critical) * hm.top_blocker
+			+ detail::tier_pick(tier, w.extra_blocker_safe, w.extra_blocker_cheese, w.extra_blocker_critical) * hm.extra_blocker;
+
+		// 5) 洁净 9/10 行（垃圾井/消行井）可及性
+		if (hm.garb_blk > 0) {
+			gscore += detail::tier_pick(tier, w.garb_blk_safe, w.garb_blk_cheese, w.garb_blk_critical) * hm.garb_blk;
+		}
+		else if (tier >= 1 || hm.cavities > 0) {
+			const std::uint64_t c9 = pre_c9 ? *pre_c9 : detail::clean9_rows_mask(work.data);
+			if (c9) {
+				const int top_g = 63 - std::countl_zero(c9);
+				if (top_g < maxh_w) {
+					if (const auto it = std::ranges::find_if(detail::kCols, [&](int x) noexcept {
+						return ((work.data[x] >> top_g) & 1ULL) == 0ULL;
+					}); it != detail::kCols.end() && h[*it] <= top_g)
+						gscore += detail::tier_pick(tier, w.garb_open_safe, w.garb_open_cheese, w.garb_open_critical);
+				}
+			}
+		}
+
+		geom.geom_score = static_cast<std::int16_t>(std::clamp(gscore, -32000, 32000));
+		geom.ts_base_raw = static_cast<std::int16_t>(std::clamp(ts_base_raw, -32000, 32000));
+		geom.maxh_w = static_cast<std::uint8_t>(std::clamp(maxh_w, 0, 63));
+		geom.raw_spawn_h = static_cast<std::uint8_t>(std::clamp(raw_spawn_h, 0, 63));
+		geom.ts_meta = static_cast<std::uint8_t>((std::clamp(ts_info.count, 0, 15) & 0xF)
+			| ((std::clamp(ts_info.compound, 0, 15) & 0xF) << 4));
+		geom.flags = static_cast<std::uint8_t>((ts_info.has_roof ? 1U : 0U)
+			| (ts_info.partial_roof > 0 ? 2U : 0U)
+			| (tst_setup ? 4U : 0U)
+			| (hm.cavities == 0 ? 8U : 0U));
+		if (use_tt) detail::tls_tt.store(key, geom);
+	}
+
+	const int ts_count = static_cast<int>(geom.ts_meta & 0xFU);
+	const int ts_compound = static_cast<int>((geom.ts_meta >> 4) & 0xFU);
+	const bool has_roof = (geom.flags & 1U) != 0U;
+	const bool has_partial = (geom.flags & 2U) != 0U;
+	const bool tst_setup = (geom.flags & 4U) != 0U;
+	const bool zero_cavities = (geom.flags & 8U) != 0U;
+	const bool is_special = (has_roof || ts_compound > 0 || tst_setup || pc_need > 0);
+	if (out_special) *out_special = is_special;
+
+	// 表外 O(1) 叠加全部动态上下文项（t_prox/t_supply/高度/垃圾/Hold/B2B/Combo/PC跑道）
+	double score = double(geom.geom_score);
+	if (geom.ts_base_raw != 0 || ts_compound > 0 || ts_count > 0) {
+		double ts_bonus = double(geom.ts_base_raw) * t_prox;
+		if (ts_compound > 0) {
 			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
-			ts_bonus += double(w.compound_tslot_bonus) * detail::silu(double(ts_info.compound)) * safe_gate * t_prox;
+			ts_bonus += double(w.compound_tslot_bonus) * detail::silu(double(ts_compound)) * safe_gate * t_prox;
 		}
-		else if (ts_info.count >= 1 && ts_info.partial_roof > 0) {
+		else if (ts_count >= 1 && has_partial) {
 			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
 			ts_bonus += double(w.compound_bridge_bonus) * safe_gate * t_prox;
 		}
-		if (t_supply > 0 && ts_info.count > 0) ts_bonus += 60.0 * double((std::min)(t_supply, ts_info.count));
+		if (t_supply > 0 && ts_count > 0)
+			ts_bonus += 60.0 * double((std::min)(t_supply, ts_count));
 		score += ts_bonus;
 	}
+	if (tier < 2 && !has_roof && tst_setup) score += double(w.tst_setup_bonus) * t_prox;
 
-	const TetrisMap& work = *work_ptr;
-	const int* h = work.top;
-	const bool tst_setup = (tier == 0 && ts_iters >= 2 && ts_info.count == 0
-		&& (work_ptr != &nm || roof_hcols != 0U) && detail::has_tst_setup_map(work, h, danger_start_h));
-	const bool is_special = (ts_info.has_roof || ts_info.compound > 0 || tst_setup || pc_need > 0);
-	if (out_special) *out_special = is_special;
-
-	if (tier < 2 && !ts_info.has_roof) {
-		const int valleys = static_cast<int>(std::ranges::count_if(detail::kInnerCols, [&](int x) noexcept {
-			return h[x - 1] >= h[x] + 1 && h[x + 1] >= h[x] + 1
-				&& (std::min)(h[x - 1], h[x + 1]) - h[x] == 1
-				&& !work.is_occupied(x, h[x]);
-		}));
-		score += double((tier == 0 ? w.t_valley_safe : w.t_valley_cheese) * (std::min)(valleys, 2));
-		if (tst_setup) score += double(w.tst_setup_bonus) * t_prox;
-	}
-
-	const int maxh_w = work.roof;
+	// 1) 高度与出生区抗爆发二次方护栏（计入虚拟上涨垃圾高度 risen_garb，消除中列高压盲区！）
+	const int maxh_w = static_cast<int>(geom.maxh_w);
 	const int mh = (std::max)(eff_mh, maxh_w);
-	const int spawn_h = std::ranges::max(std::views::counted(h + 3, 4));
-
-	// 1) 高度与出生区抗爆发二次方护栏
+	const int risen_garb = (std::max)(0, eff_mh - nm.roof);
+	const int spawn_h = static_cast<int>(geom.raw_spawn_h) + risen_garb;
 	score += double(detail::tier_pick(tier, w.height_safe, w.height_cheese, w.height_critical) * mh
 		+ (mh > over_mid_h ? w.height_over_mid * (mh - over_mid_h) : 0)
 		+ (mh > over_crit_h ? w.height_over_crit * (mh - over_crit_h) : 0)
@@ -1039,30 +1141,6 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		const double sd = double(spawn_h - spawn_warn_h);
 		score -= 160.0 * sd * sd;
 	}
-
-	// 2) 横纵光滑度、主开井奖励与孤立次级井（纯正交，主开井与横向翻转解耦）
-	const auto [well_d, wx] = detail::get_well_raw(work.data, h);
-	score += double((tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w));
-	if (tier < 2 && well_d > 0 && w.open_well_bonus != 0) {
-		const int eff_wd = (std::min)(4, well_d);
-		score += double((tier == 0 ? w.open_well_bonus : (w.open_well_bonus / 2)) * eff_wd);
-	}
-	score += double(detail::tier_pick(tier, w.vert_trans_safe, w.vert_trans_cheese, w.vert_trans_critical)
-		* detail::get_vert_trans_excess_raw(work.data, maxh_w));
-	if (!ts_info.has_roof && !tst_setup) {
-		if (const int sec_well = detail::get_sec_well_sum_raw(work.data, h, wx, maxh_w); sec_well > 0)
-			score += double(detail::tier_pick(tier, w.sec_well_safe, w.sec_well_cheese, w.sec_well_critical) * sec_well);
-	}
-
-	// 3) 正交空洞与掩埋深度（已吸收冗余 cover，消除多头叠加）
-	const std::uint64_t* pre_c9 = (pre_hs && work_ptr == &nm) ? &pre_hs->clean9_rows : nullptr;
-	const std::uint16_t pre_eh = (pre_hs && work_ptr == &nm) ? pre_hs->empty_hcols : 0x3FFU;
-	const auto hm = detail::get_hole_metrics_raw(work.data, h, wx, pre_c9, pre_eh);
-	score += double(detail::tier_pick(tier, w.cavities_safe, w.cavities_cheese, w.cavities_critical) * hm.cavities
-		+ detail::tier_pick(tier, w.hole_lines_safe, w.hole_lines_cheese, w.hole_lines_critical) * hm.hole_lines
-		+ detail::tier_pick(tier, w.overhangs_safe, w.overhangs_cheese, w.overhangs_critical) * hm.overhangs
-		+ detail::tier_pick(tier, w.blocker_safe, w.blocker_cheese, w.blocker_critical) * hm.top_blocker
-		+ detail::tier_pick(tier, w.extra_blocker_safe, w.extra_blocker_cheese, w.extra_blocker_critical) * hm.extra_blocker);
 
 	// 4) 战略暂存与视界叶续价值（保 T/I + 叶节点保 B2B / 连击延续势能）
 	if (tier < 2) {
@@ -1074,29 +1152,10 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		score += double(w.leaf_combo_bonus * (eff_ren_leaf - 1));
 	}
 
-	// 5) 洁净 9/10 行（垃圾井/消行井）可及性
-	if (hm.garb_blk > 0) {
-		score += double(detail::tier_pick(tier, w.garb_blk_safe, w.garb_blk_cheese, w.garb_blk_critical) * hm.garb_blk);
-	}
-	else if (tier >= 1 || hm.cavities > 0) {
-		const std::uint64_t c9 = pre_c9 ? *pre_c9 : detail::clean9_rows_mask(work.data);
-		if (c9) {
-			const int top_g = 63 - std::countl_zero(c9);
-			if (top_g < maxh_w) {
-				if (const auto it = std::ranges::find_if(detail::kCols, [&](int x) noexcept {
-					return ((work.data[x] >> top_g) & 1ULL) == 0ULL;
-				}); it != detail::kCols.end() && h[*it] <= top_g)
-					score += double(detail::tier_pick(tier, w.garb_open_safe, w.garb_open_cheese, w.garb_open_critical));
-			}
-		}
-	}
-
 	// 6) PC 跑道势能
-	if (pc_need > 0 && hm.cavities == 0) score += double(w.pc_runway[std::clamp(pc_need, 0, 8)]);
+	if (pc_need > 0 && zero_cavities) score += double(w.pc_runway[std::clamp(pc_need, 0, 8)]);
 
-	const int iscore = static_cast<int>(std::llround(score));
-	if (use_tt) detail::tls_tt.store(key, iscore, is_special);
-	return double(iscore);
+	return double(static_cast<int>(std::llround(score)));
 }
 
 inline double evaluate_board(const Board& cb, int eff_mh, bool b2b, int ren, int rem_garb,

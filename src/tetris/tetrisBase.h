@@ -659,9 +659,13 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 
 	// 2. 位并行可达性扩张（Open-Sky 加速 + 精确不动点迭代 + 零开销硬降可达快照）
 	std::uint64_t reach[4][12]{};
-	std::uint64_t hd_reach[4][12]{};
-	std::uint64_t rot_reach[4][12]{};
-	std::uint64_t k4_reach[4][12]{};
+	std::uint64_t hd_reach[4][12];
+	std::uint64_t rot_reach[4][12];
+	std::uint64_t k4_reach[4][12];
+	if (is_t) {
+		std::memset(rot_reach, 0, sizeof(rot_reach));
+		std::memset(k4_reach, 0, sizeof(k4_reach));
+	}
 	bool has_hd_reach = false;
 
 	// 若出生高度高于屋顶，顶部开放区所有列与旋转态一步到位可达（即精确纯 HardDrop 可达集）
@@ -677,6 +681,9 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 					reach[r][ix] = col_r;
 					hd_reach[r][ix] = col_r;
 				}
+				else {
+					hd_reach[r][ix] = 0ULL;
+				}
 			}
 		}
 		has_hd_reach = true;
@@ -686,12 +693,37 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 	}
 
 	bool skip_fixpoint = false;
-	if (has_hd_reach && !is_t) {
+	std::uint64_t near_unreach[12]{};
+	const bool use_unreach_mask = has_hd_reach && !is_t;
+	if (use_unreach_mask) {
+		std::uint64_t unreach_col[12]{};
 		std::uint64_t unreached_all = 0ULL;
-		for (int r = 0; r < nr; ++r)
-			for (int x = xmin[r]; x <= xmax[r]; ++x)
-				unreached_all |= (valid[r][x + kXBias] & ~reach[r][x + kXBias]);
+		for (int r = 0; r < nr; ++r) {
+			for (int x = xmin[r]; x <= xmax[r]; ++x) {
+				const int ix = x + kXBias;
+				const std::uint64_t u = valid[r][ix] & ~reach[r][ix];
+				unreach_col[ix] |= u;
+				unreached_all |= u;
+			}
+		}
 		skip_fixpoint = (unreached_all == 0ULL);
+		if (!skip_fixpoint) {
+			// 100% 比特精确邻域掩码：所有 90°/180° SRS 踢墙满足 |dx|<=2, |dy|<=2，
+			// 且 reach 单调递增（unreached 单调递减），远离未达位的非 T 旋转不可能产生新位
+			std::uint64_t vd[12]{};
+			for (int ix = 0; ix < 12; ++ix) {
+				const std::uint64_t u = unreach_col[ix];
+				vd[ix] = u | (u << 1) | (u << 2) | (u >> 1) | (u >> 2);
+			}
+			for (int ix = 0; ix < 12; ++ix) {
+				std::uint64_t m = vd[ix];
+				if (ix >= 1) m |= vd[ix - 1];
+				if (ix >= 2) m |= vd[ix - 2];
+				if (ix + 1 < 12) m |= vd[ix + 1];
+				if (ix + 2 < 12) m |= vd[ix + 2];
+				near_unreach[ix] = m;
+			}
+		}
 	}
 
 	if (skip_fixpoint) {
@@ -738,7 +770,8 @@ inline int enumerate(const TetrisMap& map, const TetrisNode& start, TetrisNode* 
 			for (int r = 0; r < 4; ++r) {
 				for (int x = xmin[r]; x <= xmax[r]; ++x) {
 					const int ix = x + kXBias;
-					const std::uint64_t frontier = (reach[r][ix] & low_mask) & ~rotated[r][ix];
+					const std::uint64_t mask = use_unreach_mask ? (low_mask & near_unreach[ix]) : low_mask;
+					const std::uint64_t frontier = (reach[r][ix] & mask) & ~rotated[r][ix];
 					if (!frontier) continue;
 					rotated[r][ix] |= frontier;
 					for (int cw = 0; cw < 2; ++cw) {

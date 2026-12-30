@@ -1145,6 +1145,224 @@ void test_pw_hbts_asymptotic_completeness() {
 	}
 }
 
+// ============================================================================
+//  PW-HBTS-MCTS 专项逻辑与性能回归测试组（严守 RULE-12 / RULE-15）
+// ============================================================================
+void test_pw_hbts_node_layout_and_perf() {
+	// 1) 节点内存布局硬约束：防止冷缓存回流 TreeNode 导致 L2 缓存退化（原 1840 B -> 120 B）
+	static_assert(TreeContext::kTreeNodeBytes <= 192, "TreeNode 必须保持冷热分离紧凑布局 (<= 192 B)");
+
+	// 2) 100ms 单核实战搜索吞吐底线 + 几何分离 EvalTT 命中率验证
+	pw::clear_eval_tt();
+	TetrisMap open_map(10, 40);
+	const std::vector<Piece> bag_open{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+	pw::TetrisEnv env(open_map, Piece::Z, Piece::None, true, bag_open, 0, 0, 0, kDefaultDySpawn, 20261231u);
+	TreeContext tree;
+	StaticSearchContext cfg{};
+	cfg.budget = 50000;
+	cfg.seed = 20261231u;
+	const auto res = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+	aver::verify(res.found && res.sims >= 400,
+		"PW-HBTS 100ms 单核搜索吞吐回归：sims 必须 >= 400");
+	aver::verify(pw::eval_tt_hit_rate() > 10.0,
+		"几何分离 EvalTT 命中率回归：100ms 搜索命中率必须 > 10%");
+}
+
+void test_pw_hbts_belief_and_c5_calibration() {
+	// 1) Belief<true> 先验方差校准 + 移除永久 0.25*var0 噪声地板（n -> ∞ 时方差必须真实收缩）
+	pw::Belief<true> b{};
+	b.init_root();
+	aver::verify(b.var0 <= 100.0, "Belief<true> 根先验 var0 必须校准至 <= 100（禁止 900 过度发散）");
+	const double init_vs = b.var_scale();
+	for (int i = 0; i < 500; ++i) b.update(5.0);
+	const double shrunk_vs = b.var_scale();
+	aver::verify(shrunk_vs < 0.25 * b.var0 && shrunk_vs < init_vs * 0.25,
+		"Belief<true> 方差必须随样本增多真正收缩至 < 0.25*var0（严禁永久噪声地板）");
+	aver::verify(std::abs(b.mean() - 5.0) < 0.1 && b.ci95().std_dev < 0.5,
+		"Belief<true> 后验均值与 95% CI 必须精确收敛");
+
+	// 2) Schedule 必须满足 RULE-15 C7/C10 有界退火 + 无上界渐进加宽 + 永不关闭 anytime_eps
+	const pw::Schedule sched{};
+	aver::verify(sched.anytime_eps_coef >= 0.03, "RULE-15：anytime_eps_coef 必须 >= 0.03");
+	aver::verify(sched.tau(0.999999) <= sched.tau_max + 1e-9, "RULE-15：tau(p) 必须有界");
+	aver::verify(sched.kappa(0.999999, 1000000) <= sched.kappa_max + 1e-9, "RULE-15：kappa(p,n) 必须有界");
+	aver::verify(sched.pw_limit_for(100000, 0) > sched.pw_limit_for(1000, 0),
+		"RULE-15：pw_limit_for 必须随访问量严格发散，禁止硬封顶");
+}
+
+void test_pw_hbts_solved_and_dead_backprop_integrity() {
+	// 构造强制顶死地形（y0..y21 全满仅 x=0 留 1 列，直接堵死 y=20..21 出生格）
+	// 从下往上看：y0..y21 均为 x=1..9 实心、x=0 空（最右位=x=0）
+	TetrisMap doom(10, 40);
+	for (int y = 0; y < 22; ++y) {
+		doom.set_row(y, 0b1111111110ULL); // y0..y21（仅 x=0 空，出生区 y=20..21 已被堵死）
+	}
+	doom.update();
+	const std::vector<Piece> bag{ Piece::O, Piece::O, Piece::O, Piece::O, Piece::O, Piece::O };
+	pw::TetrisEnv env(doom, Piece::O, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 9901u);
+	// 验证出生区顶满直接判终局，且搜索绝不产生正值回传
+	aver::verify(env.is_terminal(), "出生区全满地形必须立即判顶死");
+
+	// 再构造 20 行高必死走廊（y0..y19 x=1..9 满、仅 x=0 空；O 块落于 y=20..21 即刻堵死下一块出生，检验 B1 死节点负分回传）
+	TetrisMap near_doom(10, 40);
+	for (int y = 0; y < 20; ++y) {
+		near_doom.set_row(y, 0b1111111110ULL); // y0..y19（仅 x=0 空，O 块无法进入 1 宽井，1 步即死）
+	}
+	near_doom.update();
+	pw::TetrisEnv env2(near_doom, Piece::O, Piece::None, false, bag, 0, 0, 0, kDefaultDySpawn, 9902u);
+	TreeContext tree;
+	StaticSearchContext cfg{ 300, 0, 9902u, {} };
+	const auto res = tree.search(env2, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(res.found && !res.roots.empty(), "绝境地形必须返回候选统计");
+	for (const auto& st : res.roots) {
+		if (st.all_dead) {
+			aver::verify(!st.has_best, "B1：已证死子节点严禁保留有效 has_best");
+			aver::verify(st.belief.mean() < -20.0, "B1：已证死节点回传必须为致死负分，严禁回传正值");
+		}
+		aver::verify(std::isfinite(st.ci.mean), "搜索根 belief 均值必须有限");
+	}
+}
+
+void test_pw_hbts_horizon_and_virtual_garbage_safety() {
+	// 1) B2：视界末尾未知 Piece::None 绝不可与“已证实 5 块无 T”混为一谈
+	// 构造标准可用 TSD 屋檐地形（最右位=x=0；从下往上看：y0..y1 x=4 留 T 槽，y2 左侧 x=3 压悬檐）
+	const std::array<std::uint64_t, 3> tsd_rows = {
+		0b0000001000ULL, // y2 顶（x=3 悬檐）
+		0b1111000111ULL, // y1（x=3..5 空）
+		0b1111101111ULL, // y0 底（x=4 空）
+	};
+	TetrisMap tsd_map(10, 40);
+	const int top_tsd = static_cast<int>(tsd_rows.size()) - 1;
+	for (int i = 0; i <= top_tsd; ++i) tsd_map.set_row(top_tsd - i, tsd_rows[static_cast<std::size_t>(i)]);
+	tsd_map.update();
+
+	const std::array<Piece, 5> q_unknown{ Piece::None, Piece::None, Piece::None, Piece::None, Piece::None };
+	const std::array<Piece, 5> q_no_t{ Piece::I, Piece::O, Piece::L, Piece::J, Piece::S };
+	const double sc_has_t = pw::evaluate_board_map(tsd_map, tsd_map.roof, false, 0, 0, Piece::T, Piece::I, q_no_t, 0x7Fu);
+	const double sc_horizon_unk = pw::evaluate_board_map(tsd_map, tsd_map.roof, false, 0, 0, Piece::None, Piece::None, q_unknown, 0x7Fu);
+	const double sc_verified_no_t = pw::evaluate_board_map(tsd_map, tsd_map.roof, false, 0, 0, Piece::None, Piece::Z, q_no_t, 0x7Fu);
+	aver::verify(sc_has_t > sc_horizon_unk && sc_horizon_unk > sc_verified_no_t + 200.0,
+		"B2：有 T > 视界未知 None (bag 含 T) > 已证实无 T，消除视界 -22pt 断崖同时保留防废 T");
+
+	// 2) B6：virtual_garbage_ 虚拟上涨垃圾必须叠加至 spawn_h 触发中列二次方危险，并触发 check_top_out
+	// 从下往上看：y0..y10 仅中列 x=3..6 叠高至 11 行（最右位=x=0）
+	TetrisMap mid_stack(10, 40);
+	for (int y = 0; y < 11; ++y) {
+		mid_stack.set_row(y, 0b0001111000ULL); // y0..y10（中列 x=3..6 实心，高度=11）
+	}
+	mid_stack.update();
+	const double sc_no_rise = pw::evaluate_board_map(mid_stack, 11, false, 0, 0, Piece::None, Piece::I, q_no_t, 0x7Fu);
+	const double sc_rise5 = pw::evaluate_board_map(mid_stack, 16, false, 0, 0, Piece::None, Piece::I, q_no_t, 0x7Fu);
+	aver::verify(sc_no_rise - sc_rise5 > 1500.0,
+		"B6：虚拟垃圾上涨 5 行叠加至 spawn_h=16 必须触发出生区二次方重罚 (>1500 分)");
+
+	// 3) B4：空 Hold 双移位精确追踪 cur_det_ / hold_det_，耗尽确定预览后空 Hold 必置 stochastic_path_
+	TetrisMap empty_map(10, 40);
+	const std::vector<Piece> bag5{ Piece::I, Piece::O, Piece::L, Piece::J, Piece::S };
+	pw::TetrisEnv env_det(empty_map, Piece::Z, Piece::None, true, bag5, 0, 0, 0, kDefaultDySpawn, 4242u);
+	env_det.reset_search_path();
+	env_det.enable_virtual_garbage();
+	// 前 5 步不 Hold，依次打出已知的 Z, I, O, L, J，此时 cur_=S (已知)，但 q_det_mask_ == 0
+	for (int s = 0; s < 5; ++s) {
+		pw::TetrisEnv::Action raw[160];
+		const int rn = env_det.enumerate_raw_actions(raw, 160);
+		int pick = -1;
+		for (int i = 0; i < rn; ++i) if (!raw[i].use_hold) { pick = i; break; }
+		aver::verify(pick >= 0, "空盘面必须存在非 Hold 合法落点");
+		env_det.step(raw[pick]);
+		aver::verify(!env_det.saw_stochastic(), "B4：消耗确定预览块期间绝不可误判 stochastic_path_");
+	}
+	// 第 6 步强行空 Hold（打出未知 q_[0]）：必须立即标记 stochastic_path_ = true！
+	const TetrisNode hold_drop = TetrisNode::spawn(env_det.next_piece(), &env_det.board_map(), kDefaultDySpawn).drop(env_det.board_map());
+	env_det.step(pw::TetrisEnv::Action{ hold_drop, true });
+	aver::verify(env_det.saw_stochastic(), "B4：耗尽已知预览后执行空 Hold 消耗未知块必须标记 stochastic_path_");
+}
+
+void test_pw_hbts_pv_continuity_and_delegator_inheritance() {
+	// 1) 连续两回合平静局面：TreeContext 必须跨步 BFS 继承子树 + NodeCache
+	TetrisMap open_map(10, 40);
+	const std::vector<Piece> bag_open{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv env(open_map, Piece::Z, Piece::None, true, bag_open, 0, 0, 0, kDefaultDySpawn, 20260777u);
+	TreeContext tree;
+	StaticSearchContext cfg{ 800, 0, 20260777u, {} };
+	const auto r1 = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(r1.found, "第 1 回合必须找到最佳走法");
+	env.step(r1.best);
+	cfg.seed += 17u;
+	const auto r2 = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(r2.found && r2.inherited_nodes > 0 && r2.inherited_visits > 0,
+		"跨步紧凑 TreeNode + NodeCache 继承必须命中并保留子树节点与访问次数");
+
+	// 2) TetrisDelegator 跨步接口与树继承实测（连续两步平静推进必须命中 inh > 0）
+	TetrisDelegator::Config dcfg{};
+	dcfg.thread_num = 1;
+	dcfg.search_budget = 600;
+	dcfg.search_seed = 7788u;
+	TetrisDelegator deleg(dcfg);
+	TetrisMap f(10, 40);
+	std::vector<Piece> q1{ Piece::I, Piece::O, Piece::T, Piece::L, Piece::J, Piece::S };
+	TetrisDelegator::GameState gs{};
+	gs.dySpawn = kDefaultDySpawn;
+	gs.field = f;
+	gs.cur = TetrisNode::spawn(Piece::Z, &f, kDefaultDySpawn);
+	gs.bag = q1;
+	gs.canHold = true;
+	gs.hold = Piece::None;
+	deleg.run(gs, 500);
+	TetrisDelegator::OutInfo out1{};
+	const auto path1 = deleg.suggest(gs, out1);
+	aver::verify(path1.has_value() && out1.landpoint.has_value(), "TetrisDelegator 第 1 步必须输出合法落点与路径");
+	// 推进到第 2 回合（应用第 1 步落点与出块）
+	const bool held1 = (!path1->empty() && path1->front() == Oper::Hold);
+	(void)out1.landpoint->attach(f);
+	gs.field = f;
+	if (held1) {
+		gs.hold = Piece::Z;
+		gs.cur = TetrisNode::spawn(q1[1], &f, kDefaultDySpawn);
+		gs.bag = std::vector<Piece>{ q1[2], q1[3], q1[4], q1[5], Piece::Z, Piece::I };
+	}
+	else {
+		gs.cur = TetrisNode::spawn(q1[0], &f, kDefaultDySpawn);
+		gs.bag = std::vector<Piece>{ q1[1], q1[2], q1[3], q1[4], q1[5], Piece::Z };
+	}
+	deleg.run(gs, 500);
+	TetrisDelegator::OutInfo out2{};
+	const auto path2 = deleg.suggest(gs, out2);
+	aver::verify(path2.has_value() && out2.landpoint.has_value(), "TetrisDelegator 第 2 步必须输出合法落点与路径");
+	aver::verify(out2.info.find("inh=0/0") == std::string::npos,
+		"TetrisDelegator 连续两回合平静推进必须触发跨步树继承（inh > 0）");
+}
+
+void test_pw_hbts_t_discipline_and_anti_fake_overhang() {
+	// 1) 反悬空假屋檐：中空悬檐（T 脚下方 y=1..0 全空，未坐实地板）绝不可获得 partial_roof 奖励！
+	// 从下往上看（最右位=x=0）：y4 顶 x=3 悬空檐，y3 空，y2 x=3,5 有壁但 x=4 中列 y=0..2 全空无底支撑
+	const std::array<std::uint64_t, 5> float_rows = {
+		0b0000001000ULL, // y4 顶（x=3 悬空檐）
+		0b0000000000ULL, // y3（空）
+		0b0000101000ULL, // y2（x=3,5 支壁，h2=2）
+		0b0000101000ULL, // y1（x=4 深坑无底支撑）
+		0b0000101000ULL, // y0 底（x=4 深坑无底支撑）
+	};
+	TetrisMap float_map(10, 40);
+	const int top_f = static_cast<int>(float_rows.size()) - 1;
+	for (int i = 0; i <= top_f; ++i) float_map.set_row(top_f - i, float_rows[static_cast<std::size_t>(i)]);
+	float_map.update();
+	const auto ts_float = pw::scan_tslots(float_map, 3);
+	aver::verify(ts_float.count == 0 && ts_float.partial_roof == 0 && !ts_float.has_roof,
+		"悬空假屋檐（未坐实地板）严禁被 scan_tslots 识别为 partial_roof 或 has_roof");
+
+	// 2) 低盘面 mh=4 废 T 纪律：无洞 mh=4 非 PC 窗口绝不可触发 /6 减免漏洞，必须吃满强废 T 惩罚
+	const TetrisNode t_waste(Piece::T, 3, 2, 0);
+	const double sc_waste_t = pw::evaluate_action(t_waste, false, 0, false, false, false, 0, false,
+		0, 0, 0, 4, {}, 0, 0, 0, 0, 0);
+	aver::verify(sc_waste_t <= -700.0,
+		"mh=4 低盘面干放 T 块必须吃满废 T 重罚 (<= -700)，严禁 /6 绕过漏洞回归");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1183,6 +1401,12 @@ int main() {
 	test_v6_breakthrough_fixes();
 	test_v7_anti_idle_and_combo_tempo();
 	test_180_kick_and_pathfinding();
+	test_pw_hbts_node_layout_and_perf();
+	test_pw_hbts_belief_and_c5_calibration();
+	test_pw_hbts_solved_and_dead_backprop_integrity();
+	test_pw_hbts_horizon_and_virtual_garbage_safety();
+	test_pw_hbts_pv_continuity_and_delegator_inheritance();
+	test_pw_hbts_t_discipline_and_anti_fake_overhang();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();
