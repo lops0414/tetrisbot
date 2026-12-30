@@ -416,7 +416,7 @@ class ContinuousBattlefield:
                 try:
                     while True:
                         _drain_file(eof=False)
-                        _, _, cur_sig = self._pick_model()
+                        _, _, _, cur_sig = self._pick_model()
                         if cur_sig != model_sig:
                             with self.lock:
                                 self._prune_stale_queue_locked(cur_sig)
@@ -443,7 +443,7 @@ class ContinuousBattlefield:
                 time.sleep(1.0)
 
     def _select_next_game_locked(self) -> dict | None:
-        _, _, cur_sig = self._pick_model()
+        _, _, _, cur_sig = self._pick_model()
         self._prune_stale_queue_locked(cur_sig)
         while self.demo_queue:
             g = self.demo_queue.popleft()
@@ -461,7 +461,7 @@ class ContinuousBattlefield:
                     time.sleep(wait_s)
                     continue
             sleep_s = 0.0
-            _, _, cur_sig = self._pick_model()
+            _, _, _, cur_sig = self._pick_model()
             with self.frame_cond:
                 self._prune_stale_queue_locked(cur_sig)
                 now = time.time()
