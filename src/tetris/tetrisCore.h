@@ -534,12 +534,33 @@ public:
 		return rn;
 	}
 
+	/// @brief 检测指定方块在虚拟上涨 rise 行垃圾后的出生区是否与棋盘产生重叠（O(1) 高度快速剪枝）
+	[[nodiscard]] static bool spawn_blocked(const TetrisMap& map, Piece p, int dy_spawn, int rise = 0) noexcept {
+		if (map.roof + rise <= spawn_bottom_y(map.height, dy_spawn)) return false;
+		const TetrisNode sp = TetrisNode::spawn(p, &map, dy_spawn);
+		return !sp.check(map, sp.x, sp.y - rise, sp.rs);
+	}
+
+	/// @brief 检测下一块出生重叠：已知确定下一块仅测该块，未知块（Piece::None / 0 预览）穷举全部 7 种方块（对齐 main 语义）
+	[[nodiscard]] static bool next_spawn_blocked(const TetrisMap& map, Piece known_next, int dy_spawn, int rise = 0) noexcept {
+		if (map.roof + rise <= spawn_bottom_y(map.height, dy_spawn)) return false;
+		if (known_next != Piece::None) return spawn_blocked(map, known_next, dy_spawn, rise);
+		for (int i = 0; i < 7; ++i)
+			if (spawn_blocked(map, piece_from_ref_id(i), dy_spawn, rise)) return true;
+		return false;
+	}
+
+	/// @brief 返回执行或不执行 Hold 后的确定性下一块（若超出已知预览则返回 Piece::None）
+	[[nodiscard]] Piece det_next_after(bool use_hold) const noexcept {
+		const bool eh = (use_hold && s_.hold == Piece::None);
+		return eh ? ((s_.q_det_mask & 2U) ? s_.q[1] : Piece::None) : ((s_.q_det_mask & 1U) ? s_.q[0] : Piece::None);
+	}
+
 	/// @brief 探测单个动作的消行、攻击、抵消及防顶死安全信息
 	[[nodiscard]] MoveDefenseInfo inspect_action(const Action& act) const noexcept {
 		if (s_.top_out) return { .lethal_now = true, .safe_vs_up = false };
-		const Piece ncur = (act.use_hold && s_.hold == Piece::None) ? s_.q[1] : s_.q[0];
 		MoveSim m;
-		simulate_move_into(m, act, ncur, false, !s_.virtual_garbage);
+		simulate_move_into(m, act, det_next_after(act.use_hold));
 		return m.def;
 	}
 
@@ -700,7 +721,6 @@ public:
 
 		s_.nnue_meta = pack_nnue_meta(clear, spin, act.use_hold, pc);
 		const int mh = max_height();
-		if (mh >= kVisibleH + 4 || (s_.risen_garb > 0 && (mh >= kVisibleH + 1 || spawn_roof() + s_.risen_garb >= spawn_y()))) s_.top_out = true;
 		if (s_.full_nnue) {
 			if (s_.virtual_garbage) nnue_dirty_ = true;
 			else if (clear == 0 && imm_rise == 0) {
@@ -919,8 +939,8 @@ private:
 		return sp_.nn_heur_leaf_scale * hv + wn * nv;
 	}
 
-	/// @brief 原地推演单步动作的落子消行、抵消结算、防顶死判定并写入 MoveSim
-	void simulate_move_into(MoveSim& m, const Action& act, Piece ncur, bool check_unk, bool strict_vis_rise = false) const noexcept {
+	/// @brief 原地推演单步动作的落子消行、抵消结算与精确出生重叠防顶死判定（已知块测单块、未知块测全 7 块）
+	void simulate_move_into(MoveSim& m, const Action& act, Piece det_ncur) const noexcept {
 		m.nm = s_.map; (void)act.land.attach<false>(m.nm);
 		std::uint64_t cm = 0; m.clear = m.nm.clear_lines(&cm); m.burned = m.clear ? burned_cells_of(act.land, cm) : 0;
 		m.spin = spin_of(act.land); m.pc = m.nm.empty(); m.st = resolve_status(s_.b2b, s_.combo, m.clear, m.spin, m.pc);
@@ -928,12 +948,8 @@ private:
 		m.imm_rise = (m.clear == 0 && m.rem > 0) ? (std::min)(8, m.rem) : 0; m.rem_after = m.rem - m.imm_rise;
 		m.tot_risen = s_.risen_garb + m.imm_rise; m.eff_mh = m.nm.roof + m.tot_risen;
 		const int sroof = spawn_roof_of(m.nm.top);
-		const bool sblk = (m.nm.roof >= spawn_y() - 2) && (ncur != Piece::None
-			? !TetrisNode::spawn(ncur, &m.nm, s_.dy_spawn).check(m.nm)
-			: (check_unk && (sroof >= spawn_y() || !TetrisNode::spawn(Piece::T, &m.nm, s_.dy_spawn).check(m.nm))));
-		const int rise_lim = strict_vis_rise ? kVisibleH : spawn_y();
-		const bool lethal = (m.eff_mh >= kVisibleH + 4) || sblk || (m.tot_risen > 0 && (m.eff_mh >= kVisibleH + 1 || sroof + m.tot_risen >= rise_lim));
-		const bool safe = !lethal && (s_.up_att == 0 || m.clear > 0 || (m.nm.roof + s_.risen_garb + m.rem <= kVisibleH + 1 && sroof + s_.risen_garb + m.rem <= spawn_y()));
+		const bool lethal = next_spawn_blocked(m.nm, det_ncur, s_.dy_spawn, m.tot_risen);
+		const bool safe = !lethal && (s_.up_att == 0 || m.clear > 0 || !next_spawn_blocked(m.nm, det_ncur, s_.dy_spawn, s_.risen_garb + m.rem));
 		m.def = { m.clear, m.st.attack, m.canceled, m.rem, m.nm.roof, sroof, m.imm_rise, lethal, safe };
 	}
 
@@ -996,7 +1012,7 @@ private:
 			const Action& act = raw[i];
 			if (forbid_eh && act.use_hold) continue;
 			const int uh = act.use_hold;
-			simulate_move_into(m, act, qp.ncur[uh], true);
+			simulate_move_into(m, act, det_next_after(act.use_hold));
 			if (m.def.lethal_now) continue;
 			any_alive = true;
 			const auto hs = detail::compute_fast_hole_stats(m.nm);
@@ -1005,7 +1021,7 @@ private:
 			if (sacc > 0.0) sacc *= (m.st.combo >= 3) ? (0.5 * (1.0 + disc)) : disc;
 			const bool pc_run = (m.eff_mh <= 4 && m.rem == 0) && (m.pc || (hs.raw_holes == 0 && pc_need_for(m.nm, qp.ncur[uh], qp.nq[uh], qp.nh[uh]) > 0));
 			const double acc_eff = s_.search_acc + sacc / 100.0 + chain_tempo_penalty(next_d, s_.path_attack + m.st.attack, m.st.attack > 0 ? 0 : s_.dry_streak + 1, hs.raw_holes, m.eff_mh, m.rem, pc_run);
-			const double ht = evaluate_board_map(m.nm, m.eff_mh, m.st.b2b > 0, m.st.combo, m.rem, qp.nh[uh], qp.ncur[uh], qp.nq[uh], s_.bag_mask, w_, nullptr, 1, &hs, true) / 100.0;
+			const double ht = evaluate_board_map(m.nm, m.eff_mh, m.st.b2b > 0, m.st.combo, m.rem, qp.nh[uh], qp.ncur[uh], qp.nq[uh], s_.bag_mask, w_, nullptr, 2, &hs, true) / 100.0;
 			const double v = fair_node_score(acc_eff, damp_risen_terrain(UseNN ? (sp_.nn_heur_leaf_scale * ht) : ht, m.tot_risen, m.eff_mh), root_board, next_d, prior_rate);
 			if constexpr (UseNN) {
 				any_safe |= m.def.safe_vs_up;
@@ -1039,7 +1055,7 @@ private:
 		if (!pre_nq) nq_loc = next_preview_after(act.use_hold, nh, ncur);
 		const auto& nq = pre_nq ? *pre_nq : nq_loc;
 		MoveSim m;
-		simulate_move_into(m, act, ncur, false);
+		simulate_move_into(m, act, det_next_after(act.use_hold));
 		if (out_def) *out_def = m.def;
 		if (m.def.lethal_now) return { -99.0 - double((std::max)(0, m.eff_mh - kVisibleH)) + 0.5 * double(m.canceled), false, false };
 		const auto hs = detail::compute_fast_hole_stats(m.nm); bool has_sp = false;
@@ -1093,22 +1109,24 @@ private:
 	/// @brief 强制标记并刷新当前棋盘的 NNUE 特征累加器
 	void nnue_refresh() noexcept { nnue_dirty_ = (s_.full_nnue != nullptr); ensure_nnue_acc(); }
 
-	/// @brief 向棋盘底部推入 n 行真实垃圾行并检查顶出
+	/// @brief 向棋盘底部推入 n 行真实垃圾行（仅物理 40 行顶棚溢出时置顶出，出生区重叠由 check_top_out 精确判定）
 	void apply_garbage(int n) noexcept {
 		const std::uint64_t full = (1ULL << s_.map.width) - 1ULL;
+		const int ceil_bit = (std::max)(0, s_.map.height - 1);
 		if (!s_.messy && n > 0 && (s_.rng() % 10ULL) < 7ULL) s_.last_gcol = int(s_.rng() % 10ULL);
 		for (int g = 0; g < n; ++g) {
 			if (s_.messy) { int nc = int(s_.rng() % 9ULL); s_.last_gcol = nc + (nc >= s_.last_gcol); }
-			if (rg::any_of(vw::counted(s_.map.data, s_.map.width), [](std::uint64_t col) { return ((col >> (kVisibleH - 1)) & 1ULL) != 0ULL; })) s_.top_out = true;
+			if (rg::any_of(vw::counted(s_.map.data, s_.map.width), [ceil_bit](std::uint64_t col) { return ((col >> ceil_bit) & 1ULL) != 0ULL; })) {
+				s_.top_out = true; s_.dead_from_rise = true;
+			}
 			s_.map.push_row(full & ~(1ULL << s_.last_gcol));
 		}
-		if (s_.map.roof >= kVisibleH + 1) { s_.top_out = true; s_.dead_from_rise = true; }
 	}
 
-	/// @brief 检查当前块出生区冲突或虚拟垃圾顶出并更新终局标志
+	/// @brief 按确定性精确检查当前块（或未知块全 7 种）在虚拟上涨垃圾后的出生区重叠并更新终局标志
 	void check_top_out() noexcept {
-		if (!TetrisNode::spawn(s_.cur, &s_.map, s_.dy_spawn).check(s_.map)
-			|| (s_.risen_garb > 0 && (max_height() >= kVisibleH + 1 || spawn_roof() + s_.risen_garb >= spawn_y()))) s_.top_out = true;
+		const Piece check_p = (s_.cur_det || !s_.virtual_garbage) ? s_.cur : Piece::None;
+		if (next_spawn_blocked(s_.map, check_p, s_.dy_spawn, s_.risen_garb)) s_.top_out = true;
 	}
 
 	SimState s_{}; Weights w_{}; SearchParams sp_{}; GameStats st_{};

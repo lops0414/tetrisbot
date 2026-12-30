@@ -1409,6 +1409,89 @@ void test_pw_hbts_mcts_architecture_and_arbitrary_previews() {
 	}
 }
 
+void test_exact_spawn_overlap_death_detection() {
+	// 1) 已知下一块时：仅当该确定下一块的出生占位与场地重叠才判死亡（严格对齐 main Evaluator::getSafe）
+	// 从下往上看（最右位=x=0）：仅 x=6 在 y=20 有一格（I 块出生占 x=3..6,y=20 -> 死；O 块占 x=4..5,y=20..21 -> 活！）
+	TetrisMap blk_x6_y20(10, 40);
+	blk_x6_y20.set_row(20, 0b0001000000ULL); // y20 仅 x=6 占位
+	blk_x6_y20.update();
+	aver::verify(!pw::TetrisEnv::next_spawn_blocked(blk_x6_y20, Piece::O, kDefaultDySpawn, 0),
+		"已知 next=O 时，仅 (6,20) 占位不得误判死亡");
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x6_y20, Piece::I, kDefaultDySpawn, 0),
+		"已知 next=I 时，(6,20) 与 I 出生区重叠必须判死亡");
+
+	// 仅 (4,21) 占位（y=20 全空）：已知 next=I 必须存活，已知 next=T/O 必须死亡
+	TetrisMap blk_x4_y21(10, 40);
+	blk_x4_y21.set_row(21, 0b0000010000ULL); // y21 仅 x=4 占位
+	blk_x4_y21.update();
+	aver::verify(!pw::TetrisEnv::next_spawn_blocked(blk_x4_y21, Piece::I, kDefaultDySpawn, 0),
+		"已知 next=I 时，仅 (4,21) 占位不得误判死亡");
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x4_y21, Piece::T, kDefaultDySpawn, 0),
+		"已知 next=T 时，(4,21) 与 T 出生区重叠必须判死亡");
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x4_y21, Piece::O, kDefaultDySpawn, 0),
+		"已知 next=O 时，(4,21) 与 O 出生区重叠必须判死亡");
+
+	// 2) 未知下一块（0 预览 / Piece::None）：必须穷举全部 7 种块，任一重叠即判死亡！
+	//    (6,20) 仅卡 I；(3,21) 仅卡 J/Z；(5,21) 仅卡 L/S —— 任一存在都必须判死亡
+	TetrisMap blk_x3_y21(10, 40);
+	blk_x3_y21.set_row(21, 0b0000001000ULL); // y21 仅 x=3 占位（仅卡 J/Z，不卡 T）
+	blk_x3_y21.update();
+	TetrisMap blk_x5_y21(10, 40);
+	blk_x5_y21.set_row(21, 0b0000100000ULL); // y21 仅 x=5 占位（仅卡 L/S，不卡 T）
+	blk_x5_y21.update();
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x6_y20, Piece::None, kDefaultDySpawn, 0),
+		"未知下一块时，(6,20) 卡 I 必须判死亡（不可漏检）");
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x3_y21, Piece::None, kDefaultDySpawn, 0),
+		"未知下一块时，(3,21) 卡 J/Z 必须判死亡（不可只检 T 块）");
+	aver::verify(pw::TetrisEnv::next_spawn_blocked(blk_x5_y21, Piece::None, kDefaultDySpawn, 0),
+		"未知下一块时，(5,21) 卡 L/S 必须判死亡（不可只检 T 块）");
+
+	// 边列高堆（x=0 堆到 y=24，出生区 x=3..6 全空）：无论已知还是未知下一块都必须存活！
+	TetrisMap side_tall(10, 40);
+	for (int y = 0; y <= 24; ++y) side_tall.set_row(y, 0b0000000001ULL); // y0..y24 仅 x=0 实心
+	side_tall.update();
+	aver::verify(!pw::TetrisEnv::next_spawn_blocked(side_tall, Piece::None, kDefaultDySpawn, 0),
+		"边列 x=0 堆高至 y=24 且出生区全空，7 块皆可出生，严禁按 roof>=24 误杀");
+
+	// 3) 端到端 inspect_action & 0 预览检查（杜绝 root 泄漏随机 q_[0]）
+	const pw::TetrisEnv::Action drop_left_o{ TetrisNode(Piece::O, 0, 0, 0), false };
+	pw::TetrisEnv env_known_o(blk_x6_y20, Piece::O, Piece::None, false, std::vector<Piece>{ Piece::O }, 0, 0, 0, kDefaultDySpawn, 101u);
+	pw::TetrisEnv env_known_i(blk_x6_y20, Piece::O, Piece::None, false, std::vector<Piece>{ Piece::I }, 0, 0, 0, kDefaultDySpawn, 102u);
+	pw::TetrisEnv env_unk0(blk_x6_y20, Piece::O, Piece::None, false, std::vector<Piece>{}, 0, 0, 0, kDefaultDySpawn, 103u);
+	aver::verify(!env_known_o.inspect_action(drop_left_o).lethal_now, "已知 next=O 时 (6,20) 占位 inspect_action 必须存活");
+	aver::verify(env_known_i.inspect_action(drop_left_o).lethal_now, "已知 next=I 时 (6,20) 占位 inspect_action 必须判死");
+	aver::verify(env_unk0.inspect_action(drop_left_o).lethal_now, "0 预览未知下一块时 (6,20) 占位 inspect_action 必须穷举 7 块判死");
+
+	// 4) 垃圾上涨（虚拟垃圾 + 真实 apply_garbage）精确位偏移死亡检测
+	// 场景 A：边列 x=0 高 18，中心全空，吃 4 行垃圾后 x=0 升至 y=22，但出生区仍全空 -> 必须存活！
+	TetrisMap side_g(10, 40);
+	for (int y = 0; y < 18; ++y) side_g.set_row(y, 0b0000000001ULL); // y0..y17 仅 x=0 实心
+	side_g.update();
+	pw::TetrisEnv env_real_g(side_g, Piece::O, Piece::None, false, std::vector<Piece>{ Piece::T, Piece::I }, 4, 0, 0, kDefaultDySpawn, 201u);
+	const pw::TetrisEnv::Action drop_right_o{ TetrisNode(Piece::O, 8, 0, 0), false };
+	aver::verify(!env_real_g.inspect_action(drop_right_o).lethal_now && env_real_g.inspect_action(drop_right_o).safe_vs_up,
+		"边列 x=0 顶起至 y=22 时出生区全空，inspect_action 必须判安全存活");
+	env_real_g.step(drop_right_o);
+	aver::verify(!env_real_g.is_terminal(), "真实 apply_garbage 仅将边列 x=0 顶起至 y=22 时严禁误杀顶出");
+
+	// 场景 B：x=6 高 17（最高格 y=16），吃 4 行垃圾后 x=6 升至 y=20 -> next=O 存活，next=I 死亡，0 预览死亡！
+	TetrisMap col6_g(10, 40);
+	for (int y = 0; y < 17; ++y) col6_g.set_row(y, 0b0001000000ULL); // y0..y16 仅 x=6 实心
+	col6_g.update();
+	pw::TetrisEnv env_g_o(col6_g, Piece::O, Piece::None, false, std::vector<Piece>{ Piece::O }, 4, 0, 0, kDefaultDySpawn, 202u);
+	pw::TetrisEnv env_g_i(col6_g, Piece::O, Piece::None, false, std::vector<Piece>{ Piece::I }, 4, 0, 0, kDefaultDySpawn, 203u);
+	pw::TetrisEnv env_g_u(col6_g, Piece::O, Piece::None, false, std::vector<Piece>{}, 4, 0, 0, kDefaultDySpawn, 204u);
+	aver::verify(!env_g_o.inspect_action(drop_right_o).lethal_now, "涨 4 行后 x=6 达 y=20，已知 next=O 必须存活");
+	aver::verify(env_g_i.inspect_action(drop_right_o).lethal_now, "涨 4 行后 x=6 达 y=20，已知 next=I 必须判死");
+	aver::verify(env_g_u.inspect_action(drop_right_o).lethal_now, "涨 4 行后 x=6 达 y=20，0 预览穷举 7 块必须判死");
+
+	// 虚拟垃圾推演验证：0 预览下步进吃 4 行虚拟垃圾，check_top_out 必须穷举 7 块判顶死
+	env_g_u.enable_virtual_garbage();
+	env_g_u.reset_search_path();
+	env_g_u.step(drop_right_o);
+	aver::verify(env_g_u.is_terminal(), "0 预览虚拟垃圾涨 4 行导致 (6,20) 阻塞 I 时，check_top_out 必须判终局");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1454,6 +1537,7 @@ int main() {
 	test_pw_hbts_pv_continuity_and_delegator_inheritance();
 	test_pw_hbts_t_discipline_and_anti_fake_overhang();
 	test_pw_hbts_mcts_architecture_and_arbitrary_previews();
+	test_exact_spawn_overlap_death_detection();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

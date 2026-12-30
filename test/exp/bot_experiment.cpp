@@ -28,7 +28,7 @@ struct Options {
 	int threads = 0; // 0 = 自动全核并行
 	int budget = 1600, a_budget = 1600, b_budget = 1600;
 	int pieces = 300, matches = 20, games = 1, eval_games = 0, eval_budget = 400;
-	int zzz_level = 8;
+	int zzz_level = 8, mirror_pct = 25;
 	int expand_depth = 0, expand_samples = 3;
 	unsigned seed = 12345u;
 	bool no_hold = false, eval_garbage = true, messy_eval = false;
@@ -61,6 +61,7 @@ Options parse(int argc, char** argv) {
 		else if (k == "--zzz-dll") o.zzz_dll = next();
 		else if (k == "--zzz-worker") o.zzz_worker = next();
 		else if (k == "--zzz-level") o.zzz_level = std::stoi(next());
+		else if (k == "--mirror-pct") o.mirror_pct = std::clamp(std::stoi(next()), 0, 100);
 		else if (k == "--gen-data") o.gen_data = next();
 		else if (k == "--games") o.games = std::stoi(next());
 		else if (k == "--stage6a") o.stage = "6a";
@@ -184,15 +185,21 @@ void apply_genome_kv(GenomeConfig& g, std::string_view k, double dv) noexcept {
 		g.has_custom_w = true;
 	}
 	else if (k == "g_tslot") {
-		for (int i = 0; i < 4; ++i) {
+		for (int i = 0; i < 3; ++i) {
 			w.tslot_safe[i] = scale_i(w.tslot_safe[i], dv);
 			w.tslot_cheese[i] = scale_i(w.tslot_cheese[i], dv);
 		}
+		g.has_custom_w = true;
+	}
+	else if (k == "g_tst_setup") {
+		w.tslot_safe[3] = scale_i(w.tslot_safe[3], dv);
+		w.tslot_cheese[3] = scale_i(w.tslot_cheese[3], dv);
 		w.compound_tslot_bonus = scale_i(w.compound_tslot_bonus, dv);
 		w.compound_bridge_bonus = scale_i(w.compound_bridge_bonus, dv);
 		w.tst_setup_bonus = scale_i(w.tst_setup_bonus, dv);
 		g.has_custom_w = true;
 	}
+	else if (k == "clear_ready_bonus") { w.clear_ready_bonus = to_i(dv); g.has_custom_w = true; }
 	else if (k == "g_tvalley") {
 		w.t_valley_safe = scale_i(w.t_valley_safe, dv);
 		w.t_valley_cheese = scale_i(w.t_valley_cheese, dv);
@@ -203,6 +210,16 @@ void apply_genome_kv(GenomeConfig& g, std::string_view k, double dv) noexcept {
 	else if (k == "g_ts1") {
 		w.ts_action_safe[0] = scale_i(w.ts_action_safe[0], dv);
 		w.ts_action_cheese[0] = scale_i(w.ts_action_cheese[0], dv);
+		g.has_custom_w = true;
+	}
+	else if (k == "g_t2_act") {
+		w.ts_action_safe[1] = scale_i(w.ts_action_safe[1], dv);
+		w.ts_action_cheese[1] = scale_i(w.ts_action_cheese[1], dv);
+		g.has_custom_w = true;
+	}
+	else if (k == "g_t3_act") {
+		w.ts_action_safe[2] = scale_i(w.ts_action_safe[2], dv);
+		w.ts_action_cheese[2] = scale_i(w.ts_action_cheese[2], dv);
 		g.has_custom_w = true;
 	}
 	else if (k == "g_hold") {
@@ -216,7 +233,7 @@ void apply_genome_kv(GenomeConfig& g, std::string_view k, double dv) noexcept {
 		g.has_custom_w = true;
 	}
 	else if (k == "g_tspin") {
-		for (int i = 0; i < 3; ++i) {
+		for (int i = 1; i < 3; ++i) {
 			w.ts_action_safe[i] = scale_i(w.ts_action_safe[i], dv);
 			w.ts_action_cheese[i] = scale_i(w.ts_action_cheese[i], dv);
 		}
@@ -1305,46 +1322,46 @@ float compute_adv_terminal(bool self_dead, bool opp_dead, std::size_t self_pcs, 
 	return std::clamp(4.0f + 0.40f * diff, -4.0f, 12.0f);
 }
 
-void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
-	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float /*g_div*/ = 6.5f,
-	int start_step = 0, const std::vector<float>* ext_V = nullptr,
-	bool self_dead = false, bool kill_focus = false, bool train_policy = true) {
-	const int begin_t = (std::max)(0, start_step);
-	const bool is_teacher = (anchor_blend <= 1e-6f);
+// 零均值校准 + 战术塑形（接入 B2B/T2/T3/clear_dist 即时奖励 rec.reward 与高危盘面强压制）的终局价值序列计算
+std::vector<float> compute_v_targets(const std::vector<AdvStepRec>& traj, float terminal, bool self_dead) {
 	const int T = static_cast<int>(traj.size());
-	std::vector<int> step_gap(static_cast<std::size_t>(T), 0);
-	{
-		int next_clr_t = -1;
-		for (int t = T - 1; t >= 0; --t) {
-			step_gap[static_cast<std::size_t>(t)] = (next_clr_t > t)
-				? (next_clr_t - t)
-				: (self_dead ? (std::min)(8, (T - 1 - t) + 3) : 0);
-			if (traj[static_cast<std::size_t>(t)].did_clear) next_clr_t = t;
-		}
-	}
+	std::vector<float> out(static_cast<std::size_t>(T), 0.0f);
 	const float win_end = (terminal >= 15.0f) ? 1.0f
 		: (self_dead ? -1.0f : std::clamp(terminal / 18.0f, -0.55f, 0.55f));
 	float g_obs = 0.0f;
 	for (int t = T - 1; t >= 0; --t) {
 		const auto& rec = traj[static_cast<std::size_t>(t)];
-		// Value of afterstate s_{t+1} = future observable efficiency-burst return g_obs (from t+1..T-1) + near-death cliff
-		const float v_obs = std::tanh(g_obs / 3.2f);
+		const float v_obs = std::tanh(g_obs / 3.4f);
 		const float v_death = self_dead
 			? (-1.05f * std::exp(-static_cast<float>(T - 1 - t) / 9.0f)) : 0.0f;
-		const float mh_pen = -0.045f * static_cast<float>((std::max)(0, rec.post_mh - 8));
-		const float v_local = std::clamp(0.75f * v_obs + v_death + mh_pen + 0.30f * win_end, -1.15f, 1.15f);
+		const float mh_pen = -0.075f * static_cast<float>((std::max)(0, rec.post_mh - 9));
+		out[static_cast<std::size_t>(t)] = std::clamp(0.55f * v_obs + v_death + mh_pen + 0.50f * win_end, -1.15f, 1.15f);
 
-		// Accumulate step t's observable combat efficiency into g_obs for earlier states t-1..0
 		const float atk_f = static_cast<float>(rec.step_atk);
 		const float lin_f = static_cast<float>(rec.step_lines);
 		const float burst_b = (atk_f >= 4.0f) ? (0.25f * (atk_f - 3.0f)) : 0.0f;
-		const float r_obs = (atk_f - 0.55f * lin_f) + burst_b
-			- 0.25f * static_cast<float>(rec.step_rise)
-			- 0.07f * static_cast<float>((std::max)(0, rec.post_mh - 11))
-			- 0.14f * static_cast<float>((std::max)(0, rec.post_self_holes - 1));
-		// 修复 P0-3 负偏置：基线从 0.62 校准至 0.30，使胜局均值 > 0 而非接近 0
-		g_obs = (r_obs - 0.30f) + 0.88f * g_obs;
+		const float tac_b = 0.14f * std::clamp(rec.reward, -4.0f, 8.0f);
+		const float r_obs = (atk_f - 0.55f * lin_f) + burst_b + tac_b
+			- 0.28f * static_cast<float>(rec.step_rise)
+			- 0.09f * static_cast<float>((std::max)(0, rec.post_mh - 10))
+			- 0.16f * static_cast<float>((std::max)(0, rec.post_self_holes - 1));
+		// 零均值校准：ZZZ L8 均值攻效+战术分约 ~0.72/块，扣除 0.72 后确保 Vwin>0.25、Vlos<-0.15、Vhigh<-0.10
+		g_obs = (r_obs - 0.72f) + 0.88f * g_obs;
+	}
+	return out;
+}
 
+void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
+	const std::vector<AdvStepRec>& traj, float terminal, float anchor_blend = 0.55f, float /*g_div*/ = 6.5f,
+	int start_step = 0, const std::vector<float>* ext_V = nullptr,
+	bool self_dead = false, bool /*kill_focus*/ = false, bool train_policy = true) {
+	const int begin_t = (std::max)(0, start_step);
+	const bool is_teacher = (anchor_blend <= 1e-6f);
+	const int T = static_cast<int>(traj.size());
+	const std::vector<float> v_locals = compute_v_targets(traj, terminal, self_dead);
+	for (int t = T - 1; t >= 0; --t) {
+		const auto& rec = traj[static_cast<std::size_t>(t)];
+		const float v_local = v_locals[static_cast<std::size_t>(t)];
 		if (t < begin_t) continue;
 		const auto& cs = rec.cands;
 		if (cs.size() < 2) continue;
@@ -1352,7 +1369,6 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 		const float inv_others = 1.0f / static_cast<float>(cs.size() - 1);
 		for (std::size_t idx = 0; idx < cs.size(); ++idx) {
 			const auto& sn = cs[idx];
-			// 修复 P0-3 双重扣高：v_local 已含 mh_pen，此处仅按相对候选高差做微调，不再二次叠加绝对高度惩罚
 			const float cand_hi_diff = -0.025f * static_cast<float>((std::max)(0, static_cast<int>(sn.mh) - (std::max)(8, rec.post_mh)));
 			float vt = 0.0f;
 			if (ext_V != nullptr) {
@@ -1695,8 +1711,10 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				const auto init_s = b_self.slice6(1), init_o = b_opp.slice6(1);
 				TetrisMap m_self(10, 40), m_opp(10, 40);
 
-				// 50% 宗师镜像局（ZZZ L8 vs ZZZ L8）：高质量干净对局双边零中心残差示范
-				if (o.imitate_zzz && (g & 1) == 1) {
+				// 可配置比例的宗师镜像局（默认 25%，让 75% 高预算实盘 PW-HBTS 胜局主导策略学习而非被 ZZZ 天花板封顶）
+				const bool is_mirror = o.imitate_zzz && o.mirror_pct > 0
+					&& (((g * o.mirror_pct) / 100) != (((g + 1) * o.mirror_pct) / 100));
+				if (is_mirror) {
 					pw::TetrisEnv p1(m_self, b_self.seq[0], Piece::None, true,
 						std::vector<Piece>(init_s.begin(), init_s.end()), 0, 0, 0, kDefaultDySpawn,
 						static_cast<std::uint64_t>(game_seed) + 17ULL, nullptr, false, false, o.can180);
@@ -1770,8 +1788,11 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 							zzz_err.fetch_add(1, std::memory_order_relaxed);
 						}
 					}
+					const std::size_t gen_bgt = (o.eval_ms > 0)
+						? static_cast<std::size_t>((std::max)(o.a_budget, 60000))
+						: static_cast<std::size_t>(o.a_budget);
 					return hbts_arena_step(tree, env_self, b_self, q_self,
-						static_cast<std::size_t>(o.a_budget), o.eval_ms, sseed, true, &tr_self, total_sims, nullptr, false, nullptr, &self_g.sched);
+						gen_bgt, o.eval_ms, sseed, true, &tr_self, total_sims, nullptr, false, nullptr, &self_g.sched);
 				};
 
 				for (int turn = 0; turn < o.pieces && !env_self.is_terminal() && !env_opp.is_terminal(); ++turn) {
@@ -1800,36 +1821,7 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 				sum_pcs.fetch_add(env_self.pieces(), std::memory_order_relaxed);
 
 				const float term_s = compute_adv_terminal(s_dead, o_dead, env_self.pieces(), env_self.net(), env_opp.net());
-				std::vector<float> self_V(tr_self.size(), 0.0f);
-				{
-					const int TS = static_cast<int>(tr_self.size());
-					std::vector<int> s_gap(static_cast<std::size_t>(TS), 0);
-					int next_clr_t = -1;
-					for (int ti = TS - 1; ti >= 0; --ti) {
-						s_gap[static_cast<std::size_t>(ti)] = (next_clr_t > ti)
-							? (next_clr_t - ti)
-							: (s_dead ? (std::min)(8, (TS - 1 - ti) + 3) : 0);
-						if (tr_self[static_cast<std::size_t>(ti)].did_clear) next_clr_t = ti;
-					}
-					const float win_end_s = (!s_dead && o_dead) ? 1.0f : (s_dead ? -1.0f : std::clamp(term_s / 18.0f, -0.55f, 0.55f));
-					float g_obs = 0.0f;
-					for (int ti = TS - 1; ti >= 0; --ti) {
-						const auto& srec = tr_self[static_cast<std::size_t>(ti)];
-						const float v_obs = std::tanh(g_obs / 3.2f);
-						const float v_death = s_dead
-							? (-1.05f * std::exp(-static_cast<float>(TS - 1 - ti) / 9.0f)) : 0.0f;
-						const float mh_pen = -0.045f * static_cast<float>((std::max)(0, srec.post_mh - 8));
-						self_V[static_cast<std::size_t>(ti)] = std::clamp(0.75f * v_obs + v_death + mh_pen + 0.30f * win_end_s, -1.15f, 1.15f);
-						const float atk_f = static_cast<float>(srec.step_atk);
-						const float lin_f = static_cast<float>(srec.step_lines);
-						const float burst_b = (atk_f >= 4.0f) ? (0.25f * (atk_f - 3.0f)) : 0.0f;
-						const float r_obs = (atk_f - 0.55f * lin_f) + burst_b
-							- 0.25f * static_cast<float>(srec.step_rise)
-							- 0.07f * static_cast<float>((std::max)(0, srec.post_mh - 11))
-							- 0.14f * static_cast<float>((std::max)(0, srec.post_self_holes - 1));
-						g_obs = (r_obs - 0.30f) + 0.88f * g_obs;
-					}
-				}
+				const std::vector<float> self_V = compute_v_targets(tr_self, term_s, s_dead);
 				const bool self_won = !s_dead && (o_dead || env_self.total_sent() > env_opp.total_sent());
 				const bool opp_won = !o_dead && (s_dead || env_opp.total_sent() >= env_self.total_sent());
 				if (o.imitate_zzz) {
@@ -1863,10 +1855,10 @@ int run_zzz_gen(const Options& o, const NNUEEngine* nn) {
 
 	const auto total = writer.close_writer();
 	const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-	const double ng = static_cast<double>((std::max)(1, o.games));
-	utils::console("ZZZ_GEN_SUMMARY games={} wins={} losses={} draws={} wr={:.3f} surv_pcs={:.1f} samples={} groups={} zzz_groups={} dagger_groups={} mirror_groups={} zzz_err={} sims={} time={:.2f}s path={}\n",
-		o.games, wins.load(), losses.load(), draws.load(),
-		double(wins.load()) / ng, double(sum_pcs.load()) / ng,
+	const double played = static_cast<double>((std::max)(1, wins.load() + losses.load() + draws.load()));
+	utils::console("ZZZ_GEN_SUMMARY games={} played={} wins={} losses={} draws={} wr={:.3f} surv_pcs={:.1f} samples={} groups={} zzz_groups={} dagger_groups={} mirror_groups={} zzz_err={} sims={} time={:.2f}s path={}\n",
+		o.games, wins.load() + losses.load() + draws.load(), wins.load(), losses.load(), draws.load(),
+		(double(wins.load()) + 0.5 * double(draws.load())) / played, double(sum_pcs.load()) / played,
 		total, gid.load(), zzz_groups.load(), dagger_groups.load(), mirror_groups.load(), zzz_err.load(), total_sims.load(), sec, o.gen_data);
 	return 0;
 }
