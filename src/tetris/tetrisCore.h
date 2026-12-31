@@ -1023,7 +1023,7 @@ private:
 		return eval_nnue_post(act, nm, clear, spin, pc, st.b2b, st.combo, rem - imm_rise, out_eff_mh, qp, c, act.use_hold);
 	}
 
-	/// @brief 编译期特化视界 1-ply 求解器（UseNN=false 时零成本移除 Top-10 候选数组）
+	/// @brief 编译期特化视界 1-ply 求解器（UseNN=false 时零成本移除 Top-4 候选数组）
 	template <bool UseNN>
 	[[nodiscard]] double horizon_solve(double root_board, double prior_rate, double base_v,
 		std::uint64_t hkey, const Action* raw, int rn, bool* out_all_dead) const noexcept {
@@ -1034,7 +1034,7 @@ private:
 		const bool forbid_eh = (s_.hold == Piece::None && (s_.q_det_mask & 1U) == 0U);
 		struct HCand { int idx = 0; double heur_v = -1e30, acc_eff = 0.0, heur_t = 0.0; MoveSim sim{}; };
 		struct Empty {};
-		static constexpr int kTop = 10;
+		static constexpr int kTop = 4;
 		std::conditional_t<UseNN, std::array<HCand, kTop>, Empty> top_safe{}, top_any{};
 		int n_safe = 0, n_any = 0; double best_safe = -1e30, best_any = -1e30; bool any_safe = false, any_alive = false;
 		auto ins = [](auto& arr, int& cnt, const HCand& c) noexcept {

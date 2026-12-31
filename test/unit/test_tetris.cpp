@@ -1689,6 +1689,135 @@ void test_phase2_eval_tspin_and_discipline() {
 		"Phase-2 门禁：高压受压时纸面 T2 相对平整盘面的边际溢价必须平滑衰减，杜绝高压恋战");
 }
 
+void test_phase3_nnue_v3_tactical_features_and_horizon() {
+	// 1) 构建零饱和 NNUE v3（ver=3, 128-32-32, ctx_feats=544），逐通道严格校验全部 8 组新增战术特征槽 512..543
+	const auto v3_path = std::filesystem::current_path() / "test_phase3_nnue_v3.nnue";
+	{
+		constexpr int H1 = 128, H2 = 32, H3 = 32;
+		std::ofstream out(v3_path, std::ios::binary);
+		const std::uint32_t head[5]{ 0x45554E4Eu, 3u, H1, H2, H3 };
+		out.write(reinterpret_cast<const char*>(head), sizeof(head));
+		std::vector<std::int16_t> re(20 * 1024 * H1, 0);
+		std::vector<std::int16_t> ce(544 * H1, 0);
+		for (int s = 512; s <= 519; ++s) ce[static_cast<std::size_t>(s) * H1 + 0] = static_cast<std::int16_t>(16 + 12 * (s - 512)); // t_dist
+		for (int s = 520; s <= 527; ++s) ce[static_cast<std::size_t>(s) * H1 + 1] = static_cast<std::int16_t>(16 + 12 * (s - 520)); // garb_blk
+		for (int s = 528; s <= 535; ++s) ce[static_cast<std::size_t>(s) * H1 + 2] = static_cast<std::int16_t>(16 + 12 * (s - 528)); // sec_well
+		for (int s = 536; s <= 539; ++s) ce[static_cast<std::size_t>(s) * H1 + 3] = static_cast<std::int16_t>(20 + 24 * (s - 536)); // t2_bucket
+		ce[540ULL * H1 + 4] = 64; // b2b x t2
+		ce[541ULL * H1 + 5] = 64; // t2 x t_dist<=2
+		ce[542ULL * H1 + 6] = 64; // garb_open
+		ce[543ULL * H1 + 7] = 64; // cd >= 4
+		std::array<std::int16_t, H1> b0{};
+		std::vector<std::int8_t> w1(H2 * H1, 0), w2(H3 * H2, 0);
+		for (int ch = 0; ch < 8; ++ch) { w1[ch * H1 + ch] = 64; w2[ch * H2 + ch] = 64; }
+		std::array<std::int32_t, H2> b1{};
+		std::array<std::int32_t, H3> b2{};
+		std::array<std::int8_t, H3> vw{}, pw{};
+		const int v_primes[8]{ 1, 2, 3, 5, 7, 11, 13, 17 };
+		const int p_primes[8]{ 17, 13, 11, 7, 5, 3, 2, 1 };
+		for (int ch = 0; ch < 8; ++ch) { vw[ch] = static_cast<std::int8_t>(v_primes[ch]); pw[ch] = static_cast<std::int8_t>(p_primes[ch]); }
+		std::int32_t vb = 0, pb = 0;
+		auto wr = [&](const void* p, std::size_t n) { out.write(static_cast<const char*>(p), static_cast<std::streamsize>(n)); };
+		wr(re.data(), re.size() * 2); wr(ce.data(), ce.size() * 2); wr(b0.data(), sizeof(b0));
+		wr(w1.data(), w1.size()); wr(b1.data(), sizeof(b1)); wr(w2.data(), w2.size()); wr(b2.data(), sizeof(b2));
+		wr(vw.data(), sizeof(vw)); wr(&vb, 4); wr(pw.data(), sizeof(pw)); wr(&pb, 4);
+	}
+
+	NNUEEngine nn3;
+	aver::verify(nn3.load(v3_path.string()) && nn3.version() == 3u, "NNUE v3 模型必须成功加载且版本为 3");
+
+	auto make_td = [](std::initializer_list<std::uint64_t> rows) {
+		TetrisMap m(10, 40);
+		int y = static_cast<int>(rows.size()) - 1;
+		for (std::uint64_t r : rows) m.set_row(y--, r);
+		m.update();
+		return m;
+	};
+	auto check_v3 = [&](const char* name, const TetrisMap& m, std::uint8_t cur, std::uint8_t hold,
+		const std::uint8_t nq[5], std::uint8_t b2b, std::initializer_list<int> slots) {
+		std::uint16_t r20[20]{};
+		m.to_rows20(r20);
+		NNUEAcc acc{};
+		nn3.refresh_board(acc, r20, m.roof);
+		const auto out = nn3.eval(acc, m.data, cur, hold, nq, b2b, 0, 0, std::uint8_t((std::min)(19, m.roof)), 0);
+		const int base_off[8]{ 512, 520, 528, 536, 540, 541, 542, 543 };
+		const int vp[8]{ 1, 2, 3, 5, 7, 11, 13, 17 };
+		const int pp[8]{ 17, 13, 11, 7, 5, 3, 2, 1 };
+		int ev_i = 0, ep_i = 0;
+		for (int s : slots) {
+			int ch = 7;
+			for (int k = 0; k < 7; ++k) if (s >= base_off[k] && s < base_off[k + 1]) { ch = k; break; }
+			const int raw = (ch >= 4) ? 64 : ((ch == 3) ? (20 + 24 * (s - 536)) : (16 + 12 * (s - base_off[ch])));
+			const int a1 = (raw * raw) >> 7;
+			ev_i += a1 * vp[ch];
+			ep_i += a1 * pp[ch];
+		}
+		const float ev = static_cast<float>(ev_i) / (127.0f * 64.0f);
+		const float ep = static_cast<float>(ep_i) / (127.0f * 64.0f);
+		const std::string msg = std::format("NNUE v3 特征槽校验失败 ({}): got=({:.6f},{:.6f}) exp=({:.6f},{:.6f})", name, out.value, out.policy_logit, ev, ep);
+		aver::verify(std::abs(out.value - ev) < 1e-6f && std::abs(out.policy_logit - ep) < 1e-6f, msg);
+	};
+
+	// 用例 A：现成接地 T2 + B2B + next[0]=T（t_dist=1, garb_blk=0, sec_well=0, t2=3, 540/541/542 全亮）
+	// 从下往上看（最右位=x=0）：y=1 缺 x=4（clean9 行！），y=2 缺 x=3..5，y=3 仅 x=3 悬檐，y=0 缺 x=9
+	const TetrisMap m_t2_b2b = make_td({
+		0b0000001000ULL, // y3 顶（x=3 悬檐）
+		0b1111000111ULL, // y2（7 格满，x=3,4,5 空）
+		0b1111101111ULL, // y1（9 格满，x=4 空 -> clean9 且 garb_blk=0）
+		0b0111111111ULL, // y0 底（x=9 空）
+	});
+	const std::uint8_t nq_t1[5]{ 2, 0, 1, 3, 4 };
+	check_v3("t2_b2b_ready", m_t2_b2b, 0, 7, nq_t1, 1, { 513, 520, 528, 539, 540, 541, 542 });
+
+	// 用例 B：压死 3 格垃圾井 + 独立 3 格深次级井 + 确认 6 块无 T（t_dist=7, garb_blk=3, sec_well=6/2=3, t2=0）
+	// 从下往上看（最右位=x=0）：y=0 为 clean9（仅 x=4 空），x=4 上方 y=1..3 全实心（garb_blk=3）；
+	// x=1 在 y=1..3 空且左右 x=0,2 实心（深度 3 次级井，主井 x=9 空）
+	const TetrisMap m_buried = make_td({
+		0b0111111101ULL, // y3 顶（x=1,9 空）
+		0b0111111101ULL, // y2（x=1,9 空）
+		0b0111111101ULL, // y1（x=1,9 空）
+		0b1111101111ULL, // y0 底（clean9 仅 x=4 空，被 y=1..3 压 3 格）
+	});
+	const std::uint8_t nq_no_t[5]{ 0, 1, 3, 4, 5 };
+	check_v3("buried_garb_secwell", m_buried, 0, 7, nq_no_t, 0, { 519, 523, 531, 536 });
+
+	// 用例 C：接地半成型 T 悬檐 + 手持 T（t_dist=0, t2_bucket=1）
+	// 从下往上看（最右位=x=0）：y=2 仅 x=3 悬檐，y=1 空，y=0 在 x=3,5 有支撑（x=4 空），无满行
+	const TetrisMap m_partial = make_td({
+		0b0000001000ULL, // y2 顶（x=3 悬檐）
+		0b0000000000ULL, // y1（x=3,4,5 空）
+		0b0000101000ULL, // y0 底（x=3,5 支撑，x=4 空）
+	});
+	check_v3("partial_t_overhang", m_partial, 2, 7, nq_no_t, 0, { 512, 520, 528, 537 });
+
+	// 用例 D：深干枯盘面（x=4 在 y=4 悬顶封盖 y=0..3，y=4 仅 1 格实心 -> clear_dist==6 >= 4 -> 543 亮灯）
+	// 从下往上看（最右位=x=0）：仅 (4,4) 实心，y=0..3 在 x=4 处均为被压空洞，y=4 需填 9 列×5 行 -> cd=6
+	const TetrisMap m_dry = make_td({
+		0b0000010000ULL, // y4 顶（仅 x=4 实心）
+		0b0000000000ULL, // y3（x=4 下方为空洞，整行受阻）
+		0b0000000000ULL, // y2
+		0b0000000000ULL, // y1
+		0b0000000000ULL, // y0 底
+	});
+	check_v3("deep_dry_cd4", m_dry, 0, 7, nq_no_t, 0, { 519, 520, 528, 536, 543 });
+
+	// 2) 轻量 Top-4 horizon_solve<true> (nn_horizon_enable=true) 端到端搜索验证
+	TetrisMap open_m(10, 40);
+	const std::vector<Piece> nexts{ Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z };
+	pw::TetrisEnv env(open_m, Piece::O, Piece::None, true, nexts, 0, 0, 0, kDefaultDySpawn, 20261231u, &nn3, false, false, true);
+	pw::SearchParams sp{};
+	sp.nn_horizon_enable = true;
+	env.set_search_params(sp);
+	TreeContext tree;
+	StaticSearchContext cfg{ 160, 0, 20261231u, {}, sp };
+	const auto res = tree.search(env, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(res.found && res.sims >= 80 && !res.roots.empty() && std::isfinite(res.roots.front().best_v),
+		"Phase-3 门禁：NNUE v3 + Top-4 horizon_solve<true> 必须正常完成搜索并产出有限最优值");
+
+	std::filesystem::remove(v3_path);
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1737,6 +1866,7 @@ int main() {
 	test_exact_spawn_overlap_death_detection();
 	test_phase1_search_integrity_and_kick4();
 	test_phase2_eval_tspin_and_discipline();
+	test_phase3_nnue_v3_tactical_features_and_horizon();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

@@ -1378,11 +1378,11 @@ void flush_adv_episode(NNUEEngine& writer, std::atomic<std::uint32_t>& gid,
 				vt = std::clamp(0.65f * base_v + delta + 0.35f * sn.mcts_v + cand_hi_diff, -1.15f, 1.15f);
 			}
 			else if (is_teacher) {
-				const float delta = (idx == rec.chosen) ? 0.24f : (-0.24f * inv_others);
-				vt = std::clamp(v_local + delta + 0.35f * sn.mcts_v + cand_hi_diff, -1.15f, 1.15f);
+				const float delta = (idx == rec.chosen) ? 0.18f : (-0.18f * inv_others);
+				vt = std::clamp(0.80f * v_local + delta + 0.30f * sn.mcts_v + cand_hi_diff, -1.15f, 1.15f);
 			}
 			else {
-				vt = std::clamp(0.80f * v_local + 0.40f * sn.mcts_v + cand_hi_diff, -1.15f, 1.15f);
+				vt = std::clamp(0.80f * v_local + 0.35f * sn.mcts_v + cand_hi_diff, -1.15f, 1.15f);
 			}
 			const float out_pol = train_policy ? sn.pol : 0.0f;
 			writer.write_sample(sn.rows, sn.cur, sn.hold, sn.nq, sn.b2b, sn.cmb, sn.pend, sn.mh, sn.meta, vt, out_pol, my_gid);

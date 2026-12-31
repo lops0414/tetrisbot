@@ -1,5 +1,5 @@
 ﻿// ============================================================================
-//  Tetris:NNUE —— AVX2 SIMD 向量化神经网络推理引擎（v2-Compact 128-32-32 / v2-512 / v1）
+//  Tetris:NNUE —— AVX2 SIMD 向量化神经网络推理引擎（v3 544维战术特征 / v2 / v1 全向后兼容）
 //  20 逐行 + 32 纵向结构 + 15 对局上下文；128-32-32 版全表仅 5.4MB，常驻 L1/L2/L3 缓存！
 // ============================================================================
 module;
@@ -225,11 +225,11 @@ inline bool NNUEEngine::load(std::string_view path) {
 	if (h[1] == 1U && h[2] == 256U && h[3] == 32U && h[4] == 32U) {
 		d.ver = 1U; d.bands = 4; d.ctx_feats = 128; d.h1 = 256; d.h2 = 32; d.h3 = 32;
 	}
-	else if (h[1] == 2U
+	else if ((h[1] == 2U || h[1] == 3U)
 		&& (h[2] == 128U || h[2] == 256U || h[2] == 512U)
 		&& (h[3] == 32U || h[3] == 64U)
 		&& (h[4] == 32U || h[4] == 64U)) {
-		d.ver = 2U; d.bands = 20; d.ctx_feats = 512;
+		d.ver = h[1]; d.bands = 20; d.ctx_feats = (h[1] >= 3U) ? 544 : 512;
 		d.h1 = static_cast<int>(h[2]);
 		d.h2 = static_cast<int>(h[3]);
 		d.h3 = static_cast<int>(h[4]);
@@ -446,7 +446,7 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 	std::uint8_t max_h, std::uint8_t meta, bool pre_queue) const noexcept {
 	const auto& d = *p_;
 
-	int ctx[64]{}, n = 0;
+	int ctx[72]{}, n = 0;
 	if (!pre_queue) {
 		if (cur < 7U) ctx[n++] = static_cast<int>(cur);
 		ctx[n++] = 7 + (std::min)(7, static_cast<int>(hold));
@@ -536,6 +536,78 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 		ctx[n++] = 502 + (std::min)(7, max_blk); // 502..509
 		if (wdepth >= 3) ctx[n++] = 510; // 510
 		if (spawn_ch >= 14) ctx[n++] = 511; // 511
+
+		// v3 战术特征槽 512..543（与 tools/train-nnue.py GPU 向量化提取 100% 比特精确一致且镜像不变）
+		if (d.ver >= 3U) {
+			// 512..519: t_dist (0=cur/hold 为 T, 1..5=next_q 位置, 6=含未知槽, 7=已知 6 块全无 T)
+			int t_dist = 7;
+			if (cur == 2U || hold == 2U) {
+				t_dist = 0;
+			}
+			else {
+				bool any_unk = (cur >= 7U);
+				for (int i = 0; i < 5; ++i) {
+					if (next_q[i] == 2U) { t_dist = i + 1; break; }
+					if (next_q[i] >= 7U) any_unk = true;
+				}
+				if (t_dist == 7 && any_unk) t_dist = 6;
+			}
+			ctx[n++] = 512 + t_dist;
+
+			// 520..527: garb_blk（最高洁净 9/10 垃圾洞行上方被压格数 0..7）
+			int garb_blk = 0;
+			if (clean9 != 0ULL) {
+				const int top_g = 63 - std::countl_zero(clean9);
+				for (int x = 0; x < 10; ++x) {
+					if (((col20_arr[x] >> top_g) & 1ULL) == 0ULL) {
+						if (ch[x] > top_g + 1) garb_blk = (std::min)(7, ch[x] - 1 - top_g);
+						break;
+					}
+				}
+			}
+			ctx[n++] = 520 + garb_blk;
+
+			// 528..535: sec_well_bucket（非主井 wx 孤立次级井深度二次方和 // 2，0..7）
+			int sec_well_sum = 0;
+			if (max_ch > 1) {
+				for (int x = 0; x < 10; ++x) {
+					if (x == wx || ch[x] >= max_ch) continue;
+					const std::uint64_t l = (x > 0) ? col20_arr[x - 1] : lim_mask;
+					const std::uint64_t r = (x < 9) ? col20_arr[x + 1] : lim_mask;
+					const int sw_d = (std::min)(6, std::countr_one((((~col20_arr[x]) & l & r & lim_mask) >> ch[x])));
+					sec_well_sum += sw_d * (sw_d + 1) / 2;
+				}
+			}
+			ctx[n++] = 528 + (std::min)(7, sec_well_sum / 2);
+
+			// 536..539: t2_bucket（接地且天空畅通 T2 槽就绪度：0=无, 1=半成型悬檐, 2=单行就绪, 3=双行现成 TSD）
+			int t2_bucket = 0;
+			for (int x = 0; x <= 7; ++x) {
+				const int y = ch[x + 1];
+				if (y > 17) continue;
+				const bool s_ok = (((col20_arr[x] >> y) & 1ULL) != 0ULL) && (((col20_arr[x + 2] >> y) & 1ULL) != 0ULL);
+				if (!s_ok) continue;
+				const bool b_ok = (((col20_arr[x] >> (y + 1)) & 1ULL) == 0ULL) && (((col20_arr[x + 2] >> (y + 1)) & 1ULL) == 0ULL);
+				if (!b_ok) continue;
+				const bool ov_l = ((col20_arr[x] >> (y + 2)) & 1ULL) != 0ULL;
+				const bool ov_r = ((col20_arr[x + 2] >> (y + 2)) & 1ULL) != 0ULL;
+				if (ov_l == ov_r) continue;
+				int r0_cnt = 0, r1_cnt = 0;
+				for (int c = 0; c < 10; ++c) {
+					r0_cnt += static_cast<int>((col20_arr[c] >> y) & 1ULL);
+					r1_cnt += static_cast<int>((col20_arr[c] >> (y + 1)) & 1ULL);
+				}
+				const int sc = 1 + (r0_cnt == 9 ? 1 : 0) + (r1_cnt == 7 ? 1 : 0);
+				if (sc > t2_bucket) t2_bucket = sc;
+			}
+			ctx[n++] = 536 + t2_bucket;
+
+			// 540..543: 战术交互布尔特征（B2B×T2、T槽×供T、垃圾井畅通、深干枯 cd>=4）
+			if (t2_bucket >= 3 && b2b != 0U) ctx[n++] = 540;
+			if (t2_bucket >= 2 && t_dist <= 2) ctx[n++] = 541;
+			if (clean9 != 0ULL && garb_blk == 0) ctx[n++] = 542;
+			if (cd >= 4) ctx[n++] = 543;
+		}
 	}
 
 	alignas(32) std::uint8_t a1[Impl::kMaxH1]{};
@@ -543,8 +615,8 @@ inline NNUEOut NNUEEngine::eval(const NNUEAcc& base, const std::uint64_t* cols10
 	alignas(32) std::uint8_t a3[Impl::kMaxH3]{};
 
 #if defined(__AVX2__)
-	// 寄存器融合：base + sum(ctx_emb) -> SCReLU -> a1（消除 46 轮 acc[512] L1 读写往返 + memcpy！）
-	const std::int16_t* ctx_ptrs[64];
+	// 寄存器融合：base + sum(ctx_emb) -> SCReLU -> a1（消除 65 轮 acc[512] L1 读写往返 + memcpy！）
+	const std::int16_t* ctx_ptrs[72];
 	for (int k = 0; k < n; ++k)
 		ctx_ptrs[k] = d.ctx_emb.data() + static_cast<std::size_t>(ctx[k]) * d.h1;
 	const __m256i vzero = _mm256_setzero_si256();

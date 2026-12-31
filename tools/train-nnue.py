@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RTX 4060 High-Speed Generalizable NNUE v2 Trainer (20 Exact Rows + Vertical Column Features + 512-64-64)
+RTX 4060 High-Speed Generalizable NNUE v3 Trainer (20 Exact Rows + Vertical & Tactical 544-Ctx Features)
 Key Convergence & Anti-Local-Optimum Upgrades:
   1. Decoupled Factorizer vs Residual (Stockfish-style): row_proj (583K) & ctx_emb learn fast with clean
      geometry; row_res (10.5M) uses 0.12x LR + strong weight decay (0.15) + warmup freeze to kill 2x overfit!
@@ -23,8 +23,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-NNUE_MAGIC, TDAT_MAGIC, VERSION = 0x45554E4E, 0x54414454, 2
-ROWS, ROW_MASKS, CTX_FEATS = 20, 1024, 512
+NNUE_MAGIC, TDAT_MAGIC, VERSION = 0x45554E4E, 0x54414454, 3
+ROWS, ROW_MASKS, CTX_FEATS = 20, 1024, 544
 H1, H2, H3 = 128, 64, 64
 
 SAMPLE_DTYPE = np.dtype([
@@ -195,10 +195,10 @@ class ModelEMA:
 
 def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, max_h, act_meta,
                            col_bits, row_1_20, row_0_19, col_idx10, diff_off9, geo_ptc_lut):
-    """Bit-exact GPU vectorized extraction of 15 game context + 42 vertical/tactical/clear_dist features = 57 slots."""
+    """Bit-exact GPU vectorized extraction of 15 game context + 42 v2 + 8 v3 tactical slots = 65 slots."""
     N = rows_flat.shape[0]
     device = rows_flat.device
-    ctx = torch.full((N, 57), CTX_FEATS, dtype=torch.long, device=device)
+    ctx = torch.full((N, 65), CTX_FEATS, dtype=torch.long, device=device)
 
     ctx[:, 0] = torch.where(cur < 7, cur.clamp(0, 6), CTX_FEATS)
     ctx[:, 1] = 7 + hold.clamp(0, 7)
@@ -297,6 +297,60 @@ def build_ctx_and_vertical(rows_flat, cur, hold, next_q, b2b, combo, pending, ma
     ptc = torch.where(row_valid, ptc, torch.full_like(ptc, 6))
     cd = torch.where(roof > 0, ptc.amin(dim=1).clamp(1, 6), torch.full_like(roof, 3))
     ctx[:, 56] = 397 + (cd - 1).clamp(0, 2)
+
+    # Slots 57..64: NNUE v3 tactical features in 512..543 (100% bit-exact with C++ NNUEEngine::eval)
+    has_t_now = (cur == 2) | (hold == 2)
+    any_unk = (cur >= 7) | (next_q >= 7).any(dim=1)
+    t_dist = torch.where(any_unk, torch.full_like(cur, 6), torch.full_like(cur, 7))
+    for i in range(4, -1, -1):
+        t_dist = torch.where(next_q[:, i] == 2, torch.full_like(t_dist, i + 1), t_dist)
+    t_dist = torch.where(has_t_now, torch.zeros_like(t_dist), t_dist)
+    ctx[:, 57] = 512 + t_dist
+
+    top_g = (clean9.long() * row_1_20.squeeze(-1)).amax(dim=1) - 1
+    has_g = top_g >= 0
+    top_g_safe = top_g.clamp(min=0)
+    top_row_occ = occ.gather(1, top_g_safe.view(N, 1, 1).expand(N, 1, 10)).squeeze(1)
+    gx = torch.argmin(top_row_occ, dim=1)
+    ch_gx = ch.gather(1, gx.unsqueeze(1)).squeeze(1)
+    garb_blk = torch.where(has_g & (ch_gx > top_g_safe + 1), (ch_gx - 1 - top_g_safe).clamp(0, 7), torch.zeros_like(ch_gx))
+    ctx[:, 58] = 520 + garb_blk
+
+    occ_l = F.pad(occ[:, :, :-1], (1, 0), value=1)
+    occ_r = F.pad(occ[:, :, 1:], (0, 1), value=1)
+    r_ge_ch = row_0_19.unsqueeze(-1) >= ch.unsqueeze(1)
+    r_lt_roof = row_0_19.unsqueeze(-1) < roof.unsqueeze(1).unsqueeze(-1)
+    in_well_cell = (occ == 0) & (occ_l == 1) & (occ_r == 1) & r_ge_ch & r_lt_roof
+    first_not_well = torch.where(r_ge_ch & (~in_well_cell), row_0_19.unsqueeze(-1), torch.full_like(occ, 20)).amin(dim=1)
+    sw_d = torch.where((col_idx10 == wx.unsqueeze(1)) | (ch >= roof.unsqueeze(1)) | (roof.unsqueeze(1) <= 1),
+                       torch.zeros_like(ch), (first_not_well - ch).clamp(0, 6))
+    sec_well_sum = (sw_d * (sw_d + 1) // 2).sum(dim=1)
+    ctx[:, 59] = 528 + (sec_well_sum // 2).clamp(0, 7)
+
+    # Grounded open-sky T2 slot scan at y = ch[:, x+1] for x in 0..7
+    row_cnt = occ.sum(dim=2)  # (N, 20)
+    t2_bucket = torch.zeros(N, dtype=torch.long, device=device)
+    for x in range(8):
+        y = ch[:, x + 1]
+        y_ok = y <= 17
+        ys = y.clamp(0, 17)
+        y1 = ys + 1
+        y2 = ys + 2
+        s_ok = (occ[:, :, x].gather(1, ys.unsqueeze(1)).squeeze(1) == 1) & (occ[:, :, x + 2].gather(1, ys.unsqueeze(1)).squeeze(1) == 1)
+        b_ok = (occ[:, :, x].gather(1, y1.unsqueeze(1)).squeeze(1) == 0) & (occ[:, :, x + 2].gather(1, y1.unsqueeze(1)).squeeze(1) == 0)
+        ov_l = occ[:, :, x].gather(1, y2.unsqueeze(1)).squeeze(1) == 1
+        ov_r = occ[:, :, x + 2].gather(1, y2.unsqueeze(1)).squeeze(1) == 1
+        valid = y_ok & s_ok & b_ok & (ov_l != ov_r)
+        r0_full = (row_cnt.gather(1, ys.unsqueeze(1)).squeeze(1) == 9).long()
+        r1_full = (row_cnt.gather(1, y1.unsqueeze(1)).squeeze(1) == 7).long()
+        sc = torch.where(valid, 1 + r0_full + r1_full, torch.zeros_like(t2_bucket))
+        t2_bucket = torch.maximum(t2_bucket, sc)
+    ctx[:, 60] = 536 + t2_bucket
+
+    ctx[:, 61] = torch.where((t2_bucket >= 3) & (b2b > 0), 540, CTX_FEATS)
+    ctx[:, 62] = torch.where((t2_bucket >= 2) & (t_dist <= 2), 541, CTX_FEATS)
+    ctx[:, 63] = torch.where(has_g & (garb_blk == 0), 542, CTX_FEATS)
+    ctx[:, 64] = torch.where(cd >= 4, 543, CTX_FEATS)
     return ctx
 
 
@@ -441,7 +495,7 @@ def export_nnue_v2(model: TetrisNNUEv2, out_path: str):
     os.replace(tmp_path, out_path)
     pt_path = os.path.splitext(out_path)[0] + ".pt"
     torch.save(m.state_dict(), pt_path)
-    print(f"[Export] NNUE v2 ({m.h1}-{m.h2}-{m.h3}) -> {out_path} ({os.path.getsize(out_path)/1024/1024:.2f} MB) | {pt_path}", flush=True)
+    print(f"[Export] NNUE v{VERSION} ({m.h1}-{m.h2}-{m.h3}, ctx={CTX_FEATS}) -> {out_path} ({os.path.getsize(out_path)/1024/1024:.2f} MB) | {pt_path}", flush=True)
 
 
 def main():
@@ -479,7 +533,7 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
-        print(f"[GPU] {torch.cuda.get_device_name(0)} (NNUE v2 · SGDR+EMA+RelVal · escape={args.escape_mode})", flush=True)
+        print(f"[GPU] {torch.cuda.get_device_name(0)} (NNUE v{VERSION} · SGDR+EMA+RelVal · escape={args.escape_mode})", flush=True)
 
     ds = load_grouped_datasets(args.data, args.max_k, device, max_groups=args.max_groups)
     G, K = ds["rows"].shape[0], args.max_k
@@ -516,9 +570,15 @@ def main():
     if args.escape_mode != "fresh" and args.resume and os.path.exists(args.resume):
         try:
             sd = torch.load(args.resume, map_location=device, weights_only=True)
+            if "ctx_emb.weight" in sd and sd["ctx_emb.weight"].shape != model.ctx_emb.weight.shape:
+                old_w = sd.pop("ctx_emb.weight")
+                with torch.no_grad():
+                    n_copy = min(old_w.shape[0] - 1, CTX_FEATS)
+                    if old_w.shape[1] == model.ctx_emb.weight.shape[1] and n_copy > 0:
+                        model.ctx_emb.weight[:n_copy].copy_(old_w[:n_copy])
             model.load_state_dict(sd, strict=False)
             loaded = True
-            print(f"[Resume] Loaded v2 checkpoint: {args.resume}", flush=True)
+            print(f"[Resume] Loaded v{VERSION} checkpoint: {args.resume}", flush=True)
             if args.escape_mode == "perturb":
                 model.perturb_to_escape(sigma=0.022)
                 print("[Escape] Applied weight perturbation + 0.45x row_res shrink to escape local optimum!", flush=True)
@@ -602,10 +662,10 @@ def main():
             b2b.reshape(-1), cmb.reshape(-1), pend.reshape(-1), mh.reshape(-1), meta.reshape(-1),
             col_bits, row_1_20, row_0_19, col_idx10, diff_off9, geo_ptc_lut
         )
-        # Mild feature dropout on vertical/row/tactical/clear_dist context during training to prevent co-adaptation
+        # Mild feature dropout on vertical/row/tactical/clear_dist/v3 context during training to prevent co-adaptation
         if augment:
-            drop_m = torch.rand((B * K, 42), device=device) < 0.06
-            flat_ctx[:, 15:57] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:57])
+            drop_m = torch.rand((B * K, 50), device=device) < 0.06
+            flat_ctx[:, 15:65] = torch.where(drop_m, CTX_FEATS, flat_ctx[:, 15:65])
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             vp, pl = net(flat_rows, flat_ctx, qat=True)
