@@ -45,6 +45,7 @@ export struct Search {
 		auto in_box = [](int x, int y) noexcept { return unsigned(x + kXB) < 12U && unsigned(y + kYB) < unsigned(kH); };
 		auto at = [&](int r, int x, int y) noexcept -> std::uint8_t& { return vis[(std::size_t(r) * 12 + (x + kXB)) * kH + (y + kYB)]; };
 		const bool need_rot = (target.type == Piece::T) && (target.typeTSpin != TSpinType::None || (target.lastRotate && target.spin));
+		const bool need_k4 = need_rot && target.kick4;
 
 		std::vector<Step> q; q.reserve(512);
 		q.push_back({ -1, start, Oper::None, 0 });
@@ -57,11 +58,11 @@ export struct Search {
 			auto push = [&](std::optional<TetrisNode> nxt, Oper op, bool rot, int dc) {
 				if (!nxt || !in_box(nxt->x, nxt->y)) return;
 				const int nc = cur.cost + dc;
-				if (*nxt == target && (!need_rot || rot)) {
+				if (*nxt == target && (!need_rot || rot) && (!need_k4 || nxt->kick4)) {
 					if (nc < best_cost) { best_cost = nc; best_idx = int(q.size()); q.push_back({ int(i), *nxt, op, nc }); }
 					return;
 				}
-				const std::uint8_t bit = (need_rot && rot) ? 2U : 1U;
+				const std::uint8_t bit = (need_k4 && nxt->kick4) ? 4U : ((need_rot && rot) ? 2U : 1U);
 				if (auto& v = at(nxt->rs, nxt->x, nxt->y); (v & bit) == 0U) { v |= bit; q.push_back({ int(i), *nxt, op, nc }); }
 			};
 			push(TetrisNode::shift(cur.node, map, -1, 0), Oper::Left, false, 1);
@@ -219,16 +220,16 @@ struct SearchParams {
 	double nn_root_pol_scale = 0.20, nn_root_pol_cap = 0.80;
 	int nn_max_depth = 2;
 	bool nn_horizon_enable = false;
-	double spread_c = 0.18, bv_w_base = 0.49, bv_w_prog = 0.20, getbest_bv_w = 0.81;
-	int d0_min_top_cap = 29, d0_check_lim = 6, d1_min_top_cap = 8, d1_check_lim = 4, d2_min_top_cap = 4, d2_check_lim = 3, inherit_n_cap = 10;
+	double spread_c = 0.30, bv_w_base = 0.49, bv_w_prog = 0.20, getbest_bv_w = 0.81;
+	int d0_min_top_cap = 36, d0_check_lim = 10, d1_min_top_cap = 10, d1_check_lim = 6, d2_min_top_cap = 5, d2_check_lim = 4, inherit_n_cap = 10;
 };
 
 /// @brief PW-HBTS 退火、层级收缩与无上界渐进加宽调度器（严格满足 RULE-15 C7/C10）
 struct Schedule {
 	double omega = 0.68, eta = 0.5, kappa0 = 1.0, kappa_max = 16.0, tau_max = 1000.0;
 	double n0_min = 1.0, n0_max = 4.0, child_n0_cap = 2.0, pw_coef = 2.0, pw_pow = 0.42, anytime_eps_coef = 0.12;
-	double pw_d0_c = 1.52, pw_d0_pow = 0.35, pw_d1_c = 1.25, pw_d1_pow = 0.31;
-	double pw_d2_c = 1.08, pw_d2_pow = 0.28, pw_d3_c = 1.00, pw_d3_pow = 0.26;
+	double pw_d0_c = 2.00, pw_d0_pow = 0.38, pw_d1_c = 1.50, pw_d1_pow = 0.33;
+	double pw_d2_c = 1.20, pw_d2_pow = 0.29, pw_d3_c = 1.00, pw_d3_pow = 0.26;
 
 	double tau(double p) const noexcept { return (std::min)(tau_max, std::pow(1.0 - p, -omega)); }                                     ///< @brief 进度 p 对应的后验采样精度 tau（有上界）
 	double kappa(double p, std::size_t n) const noexcept { return (std::min)(kappa_max, kappa0 * (std::min)(std::pow(1.0 - p, -eta), std::sqrt(n + 1.0))); } ///< @brief 层级收缩强度 kappa（有上界）
@@ -241,12 +242,12 @@ struct Schedule {
 		return (std::max)(fl, std::size_t(std::ceil((std::max)(0.70, c) * std::pow(n + 1.0, (std::max)(0.16, pw)))));
 	}
 
-	/// @brief 按节点深度 d 与访问量 n 计算分层渐进加宽展开上限
+	/// @brief 按节点深度 d 与访问量 n 计算分层宽浅渐进加宽展开上限
 	std::size_t pw_limit_for(std::size_t n, std::size_t d) const noexcept {
 		switch (d) {
-		case 0:  return pw_curve(n, pw_d0_c, pw_d0_pow, 5);
-		case 1:  return pw_curve(n, pw_d1_c, pw_d1_pow, 3);
-		case 2:  return pw_curve(n, pw_d2_c, pw_d2_pow, 2);
+		case 0:  return pw_curve(n, pw_d0_c, pw_d0_pow, 8);
+		case 1:  return pw_curve(n, pw_d1_c, pw_d1_pow, 4);
+		case 2:  return pw_curve(n, pw_d2_c, pw_d2_pow, 3);
 		default: return pw_curve(n, pw_d3_c, pw_d3_pow, 2);
 		}
 	}
@@ -295,12 +296,14 @@ public:
 				double rv[160], hi = -1e30;
 				for (int i = 0; i < nc; ++i) { const auto& c = ap[cids[i]]; rv[i] = c.has_best ? c.best_v : c.belief.mean(); hi = (std::max)(hi, rv[i]); }
 				std::nth_element(rv, rv + nc / 2, rv + nc);
-				spread = std::clamp((hi - rv[nc / 2]) * 1.5, 3.0, 45.0);
+				spread = std::clamp((hi - rv[nc / 2]) * 1.5, 3.0, 80.0);
 			}
 		}
 		const double kap = sch.kappa(p, lv);
 		const double log_lv = Closed ? std::log(double(lv) + 2.0) : 0.0;
-		const double bv_w = Closed ? std::clamp(sp.bv_w_base + sp.bv_w_prog * p, 0.25, 0.98) : (0.55 * p * p);
+		const double bv_w = Closed
+			? std::clamp(sp.bv_w_base * (0.55 + 0.45 * p) + sp.bv_w_prog * p, 0.18, 0.95)
+			: (0.55 * p * p);
 		const double sp_c = Closed ? (std::max)(0.0, sp.spread_c) : 0.0;
 		std::uint32_t best = cids[0]; double best_sc = -1e30;
 		for (int i = 0; i < nc; ++i) {
@@ -326,7 +329,8 @@ public:
 	/// @brief 按防顶死安全层级、最小访问置信门限与 PW-HBTS 消偏得分对根候选动作排序
 	template <typename StatsT>
 	static void pw_rank_roots(std::vector<StatsT>& roots, std::size_t sum_v, int up_att, const SearchParams& sp) noexcept {
-		const std::size_t min_rel = std::clamp(sum_v / 24, std::size_t{ 4 }, std::size_t{ 64 });
+		const std::size_t cap_rel = std::size_t((std::min)((std::max)(4, sp.d0_min_top_cap), std::clamp(sp.d0_min_top_cap - 4, 8, 28)));
+		const std::size_t min_rel = std::clamp(sum_v / 48, std::size_t{ 4 }, cap_rel);
 		const double gbw = std::clamp(sp.getbest_bv_w, 0.30, 0.95);
 		rg::sort(roots, [&](const StatsT& a, const StatsT& b) {
 			if (a.defense.lethal_now != b.defense.lethal_now) return !a.defense.lethal_now;
@@ -595,7 +599,7 @@ public:
 			MoveDefenseInfo def{};
 			const int uh = raw[i].use_hold;
 			const auto [v, sp, is_ts] = eval_action_preview_ex(raw[i], &def, pre_hs.roof_holes, pre_hs.raw_holes,
-				node_depth == 0 ? 2 : 1, qp.nh[uh], qp.ncur[uh], &qp.nq[uh], true);
+				2, qp.nh[uh], qp.ncur[uh], &qp.nq[uh], true);
 			const bool mk = is_ts || (!def.lethal_now && (def.clear >= 4 || def.attack >= 4
 				|| (s_.combo >= 1 && def.clear > 0) || (check_pc && sp) || (hi_up && (def.clear > 0 || def.canceled > 0))));
 			scored[i] = { raw[i], v, 0.0f, mk, sp || (under_up && def.clear > 0), !def.lethal_now && def.clear == 0 && (raw[i].use_hold || sp),
@@ -613,7 +617,7 @@ public:
 			return a.v > b.v;
 		};
 
-		static constexpr std::array<int, 4> kMaxPick{ 32, 16, 16, 12 };
+		static constexpr std::array<int, 4> kMaxPick{ 32, 20, 18, 16 };
 		const int max_pick = kMaxPick[(std::min)(node_depth, 3)];
 		SA picked[32]; int keep_n = 0;
 		if (eff_n <= max_pick) { rg::copy_n(scored, eff_n, picked); keep_n = eff_n; }
@@ -621,13 +625,13 @@ public:
 			bool taken[160]{}; int mk[160], rem[160], mk_n = 0, rem_n = 0;
 			for (int i = 0; i < eff_n; ++i) if (scored[i].must_keep) mk[mk_n++] = i;
 			rg::sort(vw::counted(mk, mk_n), [&](int a, int b) { return sa_better(scored[a], scored[b]); });
-			for (int i = 0; i < mk_n && keep_n < (node_depth >= 3 ? 4 : 8); ++i) { picked[keep_n++] = scored[mk[i]]; taken[mk[i]] = true; }
+			for (int i = 0; i < mk_n && keep_n < (node_depth >= 3 ? 5 : 8); ++i) { picked[keep_n++] = scored[mk[i]]; taken[mk[i]] = true; }
 			for (int i = 0; i < eff_n; ++i) if (!taken[i]) rem[rem_n++] = i;
-			const int top_k = (std::min)(node_depth == 0 ? 20 : (node_depth <= 2 ? 12 : 8), rem_n);
+			const int top_k = (std::min)(node_depth == 0 ? 20 : (node_depth <= 2 ? 13 : 10), rem_n);
 			rg::partial_sort(rem, rem + top_k, rem + rem_n, [&](int a, int b) { return sa_better(scored[a], scored[b]); });
 			for (int i = 0; i < top_k && keep_n < max_pick; ++i) picked[keep_n++] = scored[rem[i]];
-			for (int i = top_k, ex = 0, cap_ex = (node_depth <= 1 ? 6 : 4); i < rem_n && ex < cap_ex && keep_n < max_pick; ++i)
-				if (scored[rem[i]].soft_keep || (node_depth <= 1 && scored[rem[i]].quiet_setup)) { picked[keep_n++] = scored[rem[i]]; ++ex; }
+			for (int i = top_k, ex = 0, cap_ex = (node_depth <= 1 ? 6 : 5); i < rem_n && ex < cap_ex && keep_n < max_pick; ++i)
+				if (scored[rem[i]].soft_keep || (node_depth <= 3 && scored[rem[i]].quiet_setup)) { picked[keep_n++] = scored[rem[i]]; ++ex; }
 		}
 
 		if (use_nn && keep_n > 0) {
@@ -666,6 +670,38 @@ public:
 	int fill_heuristic_actions_buf(Action* o, double* sc, int cap) const noexcept { return fill_legal_actions_buf(o, sc, cap, nullptr, true); } ///< @brief 强制纯启发式填充合法动作缓冲
 	void fill_legal_actions(std::vector<Action>& o) const { Action b[32]; const int n = fill_legal_actions_buf(b, nullptr, 32); o.insert(o.end(), b, b + n); } ///< @brief 将前 32 个优先合法动作追加到容器
 	[[nodiscard]] std::vector<Action> legal_actions() const { std::vector<Action> o; o.reserve(20); fill_legal_actions(o); return o; } ///< @brief 返回排序后的合法动作列表
+
+	/// @brief 零分配单遍直潜选优（跳过 NodeCache 分配、排序与 Stage-B NNUE，专供深层惰性 plunge 使用）
+	[[nodiscard]] bool pick_plunge_action(Action& out_act, std::uint32_t& out_meta) const noexcept {
+		Action raw[160];
+		const int rn = enumerate_raw_actions(raw, 160);
+		if (rn == 0) return false;
+		const bool under_up = (s_.up_att > 0);
+		const auto pre_hs = detail::compute_fast_hole_stats(s_.map);
+		const QueuePair qp = make_queue_pair();
+		int best_i = -1; double best_v = -1e30; MoveDefenseInfo best_def{};
+		auto better = [&](bool lethal, const MoveDefenseInfo& d, double v) noexcept {
+			if (best_i < 0) return true;
+			if (lethal != best_def.lethal_now) return !lethal;
+			if (under_up && d.safe_vs_up != best_def.safe_vs_up) return d.safe_vs_up;
+			if (under_up && !d.safe_vs_up && !best_def.safe_vs_up && (d.canceled != best_def.canceled || d.clear != best_def.clear))
+				return std::pair{ d.canceled, d.clear } > std::pair{ best_def.canceled, best_def.clear };
+			return v > best_v;
+		};
+		for (int i = 0; i < rn; ++i) {
+			MoveDefenseInfo def{};
+			const int uh = raw[i].use_hold;
+			const auto [v, sp, is_ts] = eval_action_preview_ex(raw[i], &def, pre_hs.roof_holes, pre_hs.raw_holes,
+				2, qp.nh[uh], qp.ncur[uh], &qp.nq[uh], true);
+			(void)sp; (void)is_ts;
+			if (better(def.lethal_now, def, v)) { best_i = i; best_v = v; best_def = def; }
+		}
+		if (best_i < 0) return false;
+		out_act = raw[best_i];
+		out_meta = std::uint32_t(pack_bf(BF<0, 1>{ best_def.safe_vs_up }, BF<8, 8>{ std::uint64_t(std::clamp(best_def.clear, 0, 255)) },
+			BF<16, 8>{ std::uint64_t(std::clamp(best_def.canceled, 0, 255)) }, BF<24, 8>{ std::uint64_t(std::clamp(best_def.attack, 0, 255)) }));
+		return true;
+	}
 
 	/// @brief 在给定候选动作集合中选出 1-ply 启发式评分最高者
 	Action pick_best_heuristic(std::span<const Action> cs) const noexcept {
@@ -812,12 +848,12 @@ public:
 			: horizon_solve<false>(root_board, prior_rate, base_v, hkey, raw, rn, out_all_dead);
 	}
 
-	/// @brief 计算当前棋盘的纯启发式静态地形分（已施加虚拟垃圾阻尼）
+	/// @brief 计算当前棋盘的纯启发式静态地形分（统一 max_ts=2 以复用全树 EvalTT，已施加虚拟垃圾阻尼）
 	[[nodiscard]] double heuristic_board_score() const noexcept {
 		if (s_.top_out) return -100.0;
 		const int eff_mh = max_height();
 		return damp_risen_terrain(evaluate_board_map(s_.map, eff_mh, s_.b2b > 0, s_.combo, s_.up_att, s_.hold, s_.cur,
-			s_.virtual_garbage ? det_preview_q() : s_.q, s_.bag_mask, w_) / 100.0, s_.risen_garb, eff_mh);
+			s_.virtual_garbage ? det_preview_q() : s_.q, s_.bag_mask, w_, nullptr, 2) / 100.0, s_.risen_garb, eff_mh);
 	}
 
 	/// @brief 计算融合 NNUE 叶价值（若启用）后的完整地形势能分
@@ -1022,7 +1058,8 @@ private:
 			const bool pc_run = (m.eff_mh <= 4 && m.rem == 0) && (m.pc || (hs.raw_holes == 0 && pc_need_for(m.nm, qp.ncur[uh], qp.nq[uh], qp.nh[uh]) > 0));
 			const double acc_eff = s_.search_acc + sacc / 100.0 + chain_tempo_penalty(next_d, s_.path_attack + m.st.attack, m.st.attack > 0 ? 0 : s_.dry_streak + 1, hs.raw_holes, m.eff_mh, m.rem, pc_run);
 			const double ht = evaluate_board_map(m.nm, m.eff_mh, m.st.b2b > 0, m.st.combo, m.rem, qp.nh[uh], qp.ncur[uh], qp.nq[uh], s_.bag_mask, w_, nullptr, 2, &hs, true) / 100.0;
-			const double v = fair_node_score(acc_eff, damp_risen_terrain(UseNN ? (sp_.nn_heur_leaf_scale * ht) : ht, m.tot_risen, m.eff_mh), root_board, next_d, prior_rate);
+			const double h_scale = (UseNN || (s_.full_nnue && (sp_.nn_leaf_val_scale != 0.0 || sp_.nn_leaf_pol_scale != 0.0))) ? sp_.nn_heur_leaf_scale : 1.0;
+			const double v = fair_node_score(acc_eff, damp_risen_terrain(h_scale * ht, m.tot_risen, m.eff_mh), root_board, next_d, prior_rate);
 			if constexpr (UseNN) {
 				any_safe |= m.def.safe_vs_up;
 				const bool ia = (n_any < kTop || v > top_any[kTop - 1].heur_v), is = m.def.safe_vs_up && (n_safe < kTop || v > top_safe[kTop - 1].heur_v);
@@ -1366,9 +1403,13 @@ protected:
 					for (std::size_t ni = 0; ni < kept; ++ni) {
 						const std::uint32_t oi = bfs[ni]; TreeNode& o = dst[ni]; o = src[oi];
 						o.depth = ni ? std::uint8_t(o.depth - base_d) : 0; o.parent = ni ? remap[src[oi].parent] : kInvalidNode;
-						o.first_child = o.next_sibling = kInvalidNode; o.solved = o.has_best = false; o.best_v = -1e30;
-						o.pv_child = map_id(src[oi].pv_child); o.n = (std::min)(o.n, n_cap); o.next_untried = 0;
-						if (tier_chg) o.belief.damp_obs(2.0); else { o.belief.damp_obs(double(n_cap)); if (std::abs(delta) > 1e-9) o.belief.shift_mean(delta); }
+						o.first_child = o.next_sibling = kInvalidNode; o.solved = o.dead;
+						o.has_best = (!tier_chg && !o.dead && src[oi].has_best);
+						o.best_v = o.has_best ? (src[oi].best_v + delta) : -1e30;
+						o.pv_child = map_id(src[oi].pv_child);
+						o.n = (std::min)(o.n, o.has_best ? n_cap : std::uint32_t{ 2 });
+						o.next_untried = 0;
+						if (tier_chg) o.belief.damp_obs(2.0); else { o.belief.damp_obs(double(o.n)); if (std::abs(delta) > 1e-9) o.belief.shift_mean(delta); }
 						if (ni == 0) { o.cache_id = kInvalidNode; o.cached_count = 0; o.has_more_actions = false; }
 						else if (src[oi].cache_id != kInvalidNode) {
 							if (d_cu >= dcp.size()) dcp.resize((std::max)(dcp.size() * 2 + 32, d_cu + 32));
@@ -1472,21 +1513,31 @@ protected:
 			return cid;
 		}
 
-		/// @brief 挂载子节点后沿确定性最优主干贪心直潜至视界深度 hd（Plunge 加速深度触达）
+		/// @brief 挂载子节点后沿确定性最优主干直潜至视界深度 hd（depth>=4 惰性零缓存直潜以消除未分支节点开销）
 		std::uint32_t attach_and_plunge(std::uint32_t pid, Env& env, Action act, double amu, double p,
 			std::size_t hd, bool plunge, int slot = -1, double prior = 0.0, std::uint32_t pm = 0xFFFFFFFFU) noexcept {
 			auto cid = attach_child(pid, env, act, amu, p, slot, prior, pm);
 			const std::size_t plunge_hd = (std::min)(hd, std::size_t{ 8 });
 			while (plunge && !dyn.arena()[cid].dead && !dyn.arena()[cid].terminal && !dyn.arena()[cid].solved
 				&& std::size_t(dyn.arena()[cid].depth) < plunge_hd && !env.is_terminal() && !env.saw_stochastic()) {
+				const auto& u = dyn.arena()[cid];
+				if (u.depth >= 4 && u.cache_id == kInvalidNode) {
+					Action na{}; std::uint32_t nm = 0xFFFFFFFFU;
+					if (!env.pick_plunge_action(na, nm)) {
+						dyn.arena()[cid].mark_dead(); ++pruned_dead; propagate_dead(dyn.arena()[cid].parent); return cid;
+					}
+					const double namu = u.belief.mean();
+					cid = attach_child(cid, env, na, namu, p, -1, 0.0, nm);
+					continue;
+				}
 				const auto key = env.cache_key();
 				if (dyn.arena()[cid].cache_id == kInvalidNode && populate_cache(cid, env, key, false) == 0) {
 					dyn.arena()[cid].mark_dead(); ++pruned_dead; propagate_dead(dyn.arena()[cid].parent); return cid;
 				}
-				const auto& u = dyn.arena()[cid];
-				if (u.cache_id == kInvalidNode || u.cached_count == 0 || dyn.cache(u.cache_id).cached_key != key) break;
-				const auto& nc = dyn.cache(u.cache_id);
-				const auto na = nc.acts[0].unpack(); const double np = nc.priors[0], namu = u.belief.mean(); const auto nm = nc.meta[0];
+				const auto& u2 = dyn.arena()[cid];
+				if (u2.cache_id == kInvalidNode || u2.cached_count == 0 || dyn.cache(u2.cache_id).cached_key != key) break;
+				const auto& nc = dyn.cache(u2.cache_id);
+				const auto na = nc.acts[0].unpack(); const double np = nc.priors[0], namu = u2.belief.mean(); const auto nm = nc.meta[0];
 				dyn.arena()[cid].next_untried = 1;
 				cid = attach_child(cid, env, na, namu, p, 0, np, nm);
 			}

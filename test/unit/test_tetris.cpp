@@ -1492,6 +1492,100 @@ void test_exact_spawn_overlap_death_detection() {
 	aver::verify(env_g_u.is_terminal(), "0 预览虚拟垃圾涨 4 行导致 (6,20) 阻塞 I 时，check_top_out 必须判终局");
 }
 
+void test_phase1_search_integrity_and_kick4() {
+	// 1) Search::make_path 必须保留 kick4 标记（防止 Full T-Spin 回放退化为 Mini）
+	// 从下往上看（最右位=x=0）：仅占位 (4,2), (5,4), (6,0), (6,2)
+	// 从 T(2,5,rs=2) 出发（can180=false）：
+	//   - 非 kick4 路径：DropToBottom(2) + Right(1) + Right(1) + Cw(1) = cost 5（抵达 T(4,0,rs=3) 但 kick4=false -> Mini！）
+	//   - kick4 路径：Cw(1) + Cw(1) + Right(1) + DropToBottom(2) + Ccw(1) = cost 6（经 0->3 kick#4 (+1,-2) 抵达 -> Full T-Spin！）
+	TetrisMap k4_map(10, 40);
+	constexpr std::uint64_t k4_rows[] = {
+		0b0000100000ULL, // y4 顶（x=5 阻塞 0->3 kick#1/#2）
+		0b0000000000ULL, // y3
+		0b0001010000ULL, // y2（x=4,6：阻塞 0->3 kick#0/#3 并构成 3 角中的 2 角）
+		0b0000000000ULL, // y1（x=2..6 底层通道开放，允许 rs=2 低代价滑入）
+		0b0001000000ULL, // y0 底（x=6：第 3 个角，前角仅占 (4,2) 1/2 -> 无 kick4 判 Mini、有 kick4 判 Full）
+	};
+	constexpr int k4_top = static_cast<int>(std::size(k4_rows)) - 1;
+	for (int i = 0; i <= k4_top; ++i) k4_map.set_row(k4_top - i, k4_rows[i]);
+	k4_map.update();
+
+	const TetrisNode k4_start(Piece::T, 2, 5, 2);
+	TetrisNode k4_target(Piece::T, 4, 0, 3);
+	k4_target.lastRotate = true;
+	k4_target.spin = true;
+	k4_target.kick4 = true;
+	k4_target.mini = false;
+	k4_target.typeTSpin = TSpinType::TSpin;
+
+	const auto k4_path = Search::make_path(k4_start, k4_target, k4_map, false, false);
+	aver::verify(!k4_path.empty(), "kick4 Full T-Spin 目标必须能规划出合法路径");
+	TetrisNode k4_sim = k4_start;
+	for (Oper op : k4_path) {
+		if (op == Oper::Left) k4_sim = *TetrisNode::shift(k4_sim, k4_map, -1, 0);
+		else if (op == Oper::Right) k4_sim = *TetrisNode::shift(k4_sim, k4_map, 1, 0);
+		else if (op == Oper::SoftDrop) k4_sim = *TetrisNode::shift(k4_sim, k4_map, 0, -1);
+		else if (op == Oper::DropToBottom) k4_sim.y -= k4_sim.getDrop(k4_map);
+		else if (op == Oper::Cw) k4_sim = *TetrisNode::rotate<true>(k4_sim, k4_map);
+		else if (op == Oper::Ccw) k4_sim = *TetrisNode::rotate<false>(k4_sim, k4_map);
+		else if (op == Oper::Rot180) k4_sim = *TetrisNode::rotate180(k4_sim, k4_map);
+		else if (op == Oper::HardDrop) k4_sim.y -= k4_sim.getDrop(k4_map);
+	}
+	aver::verify(k4_sim == k4_target && k4_sim.lastRotate && k4_sim.kick4,
+		"Search::make_path 必须严格保留 kick4 路径，禁止退化为更短的非 kick4 Mini 路径");
+
+	// 2) prepare_root 跨步继承不得产生 -1e30 best_v 中毒，且根节点访问不得严重塌缩到单一走法
+	TetrisMap open_map(10, 40);
+	const std::vector<Piece> nexts{ Piece::I, Piece::T, Piece::L, Piece::J, Piece::S, Piece::Z, Piece::O, Piece::T };
+	pw::TetrisEnv env1(open_map, Piece::O, Piece::None, true, nexts, 0, 0, 0, kDefaultDySpawn, 20261231u);
+	TreeContext tree;
+	StaticSearchContext cfg{};
+	cfg.budget = 1800;
+	cfg.seed = 20261231u;
+	const auto res1 = tree.search(env1, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(res1.found && res1.roots.size() >= 8, "Phase-1 搜索必须展开至少 8 个根分支");
+	std::size_t total_v1 = 0, top1_v1 = 0;
+	int well_visited = 0;
+	for (const auto& st : res1.roots) {
+		total_v1 += st.visits;
+		top1_v1 = (std::max)(top1_v1, st.visits);
+		if (st.visits >= 15) ++well_visited;
+	}
+	aver::verify(top1_v1 * 100 < total_v1 * 88 && well_visited >= 6,
+		"Phase-1 宽浅探索：根节点不得出现 >88% 访问塌缩，且至少 6 个候选须获 >=15 次访问");
+
+	// 步进至最佳子节点并验证跨步继承无 -1e30 毒化
+	pw::TetrisEnv env2 = env1;
+	env2.step(res1.best);
+	const auto res2 = tree.search(env2, cfg, [](std::size_t, auto&& fn) { fn(0); }, 1,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5));
+	aver::verify(res2.found && res2.inherited_nodes > 0, "跨步后必须触发有效子树继承");
+	for (const auto& st : res2.roots) {
+		if (!st.all_dead && st.visits >= 5) {
+			aver::verify(st.has_best && st.best_v > -1e20,
+				"prepare_root 跨步继承回归：存活且已访问根分支严禁残留 -1e30 best_v 中毒");
+		}
+	}
+
+	// 3) pw_rank_roots 最小置信门限不得高于 d0_min_top_cap（防止 30 次访问的高分真优走法被一刀切淘汰）
+	pw::SearchParams sp{};
+	std::vector<TreeContext::ActionStats> fake_roots(2);
+	fake_roots[0].action = { TetrisNode(Piece::O, 0, 0, 0), false };
+	fake_roots[0].visits = 1600;
+	fake_roots[0].has_best = true;
+	fake_roots[0].best_v = 90.0;
+	fake_roots[0].ci = { 89.0, 0.5, 88.0, 90.0 };
+	fake_roots[1].action = { TetrisNode(Piece::O, 8, 0, 0), false };
+	fake_roots[1].visits = std::size_t(sp.d0_min_top_cap);
+	fake_roots[1].has_best = true;
+	fake_roots[1].best_v = 98.0;
+	fake_roots[1].ci = { 96.0, 1.0, 94.0, 98.0 };
+	pw::PwHbtsPolicy::pw_rank_roots(fake_roots, 1800, 0, sp);
+	aver::verify(fake_roots.front().action.land.x == 8,
+		"pw_rank_roots 门限回归：达到 d0_min_top_cap 访问量且显著更高分的根分支不得被 min_rel 硬淘汰");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1538,6 +1632,7 @@ int main() {
 	test_pw_hbts_t_discipline_and_anti_fake_overhang();
 	test_pw_hbts_mcts_architecture_and_arbitrary_previews();
 	test_exact_spawn_overlap_death_detection();
+	test_phase1_search_integrity_and_kick4();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();
