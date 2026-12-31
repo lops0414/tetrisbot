@@ -1586,6 +1586,109 @@ void test_phase1_search_integrity_and_kick4() {
 		"pw_rank_roots 门限回归：达到 d0_min_top_cap 访问量且显著更高分的根分支不得被 min_rel 硬淘汰");
 }
 
+void test_phase2_eval_tspin_and_discipline() {
+	// 1) 顶部被多层封死的深埋假 T2 洞穴严禁被 scan_tslots 误判为可引爆 T2 槽
+	// 从下往上看（最右位=x=0）：y=1..2 为 T2 形状、y=3 为 x=3 悬檐，但 y=4..5 在 x=3..5 上方完全封顶（top[4]=6 > y+3）
+	TetrisMap buried_t2(10, 40);
+	constexpr std::uint64_t bt2_rows[] = {
+		0b0000111000ULL, // y5 顶（x=3,4,5 实心封顶）
+		0b0000111000ULL, // y4（x=3,4,5 实心封顶）
+		0b0000001000ULL, // y3（x=3 悬檐）
+		0b1111000111ULL, // y2（x=3,4,5 空）
+		0b1111101111ULL, // y1（x=4 空）
+		0b1111111111ULL, // y0 底
+	};
+	constexpr int bt2_top = static_cast<int>(std::size(bt2_rows)) - 1;
+	for (int i = 0; i <= bt2_top; ++i) buried_t2.set_row(bt2_top - i, bt2_rows[i]);
+	buried_t2.update();
+	const auto ts_bt2 = pw::scan_tslots(buried_t2, 2);
+	aver::verify(ts_bt2.count == 0 && ts_bt2.t2_slots == 0,
+		"Phase-2 门禁：顶部封死深埋的假 T2 洞穴严禁被 scan_tslots 计为可引爆 T2 槽");
+
+	// 2) 合法 T2 仅豁免 T-Slot 所在列，严禁放行全盘其他列的孤立次级井（sec_well）
+	// 从下往上看（最右位=x=0）：y=1..2 为 x=4 真实接地 2 行 T2，x=9 为主井（y=3..5 空），
+	// messy_t2 在远离 T2 列的 x=1 处额外形成 3 格深孤立次级井（x=0,2 高至 y=5）
+	TetrisMap clean_t2(10, 40), messy_t2(10, 40);
+	constexpr std::uint64_t ct2_rows[] = {
+		0b0111000000ULL, // y5 顶（x=6..8 高墙衬托 x=9 主井，左侧平滑）
+		0b0111000000ULL, // y4
+		0b0111001000ULL, // y3（x=3 悬檐）
+		0b1111000111ULL, // y2（7 格满，x=3,4,5 空）
+		0b1111101111ULL, // y1（9 格满，x=4 接地 T-stem）
+		0b0111111111ULL, // y0 底（x=9 留空避免 y0 满行被连消）
+	};
+	constexpr std::uint64_t mt2_rows[] = {
+		0b0111000101ULL, // y5 顶（x=0,2 围墙使 x=1 成为 3 格深孤立次级井）
+		0b0111000101ULL, // y4
+		0b0111001101ULL, // y3（x=3 悬檐 + x=0,2 围墙）
+		0b1111000111ULL, // y2（7 格满，x=3,4,5 空）
+		0b1111101111ULL, // y1（9 格满，x=4 接地 T-stem）
+		0b0111111111ULL, // y0 底（x=9 留空避免 y0 满行被连消）
+	};
+	for (int i = 0; i <= 5; ++i) {
+		clean_t2.set_row(5 - i, ct2_rows[i]);
+		messy_t2.set_row(5 - i, mt2_rows[i]);
+	}
+	clean_t2.update(); messy_t2.update();
+	const auto ts_ct2 = pw::scan_tslots(clean_t2, 2);
+	const auto ts_mt2 = pw::scan_tslots(messy_t2, 2);
+	aver::verify(ts_ct2.t2_slots == 1 && ts_ct2.slot_col == 4 && ts_mt2.t2_slots == 1,
+		"接地真 T2 必须被准确检出并记录 slot_col=4");
+	const int sw_exempt = pw::detail::get_sec_well_sum_raw(messy_t2.data, messy_t2.top, 9, messy_t2.roof, ts_mt2.slot_col);
+	aver::verify(sw_exempt > 0, "存在 T2 时，远离 T-Slot 列的孤立次级井仍必须计入 sec_well 惩罚");
+	const std::array<Piece, 5> t_next{ Piece::T, Piece::I, Piece::O, Piece::L, Piece::J };
+	const double ev_clean_t2 = pw::evaluate_board_map(clean_t2, clean_t2.roof, false, 0, 0, Piece::None, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	const double ev_messy_t2 = pw::evaluate_board_map(messy_t2, messy_t2.roof, false, 0, 0, Piece::None, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	aver::verify(ev_clean_t2 > ev_messy_t2 + 150.0, "Phase-2 门禁：含额外次级井的 T2 盘面得分必须显著低于干净 T2 盘面");
+
+	// 3) 行满度门控 TST 预构 + B2B 增幅：空盘意外自造洞不得触发 tst_setup；满度达标的真 TST 塔须检出且 B2B 时权重更高
+	TetrisMap fake_tst(10, 40), real_tst(10, 40);
+	// fake_tst：仅 x=3..5 局部 3 块构成沟与凸耳（每行仅 2~3 格，远低于 18/30 行满度门限）
+	constexpr std::uint64_t ftst_rows[] = {
+		0b0000001000ULL, // y2 顶（x=3 凸耳顶）
+		0b0000100000ULL, // y1（x=5 右墙，x=3 空，x=4 沟）
+		0b0000101000ULL, // y0 底（x=3,5 支撑，x=4 沟）
+	};
+	// real_tst：x=4 为 3 行深竖井，x=3 凸耳悬檐，3 目标行填充度分别为 8/7/8 = 23 >= 18
+	constexpr std::uint64_t rtst_rows[] = {
+		0b1111101110ULL, // y2 顶（8 格满，x=4 沟，x=3 凸耳顶）
+		0b1111100110ULL, // y1（7 格满，x=3,4 空）
+		0b1111101110ULL, // y0 底（8 格满，x=4 沟，x=3 凸耳底）
+	};
+	for (int i = 0; i <= 2; ++i) {
+		fake_tst.set_row(2 - i, ftst_rows[i]);
+		real_tst.set_row(2 - i, rtst_rows[i]);
+	}
+	fake_tst.update(); real_tst.update();
+	aver::verify(pw::detail::find_tst_setup_col(fake_tst, fake_tst.top, 9) < 0,
+		"Phase-2 门禁：低行满度意外自造沟洞严禁伪装触发 tst_setup");
+	aver::verify(pw::detail::find_tst_setup_col(real_tst, real_tst.top, 9) == 4,
+		"行满度达标的真 TST 塔形必须准确识别竖井列 x=4");
+	const double ev_tst_nob2b = pw::evaluate_board_map(real_tst, real_tst.roof, false, 0, 0, Piece::None, Piece::T, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	const double ev_tst_b2b = pw::evaluate_board_map(real_tst, real_tst.roof, true, 0, 0, Piece::None, Piece::T, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	const pw::Weights w_def{};
+	aver::verify((ev_tst_b2b - ev_tst_nob2b) > double(w_def.leaf_b2b_bonus) + 100.0,
+		"B2B 状态下真 TST 预构必须获得超额联动增幅（超出单纯 leaf_b2b_bonus）");
+
+	// 4) tier==1 中盘非下挖碎单消（nren==2）与断 B2B 纪律 + 长连击（nren>=4）逃生阀
+	const TetrisNode l_skim(Piece::L, 5, 10, 0);
+	const double sc_t1_b2b_skim = pw::evaluate_action(l_skim, false, 1, true, false, false, 2, false, 0, 1, 0, 11, {}, 1, 0, 0, 0, 0, 0, 0);
+	const double sc_t1_b2b_c4 = pw::evaluate_action(l_skim, false, 1, true, false, false, 4, false, 0, 2, 0, 11, {}, 1, 0, 0, 0, 0, 0, 0);
+	aver::verify(sc_t1_b2b_skim < 260.0, "tier==1 无压非揭洞 nren==2 单消碎 B2B 严禁获得高额净正激励");
+	aver::verify(sc_t1_b2b_c4 > sc_t1_b2b_skim + 1000.0, "nren>=4 深连击逃生阀必须畅通无阻");
+
+	// 5) 连续高度/受压进攻衰减（offense_att）：高压/待吃垃圾时纸面 T2 边际溢价必须显著低于低盘面
+	TetrisMap flat_ref(10, 40);
+	for (int y = 0; y < 3; ++y) flat_ref.set_row(y, 0b0111111111ULL); // y0..y2 平整单井
+	flat_ref.update();
+	const double t2_gain_low = pw::evaluate_board_map(clean_t2, 4, false, 0, 0, Piece::T, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false)
+		- pw::evaluate_board_map(flat_ref, 4, false, 0, 0, Piece::T, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	const double t2_gain_high = pw::evaluate_board_map(clean_t2, 14, false, 0, 4, Piece::T, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false)
+		- pw::evaluate_board_map(flat_ref, 14, false, 0, 4, Piece::T, Piece::I, t_next, 0x7FU, {}, nullptr, 2, nullptr, false);
+	aver::verify(t2_gain_low > t2_gain_high + 1000.0,
+		"Phase-2 门禁：高压受压时纸面 T2 相对平整盘面的边际溢价必须平滑衰减，杜绝高压恋战");
+}
+
 void test_console_ansi_filter() {
 	const auto path = std::filesystem::current_path() / "tetris_console_ansi_test.txt";
 	{
@@ -1633,6 +1736,7 @@ int main() {
 	test_pw_hbts_mcts_architecture_and_arbitrary_previews();
 	test_exact_spawn_overlap_death_detection();
 	test_phase1_search_integrity_and_kick4();
+	test_phase2_eval_tspin_and_discipline();
 	test_console_ansi_filter();
 
 	utils::console("all unit tests passed!\n").wait();

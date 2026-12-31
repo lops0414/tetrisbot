@@ -140,19 +140,19 @@ struct Weights {
 	int leaf_combo_bonus = 38;  // 视界叶节点连击延续势能（仅 ren>=2 时计一次）
 	int clear_ready_bonus = 0;  // 中高盘面/受压时 O(1) 1 步可消（clear_dist==1）可及性奖惩（进化基因可调）
 
-	// ---- 4) 地形轨：正交空洞与掩埋簇（Wave-1 进化将 self_holes 从 0.91 砍半至 0.51） ----
+	// ---- 4) 地形轨：正交空洞与掩埋簇（结合 Gen-3 实测涨胜率方向强化顶洞/垃圾井压块纪律） ----
 	int cavities_safe = -404, cavities_cheese = -497, cavities_critical = -745;
 	int hole_lines_safe = -374, hole_lines_cheese = -452, hole_lines_critical = -561;
 	int overhangs_safe = -191, overhangs_cheese = -255, overhangs_critical = -408;
-	int blocker_safe = -140, blocker_cheese = -233, blocker_critical = -438;
+	int blocker_safe = -165, blocker_cheese = -270, blocker_critical = -450;
 	int extra_blocker_safe = -93, extra_blocker_cheese = -152, extra_blocker_critical = -263;
-	int garb_blk_safe = -34, garb_blk_cheese = -58, garb_blk_critical = -85;
-	int garb_open_safe = 31, garb_open_cheese = 54, garb_open_critical = 75;
+	int garb_blk_safe = -42, garb_blk_cheese = -70, garb_blk_critical = -95;
+	int garb_open_safe = 34, garb_open_cheese = 60, garb_open_critical = 80;
 
 	// ---- 5) 动作轨：攻击 / B2B / Combo / 消行 / T-Mini 保 B2B / 留子纪律 ----
 	int pc_bonus = 5000;
-	int ts_action_safe[3] = { 655, 3056, 5969 };
-	int ts_action_cheese[3] = { 826, 3056, 5754 };
+	int ts_action_safe[3] = { 655, 3250, 6300 };
+	int ts_action_cheese[3] = { 826, 3250, 6080 };
 	int mini_critical = 140, mini_cheese = 95, mini_safe2 = 160, mini_safe1 = -60;
 	int mini_b2b_bonus = 280; // T-Spin Mini 保/续 B2B 战术奖励（补齐 T-Mini 1.68 vs ZZZ 4.59 差距）
 	int tetris_bonus = 1002, clear_critical = 280, clear_cheese = 165;
@@ -160,7 +160,7 @@ struct Weights {
 	int dirty_clear[3] = { -45, -25, 0 }; // 存在空洞时果断下挖解封，抑制低效碎双消
 	int pending_cancel = 220, canceled_bonus = 575;
 	int combo_safe = 442, combo_cheese = 400, combo_tetris = 733;
-	int b2b_hit_safe = 583, b2b_hit_cheese = 434;
+	int b2b_hit_safe = 640, b2b_hit_cheese = 490;
 	int b2b_break_safe = -410, b2b_break_cheese = -236;
 	int t_penalty_safe = -920, t_penalty_cheese = -380;
 	int i_penalty = -188, hold_penalty = -28, sent_weight = 552;
@@ -275,11 +275,12 @@ inline int get_vert_trans_excess_raw(const std::uint64_t cols[10], int mh) noexc
 }
 
 // 非主井次级 1 格深井三角累积惩罚（位并行识别左右夹壁的孤立竖缝，抑制碎片化 I 依赖）
-inline int get_sec_well_sum_raw(const std::uint64_t cols[10], const int h[10], int wx, int mh) noexcept {
+/// @brief 统计除主井 wx 与可选豁免列 exempt_x 之外的孤立次级井惩罚和
+inline int get_sec_well_sum_raw(const std::uint64_t cols[10], const int h[10], int wx, int mh, int exempt_x = -1) noexcept {
 	if (mh <= 1) return 0;
 	const std::uint64_t cap = (mh >= 63) ? ~0ULL : ((1ULL << mh) - 1ULL);
-	auto col_wells = kCols | std::views::transform([cols, h, wx, cap](int x) noexcept {
-		if (x == wx) return 0;
+	auto col_wells = kCols | std::views::transform([cols, h, wx, exempt_x, cap](int x) noexcept {
+		if (x == wx || x == exempt_x) return 0;
 		const std::uint64_t l = (x > 0) ? cols[x - 1] : cap;
 		const std::uint64_t r = (x < kWidth - 1) ? cols[x + 1] : cap;
 		const int d = (std::min)(6, std::countr_one((((~cols[x]) & l & r & cap) >> h[x])));
@@ -537,6 +538,7 @@ export struct TSlotInfo {
 	int t3_slots = 0;      // 检测到的 TST 次数
 	int partial_roof = 0;  // 已构筑合法屋檐、待补齐 0/1 行的成型 T-Slot 数
 	int partial_lines = 0; // 半成型屋檐当前可消行数（0 或 1）
+	int slot_col = -1;     // 首个检测到的 T-Slot 中心列（仅对该列豁免 sec_well）
 	bool has_roof = false; // 是否具备真实合法屋檐（严防无屋檐空沟误判）
 };
 
@@ -663,8 +665,7 @@ inline int count_piece_clears(const TetrisMap& map, const TetrisNode& t) noexcep
 	return cl;
 }
 
-// 迭代虚拟放置检测：全盘择优扫描 TSD / TST / Cave / Imperial Cross（绝不被左侧半成型屋檐遮蔽右侧现成 T2 或全盘 T3），
-// 命中后在 work 上虚拟落 T 消行，持续探测下层自然暴露出的复合 T-Slot 结构
+/// @brief 迭代虚拟放置检测：全盘择优扫描接地可达 TSD / TST / Cave / Imperial Cross 并探测下层复合槽
 inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max_iter = 3,
 	std::uint16_t init_hcols = 0x3FFU) noexcept {
 	TSlotInfo info{};
@@ -675,8 +676,16 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 
 		std::optional<TetrisNode> best_piece{};
 		int best_cl = -1;
-		auto consider = [&](const TetrisNode& cand) noexcept {
-			if (!cand.check(cur_map)) return;
+		auto consider = [&](const TetrisNode& cand, bool check_sky = true) noexcept {
+			if (!cand.check(cur_map) || cand.getDrop(cur_map) != 0) return;
+			if (check_sky && cand.rs == 2 && cand.x >= 0 && cand.x + 2 < kBoardW) {
+				// 排除顶部已被深埋封死的普通假 TSD 洞穴（DT Cannon/STSD 洞穴槽由 cave_tslot 专属路径检验）
+				if (cur_map.top[cand.x + 1] > cand.y + 3) return;
+				const bool entry_open = (cur_map.top[cand.x + 1] <= cand.y + 2)
+					|| (cur_map.top[cand.x] <= cand.y + 2 && !cur_map(cand.x, cand.y + 2))
+					|| (cur_map.top[cand.x + 2] <= cand.y + 2 && !cur_map(cand.x + 2, cand.y + 2));
+				if (!entry_open) return;
+			}
 			const int cl = count_piece_clears(cur_map, cand);
 			if (cl > best_cl) { best_cl = cl; best_piece = cand; }
 		};
@@ -697,14 +706,14 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 		if (cur_map.roof >= 4 && best_cl < 3) {
 			auto consider_tst_family = [&](const TetrisNode& tst) noexcept {
 				if (!tst.check(cur_map)) return;
-				if (const auto cv = cave_tslot(cur_map, tst)) consider(*cv);
+				if (const auto cv = cave_tslot(cur_map, tst)) consider(*cv, false);
 				const int corners = cur_map(tst.x, tst.y) + cur_map(tst.x, tst.y + 2)
 					+ cur_map(tst.x + 2, tst.y) + cur_map(tst.x + 2, tst.y + 2);
 				if (corners >= 3 && !tst.check(cur_map, tst.x, tst.y - 1)) {
 					TetrisNode imp = tst;
 					imp.rs ^= 2;
-					if (imp.check(cur_map) && imp.getDrop(cur_map) == 0) consider(imp);
-					consider(tst);
+					if (imp.check(cur_map) && imp.getDrop(cur_map) == 0) consider(imp, false);
+					consider(tst, false);
 				}
 			};
 			for (int x : bit_indices((hcols | (hcols >> 2)) & 0xFFU)) {
@@ -735,6 +744,7 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 			TetrisMap next_map = cur_map;
 			const int cl = static_cast<int>(best_piece->attach(next_map));
 			info.has_roof = true;
+			if (info.slot_col < 0) info.slot_col = std::clamp(best_piece->x + 1, 0, kWidth - 1);
 			++info.count;
 			if (cl == 2) ++info.t2_slots;
 			else ++info.t3_slots;
@@ -749,6 +759,7 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 				&& cur_map.top[best_piece->x + 2] <= best_piece->y + 4);
 			if (grounded && unburied) {
 				info.has_roof = true;
+				if (info.slot_col < 0) info.slot_col = std::clamp(best_piece->x + 1, 0, kWidth - 1);
 				++info.partial_roof;
 				info.partial_lines = best_cl;
 			}
@@ -759,21 +770,30 @@ inline TSlotInfo scan_tslots_impl(const TetrisMap& src, TetrisMap& work, int max
 	return info;
 }
 
-// 半成型 TST 塔形识别：3 行深竖槽 + 单侧凸耳已就位（零拷贝直读 TetrisMap）
-inline bool has_tst_setup_map(const TetrisMap& cb, const int h[10], int max_base = 9) noexcept {
-	return std::ranges::any_of(kInnerCols, [&](int x) noexcept {
+/// @brief 行满度门控的半成型 TST 塔形识别：先 O(1) 检验凸耳悬檐短路，再校验 3 目标行就绪（返回竖井列号或 -1）
+inline int find_tst_setup_col(const TetrisMap& cb, const int h[10], int max_base = 9) noexcept {
+	const auto it = std::ranges::find_if(kInnerCols, [&](int x) noexcept {
 		const int base = h[x];
 		if (base > max_base) return false;
+		const bool left_ear = x >= 2 && h[x - 1] >= base + 3 && h[x - 1] <= base + 5 && h[x + 1] >= base + 2
+			&& cb.is_occupied(x - 1, base) && !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2);
+		const bool right_ear = x <= 7 && h[x + 1] >= base + 3 && h[x + 1] <= base + 5 && h[x - 1] >= base + 2
+			&& cb.is_occupied(x + 1, base) && !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2);
+		if (!left_ear && !right_ear) return false;
 		if (base > 0 && !cb.is_occupied(x, base - 1)) return false;
 		if (cb.is_occupied(x, base) || cb.is_occupied(x, base + 1) || cb.is_occupied(x, base + 2)) return false;
-		// 左侧凸耳悬檐（x-1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，右侧墙壁 >= base+2）
-		const bool left_ear = x >= 2 && h[x - 1] >= base + 3 && h[x + 1] >= base + 2
-			&& cb.is_occupied(x - 1, base) && !cb.is_occupied(x - 1, base + 1) && cb.is_occupied(x - 1, base + 2);
-		// 右侧凸耳悬檐（x+1 处 y=base 实心支撑、y=base+1 空、y=base+2 实心，左侧墙壁 >= base+2）
-		const bool right_ear = x <= 7 && h[x + 1] >= base + 3 && h[x - 1] >= base + 2
-			&& cb.is_occupied(x + 1, base) && !cb.is_occupied(x + 1, base + 1) && cb.is_occupied(x + 1, base + 2);
-		return left_ear || right_ear;
+		// 行满度门控：避免空盘意外自造洞伪装成 TST 骗分，3 目标行须具备真实消行就绪度
+		const int f0 = std::popcount(cb.row(base) & 0x3FFULL);
+		const int f1 = std::popcount(cb.row(base + 1) & 0x3FFULL);
+		const int f2 = std::popcount(cb.row(base + 2) & 0x3FFULL);
+		return f0 >= 5 && f1 >= 5 && f2 >= 5 && (f0 + f1 + f2) >= 18;
 	});
+	return (it != kInnerCols.end()) ? *it : -1;
+}
+
+/// @brief 判断棋盘是否存在满足行满度门控的半成型 TST 塔形结构
+inline bool has_tst_setup_map(const TetrisMap& cb, const int h[10], int max_base = 9) noexcept {
+	return find_tst_setup_col(cb, h, max_base) >= 0;
 }
 
 // 几何分离式评估置换表：16 字节严格对齐（256KB 常驻 L2 缓存，零跨缓存行），
@@ -868,6 +888,7 @@ export [[nodiscard]] inline double fair_node_score(
 	return prior_rate + acc + (terrain - root_terrain) - d * prior_rate;
 }
 
+/// @brief 评估单步动作轨得分（消行、T-Spin、B2B、连击、抵消、攻击、留子纪律与滑塞代价）
 inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	bool pre_b2b, bool post_b2b, bool b2b_hit, int nren, bool pc,
 	int canceled, int sent, int pre_pend, int mh, const Weights& w = {},
@@ -899,9 +920,12 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (clear >= 4) acc += (tier == 2 ? (w.tetris_bonus + 2 * w.clear_critical) : w.tetris_bonus);
 		else if (tier == 2) acc += clear * w.clear_critical;
 		else if (active_combo) {
-			// 浅连击 (nren<=3) 且盘面干净低压时禁止白烧 1~2 行低效碎消；深连击/脏盘面/承压完全放开
+			// 浅连击且低压非下挖时禁止白烧 1~2 行低效碎消；深连击/揭洞/承压完全放开
 			if (spin == 0 && nren <= 3 && tier == 0 && clean_board && !need_downstack && pre_pend == 0) {
 				acc += (clear == 1) ? -170 : (clear == 2 ? -240 : -110);
+			}
+			else if (spin == 0 && clear <= 2 && nren == 2 && tier == 1 && !dug_roof && !need_downstack && pre_pend == 0 && mh <= crit_h - 3) {
+				acc += (clear == 1) ? -145 : -125;
 			}
 		}
 		else if (dug_hole) {
@@ -925,7 +949,8 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		}
 		if (nren > 1) {
 			static constexpr int kCG[12] = { 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5 };
-			const bool shallow_junk_combo = (nren == 2 && tier == 0 && clean_board && pre_pend == 0 && spin == 0 && clear < 4);
+			const bool shallow_junk_combo = (nren == 2 && pre_pend == 0 && spin == 0 && clear < 4)
+				&& ((tier == 0 && clean_board) || (tier == 1 && clear <= 2 && !dug_roof && !need_downstack && mh <= crit_h - 3));
 			const int c_unit = tier >= 1 ? w.combo_cheese : w.combo_safe;
 			acc += (shallow_junk_combo ? (c_unit / 2) : c_unit) * kCG[(std::min)(11, nren)];
 			if (nren >= 4) acc += 55 * (nren - 3) * (nren - 2);
@@ -947,7 +972,7 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 		else if (dug_roof && (pre_raw_holes >= 4 || mh >= cheese_h - 1)) acc += -260;
 		else if (need_downstack) acc += (tier == 1 && mh <= crit_h - 2) ? -180 : 0;
 		else if (tier == 0) acc += clean_board ? w.b2b_break_safe : (w.b2b_break_safe / 2);
-		else acc += w.b2b_break_cheese;
+		else acc += (!dug_roof && pre_pend == 0 && nren <= 2 && mh <= crit_h - 3) ? w.b2b_break_safe : w.b2b_break_cheese;
 	}
 	// 严格 waste-T/I 评估（修复开局/低盘面 mh<=4 无条件 /6 废 T 绕过漏洞！仅极低无洞真 PC 窗口允许减半）
 	const bool on_pc_runway = (!pc && mh <= 3 && pre_pend == 0 && post_raw_holes == 0);
@@ -979,11 +1004,13 @@ inline double evaluate_action(const TetrisNode& land, bool use_hold, int clear,
 	const bool is_tspin_clear = (land.type == Piece::T && spin > 0 && clear > 0);
 	if (!pc && tier < 2 && land.step > 0 && !is_tspin_clear) {
 		const int raw_sd = (std::max)(w.soft_drop_cap, w.soft_drop_base + land.step * w.soft_drop_step);
-		acc += (tier == 1) ? (raw_sd / 2) : raw_sd;
+		const int adj_sd = (clear == 0 && land.lastRotate) ? (raw_sd / 2) : raw_sd;
+		acc += (tier == 1) ? (adj_sd / 2) : adj_sd;
 	}
 	return double(acc + sent * w.sent_weight);
 }
 
+/// @brief 评估棋盘静态地形轨得分（结合 EvalTT 几何缓存、T-Slot/TST 扫描、高危衰减与战略留子）
 inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int ren, int rem_garb,
 	Piece hold_p, Piece cur_p, const std::array<Piece, 5>& next_q,
 	std::uint8_t bag_mask, const Weights& w = {}, bool* out_special = nullptr,
@@ -1006,7 +1033,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	const double t_prox = [&]() noexcept {
 		if (has_t_next) return std::clamp(1.26 - 0.065 * double(t_dist), 0.85, 1.26);
 		if (known_non_t >= 4) return 0.46; // 明确已知未来 4~6 块均无 T：严格压低纸面槽防废 T
-		// 视界末尾 Piece::None：按 7-Bag 剩余是否可能含 T 温和折价（不过度高估未引爆纸面槽导致堆高）
+		// 视界末尾 Piece::None：按 7-Bag 剩余是否可能含 T 温和折价（避免与 tier==1 槽位权重双重打折）
 		const bool t_in_bag = ((bag_mask & (1u << 2)) != 0u);
 		static constexpr double kUnkInBag[4] = { 0.74, 0.68, 0.60, 0.52 };
 		static constexpr double kUnkNoBag[4] = { 0.58, 0.54, 0.50, 0.48 };
@@ -1078,8 +1105,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 
 		const TetrisMap& work = *work_ptr;
 		const int* h = work.top;
-		const bool tst_setup = (tier <= 1 && ts_iters >= 2 && ts_info.count == 0
-			&& (work_ptr != &nm || roof_hcols != 0U) && detail::has_tst_setup_map(work, h, danger_start_h));
+		const int tst_col = (tier <= 1 && ts_iters >= 2 && ts_info.count == 0
+			&& (work_ptr != &nm || roof_hcols != 0U)) ? detail::find_tst_setup_col(work, h, danger_start_h) : -1;
+		const bool tst_setup = (tst_col >= 0);
 
 		int gscore = 0;
 		if (tier < 2 && !ts_info.has_roof) {
@@ -1094,7 +1122,7 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		const int maxh_w = work.roof;
 		const int raw_spawn_h = std::ranges::max(std::views::counted(h + 3, 4));
 
-		// 2) 横纵光滑度、主开井奖励与孤立次级井（纯正交，主开井与横向翻转解耦）
+		// 2) 横纵光滑度、主开井奖励与孤立次级井（仅豁免实际 T-Slot / TST 竖井列，绝不全盘放行次级井！）
 		const auto [well_d, wx] = detail::get_well_raw(work.data, h);
 		gscore += (tier == 2 ? w.transition_critical : w.transition_safe) * detail::get_transition_raw(work.data, maxh_w);
 		if (tier < 2 && well_d > 0 && w.open_well_bonus != 0) {
@@ -1103,10 +1131,9 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		}
 		gscore += detail::tier_pick(tier, w.vert_trans_safe, w.vert_trans_cheese, w.vert_trans_critical)
 			* detail::get_vert_trans_excess_raw(work.data, maxh_w);
-		if (!ts_info.has_roof && !tst_setup) {
-			if (const int sec_well = detail::get_sec_well_sum_raw(work.data, h, wx, maxh_w); sec_well > 0)
-				gscore += detail::tier_pick(tier, w.sec_well_safe, w.sec_well_cheese, w.sec_well_critical) * sec_well;
-		}
+		const int well_exempt_x = ts_info.has_roof ? ts_info.slot_col : tst_col;
+		if (const int sec_well = detail::get_sec_well_sum_raw(work.data, h, wx, maxh_w, well_exempt_x); sec_well > 0)
+			gscore += detail::tier_pick(tier, w.sec_well_safe, w.sec_well_cheese, w.sec_well_critical) * sec_well;
 
 		// 3) 正交空洞与掩埋深度（已吸收冗余 cover，消除多头叠加）
 		const std::uint64_t* pre_c9 = (pre_hs && work_ptr == &nm) ? &pre_hs->clean9_rows : nullptr;
@@ -1163,27 +1190,35 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 	const bool is_special = (has_roof || ts_compound > 0 || tst_setup || pc_need > 0);
 	if (out_special) *out_special = is_special;
 
-	// 表外 O(1) 叠加全部动态上下文项（t_prox/t_supply/高度/垃圾/Hold/B2B/Combo/PC跑道）
+	// 表外 O(1) 叠加全部动态上下文项（仅在真正高危/高压 mh+rem_garb >= crit_h-2 时平滑衰减进攻项，避免中盘双重打折！）
+	const int maxh_w = static_cast<int>(geom.maxh_w);
+	const int mh = (std::max)(eff_mh, maxh_w);
+	const int pressure_h = mh + rem_garb;
+	const double offense_att = (pressure_h <= crit_h - 3)
+		? 1.00
+		: std::clamp(1.00 - 0.14 * double(pressure_h - (crit_h - 3)), 0.30, 1.00);
 	double score = double(geom.geom_score);
 	if (geom.ts_base_raw != 0 || ts_compound > 0 || ts_count > 0) {
-		double ts_bonus = double(geom.ts_base_raw) * t_prox;
+		double ts_bonus = double(geom.ts_base_raw) * t_prox * offense_att;
 		if (ts_compound > 0) {
 			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
-			ts_bonus += double(w.compound_tslot_bonus) * detail::silu(double(ts_compound)) * safe_gate * t_prox;
+			ts_bonus += double(w.compound_tslot_bonus) * detail::silu(double(ts_compound)) * safe_gate * t_prox * offense_att;
 		}
 		else if (ts_count >= 1 && has_partial) {
 			const double safe_gate = detail::sigmoid(0.60 * double(safe_cap_h - eff_mh));
-			ts_bonus += double(w.compound_bridge_bonus) * safe_gate * t_prox;
+			ts_bonus += double(w.compound_bridge_bonus) * safe_gate * t_prox * offense_att;
 		}
 		if (t_supply > 0 && ts_count > 0)
-			ts_bonus += 60.0 * double((std::min)(t_supply, ts_count));
+			ts_bonus += 60.0 * double((std::min)(t_supply, ts_count)) * offense_att;
 		score += ts_bonus;
 	}
-	if (tier < 2 && !has_roof && tst_setup) score += double(w.tst_setup_bonus) * t_prox;
+	if (tier < 2 && !has_roof && tst_setup) {
+		const double b2b_boost = b2b ? 1.35 : 1.00;
+		const double tst_gate = (rem_garb > 0) ? (offense_att * 0.50) : offense_att;
+		score += double(w.tst_setup_bonus) * t_prox * b2b_boost * tst_gate;
+	}
 
 	// 1) 高度与出生区抗爆发二次方护栏（计入虚拟上涨垃圾高度 risen_garb，消除中列高压盲区！）
-	const int maxh_w = static_cast<int>(geom.maxh_w);
-	const int mh = (std::max)(eff_mh, maxh_w);
 	const int risen_garb = (std::max)(0, eff_mh - nm.roof);
 	const int spawn_h = static_cast<int>(geom.raw_spawn_h) + risen_garb;
 	score += double(detail::tier_pick(tier, w.height_safe, w.height_cheese, w.height_critical) * mh
@@ -1201,11 +1236,11 @@ inline double evaluate_board_map(const TetrisMap& nm, int eff_mh, bool b2b, int 
 		else if (mh >= 7 || rem_garb > 0) score -= double(w.clear_ready_bonus) * (rem_garb > 0 ? 1.5 : 0.75);
 	}
 
-	// 4) 战略暂存与视界叶续价值（保 T/I + 叶节点保 B2B / 连击延续势能）
+	// 4) 战略暂存与视界叶续价值（保 T/I + 叶节点保 B2B / 连击延续势能，随高度平滑衰减防恋战）
 	if (tier < 2) {
-		if (hold_p == Piece::T) score += double(w.hold_t_reserve);
-		else if (hold_p == Piece::I) score += double(w.hold_i_reserve);
-		if (eff_b2b_leaf) score += double(tier == 0 ? w.leaf_b2b_bonus : (w.leaf_b2b_bonus / 2));
+		if (hold_p == Piece::T) score += double(w.hold_t_reserve) * offense_att;
+		else if (hold_p == Piece::I) score += double(w.hold_i_reserve) * offense_att;
+		if (eff_b2b_leaf) score += double(tier == 0 ? w.leaf_b2b_bonus : (w.leaf_b2b_bonus / 2)) * offense_att;
 	}
 	if (eff_ren_leaf >= 2) {
 		score += double(w.leaf_combo_bonus * (eff_ren_leaf - 1));
