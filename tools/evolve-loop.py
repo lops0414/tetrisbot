@@ -122,19 +122,19 @@ GENOME_SPECS: list[GeneSpec] = [
     GeneSpec("g_waste", 1.00, 0.55, 1.85, "log", "A"),
     GeneSpec("leaf_b2b_bonus", 118.0, 40.0, 420.0, "int", "A"),
     GeneSpec("leaf_combo_bonus", 38.0, 0.0, 160.0, "int", "A"),
-    # --- Block 2: Chain Tempo / Burst + Pure PW-HBTS Search (13, synced with C++ 6fe0e09/1765dd7) ---
+    # --- Block 2: Chain Tempo / Burst + Pure PW-HBTS Search (13, synced with Phase-1/2/3 C++ 258fda3) ---
     GeneSpec("tempo_dry_start", 5.0, 4.0, 8.0, "int", "A"),
     GeneSpec("tempo_dry_lin", 1.20, 0.30, 2.20, "lin", "A"),
     GeneSpec("tempo_atk_pen", 0.95, 0.20, 1.80, "lin", "A"),
     GeneSpec("burst_lin", 0.28, 0.0, 0.90, "lin", "A"),
-    GeneSpec("spread_c", 0.18, 0.06, 0.36, "lin", "A"),
+    GeneSpec("spread_c", 0.30, 0.10, 0.50, "lin", "A"),
     GeneSpec("bv_w_base", 0.49, 0.35, 0.80, "lin", "A"),
     GeneSpec("getbest_bv_w", 0.81, 0.60, 0.96, "lin", "A"),
-    GeneSpec("d0_min_top_cap", 29.0, 12.0, 46.0, "int", "A"),
-    GeneSpec("d0_check_lim", 6.0, 3.0, 9.0, "int", "A"),
+    GeneSpec("d0_min_top_cap", 36.0, 16.0, 54.0, "int", "A"),
+    GeneSpec("d0_check_lim", 10.0, 5.0, 14.0, "int", "A"),
     GeneSpec("inherit_n_cap", 10.0, 4.0, 18.0, "int", "A"),
-    GeneSpec("pw_d0_c", 1.52, 1.00, 2.30, "lin", "A"),
-    GeneSpec("pw_d0_pow", 0.35, 0.24, 0.44, "lin", "A"),
+    GeneSpec("pw_d0_c", 2.00, 1.20, 2.80, "lin", "A"),
+    GeneSpec("pw_d0_pow", 0.38, 0.26, 0.48, "lin", "A"),
     GeneSpec("anytime_eps", 0.12, 0.04, 0.22, "lin", "A"),
     # --- Block 3 (Phase B): NNUE Fusion Gate (7, strictly decoupled policy/value) ---
     GeneSpec("nn_heur_leaf_scale", 0.92, 0.65, 1.25, "lin", "B"),
@@ -708,6 +708,7 @@ def main() -> int:
     ap.add_argument("--wave2-shards", type=int, default=2, help="Initial high-budget on-policy shards when starting directly in Phase B")
     ap.add_argument("--nnue-refresh-every", type=int, default=4, help="Generate 2 fresh high-budget shards + gated A/B NNUE retrain every K Phase-B gens")
     ap.add_argument("--init-nnue", type=str, default="", help="Optional existing clean NNUE to warm-start Phase B immediately")
+    ap.add_argument("--seed-pool", type=str, default="", help="Optional clean shard directory to seed evolve_nnue_pool after --fresh")
     ap.add_argument("--fresh", action="store_true", help="Archive previous round*.json/evolve_state.json and start clean")
     args = ap.parse_args()
 
@@ -749,6 +750,17 @@ def main() -> int:
             except Exception:
                 pass
         print(f"[Fresh] Archived previous run artifacts to {arch}", flush=True)
+
+    if args.seed_pool and Path(args.seed_pool).exists():
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        seeded = 0
+        for sp in sorted(Path(args.seed_pool).glob("*.bin")):
+            dst = pool_dir / f"evolve_shard_{seeded + 1:03d}.bin"
+            if not dst.exists():
+                shutil.copyfile(sp, dst)
+                seeded += 1
+        if seeded > 0:
+            print(f"[SeedPool] Seeded {seeded} clean shard(s) from {args.seed_pool} -> {pool_dir}", flush=True)
 
     t_global_start = time.time()
     t_deadline = t_global_start + args.hours * 3600.0
@@ -801,33 +813,36 @@ def main() -> int:
                 if warm_nnue_backup.with_suffix(".pt").exists():
                     shutil.copyfile(warm_nnue_backup.with_suffix(".pt"), champ_nnue_path.with_suffix(".pt"))
                 active_nnue = champ_nnue_path
-            write_status(run_dir, 1, "wave3_gen_train_nnue", "STAGE2_BEAT_ZZZ", 0)
-            nnue_ver = 2
-            trained_nn = train_phase_b_nnue(
-                run_dir, champ_genome_path, pool_dir, nnue_ver,
-                threads=args.threads, zzz_level=args.zzz_level,
-                prev_pt=warm_nnue_backup.with_suffix(".pt") if (warm_nnue_backup and warm_nnue_backup.with_suffix(".pt").exists()) else None,
-                gen_games=24, gen_eval_ms=args.eval_ms, gen_budget=60000, mirror_pct=25,
-                num_new_shards=max(1, args.wave2_shards),
-                gen_nnue_path=active_nnue,
-            )
-            if trained_nn is not None and trained_nn.exists():
-                if active_nnue is None:
-                    active_nnue = trained_nn
-                    shutil.copyfile(trained_nn, champ_nnue_path)
-                else:
-                    # Strict A/B gate even on initial warm-start retrain so degraded NNUE never replaces champ.nnue!
-                    m_old, _, _ = eval_dual_seed(champ_genome_path, args.confirm_games, args.heldout_seed, 55555, args.eval_ms, args.threads, args.zzz_level, nnue_path=active_nnue)
-                    m_new, _, _ = eval_dual_seed(champ_genome_path, args.confirm_games, args.heldout_seed, 55555, args.eval_ms, args.threads, args.zzz_level, nnue_path=trained_nn)
-                    f_old, f_new = compute_fitness(m_old), compute_fitness(m_new)
-                    if float(m_new.get("wr", 0.0)) > float(m_old.get("wr", 0.0)) + 1e-6 or (abs(float(m_new.get("wr", 0.0)) - float(m_old.get("wr", 0.0))) <= 1e-6 and f_new > f_old + 50.0):
+            nnue_ver = 3
+            if active_nnue is not None and args.wave2_shards <= 0:
+                print(f"[Phase B] Warm-starting directly with clean {active_nnue.name} (wave2_shards=0, skipping redundant init retrain).", flush=True)
+            else:
+                write_status(run_dir, 1, "wave3_gen_train_nnue", "STAGE2_BEAT_ZZZ", 0)
+                trained_nn = train_phase_b_nnue(
+                    run_dir, champ_genome_path, pool_dir, nnue_ver,
+                    threads=args.threads, zzz_level=args.zzz_level,
+                    prev_pt=warm_nnue_backup.with_suffix(".pt") if (warm_nnue_backup and warm_nnue_backup.with_suffix(".pt").exists()) else None,
+                    gen_games=24, gen_eval_ms=args.eval_ms, gen_budget=60000, mirror_pct=25,
+                    num_new_shards=max(1, args.wave2_shards),
+                    gen_nnue_path=active_nnue,
+                )
+                if trained_nn is not None and trained_nn.exists():
+                    if active_nnue is None:
+                        active_nnue = trained_nn
                         shutil.copyfile(trained_nn, champ_nnue_path)
-                        if trained_nn.with_suffix(".pt").exists():
-                            shutil.copyfile(trained_nn.with_suffix(".pt"), champ_nnue_path.with_suffix(".pt"))
-                        active_nnue = champ_nnue_path
-                        print(f"[Phase B Gate] Initial NNUE v{nnue_ver} PROMOTED ({m_old.get('wr',0)*100:.1f}% -> {m_new.get('wr',0)*100:.1f}%)", flush=True)
                     else:
-                        print(f"[Phase B Gate] Initial NNUE v{nnue_ver} REJECTED ({m_new.get('wr',0)*100:.1f}% vs champ {m_old.get('wr',0)*100:.1f}%) -> KEPT champ.nnue", flush=True)
+                        # Strict A/B gate even on initial warm-start retrain so degraded NNUE never replaces champ.nnue!
+                        m_old, _, _ = eval_dual_seed(champ_genome_path, args.confirm_games, args.heldout_seed, 55555, args.eval_ms, args.threads, args.zzz_level, nnue_path=active_nnue)
+                        m_new, _, _ = eval_dual_seed(champ_genome_path, args.confirm_games, args.heldout_seed, 55555, args.eval_ms, args.threads, args.zzz_level, nnue_path=trained_nn)
+                        f_old, f_new = compute_fitness(m_old), compute_fitness(m_new)
+                        if float(m_new.get("wr", 0.0)) > float(m_old.get("wr", 0.0)) + 1e-6 or (abs(float(m_new.get("wr", 0.0)) - float(m_old.get("wr", 0.0))) <= 1e-6 and f_new > f_old + 50.0):
+                            shutil.copyfile(trained_nn, champ_nnue_path)
+                            if trained_nn.with_suffix(".pt").exists():
+                                shutil.copyfile(trained_nn.with_suffix(".pt"), champ_nnue_path.with_suffix(".pt"))
+                            active_nnue = champ_nnue_path
+                            print(f"[Phase B Gate] Initial NNUE v{nnue_ver} PROMOTED ({m_old.get('wr',0)*100:.1f}% -> {m_new.get('wr',0)*100:.1f}%)", flush=True)
+                        else:
+                            print(f"[Phase B Gate] Initial NNUE v{nnue_ver} REJECTED ({m_new.get('wr',0)*100:.1f}% vs champ {m_old.get('wr',0)*100:.1f}%) -> KEPT champ.nnue", flush=True)
 
         write_status(run_dir, 1, f"baseline_{args.confirm_games}g", "STAGE2_BEAT_ZZZ", 0)
         print(f"\n=== [Wave-2 Closed-Loop Spiral] Unbiased Baseline ({args.confirm_games}g Dual-Seed @ {args.eval_ms}ms vs ZZZ L{args.zzz_level}, {args.threads}T, NNUE={active_nnue.name if active_nnue else '0NN'}) ===", flush=True)
@@ -954,11 +969,13 @@ def main() -> int:
                 save_state()
 
         gen_id = cma.gen + 1
-        # Rotate focused 13-16D coordinate block every 2 gens (eliminates 48D under-sampled white-noise!)
-        blocks = [BLOCK_TACTICAL_IDX, BLOCK_TERRAIN_IDX, BLOCK_SEARCH_IDX]
+        # Rotate focused 13-16D coordinate block every 2 gens (start on NNUE_FUSION first when warm-starting Phase B!)
         if phase == "PHASE_B_NNUE_COEVOLVE":
-            blocks.append(BLOCK_NNUE_IDX)
-        block_names = ["TACTICAL_B2B_T2_T3_CD", "TERRAIN_DOWNSTACK", "SEARCH_PW_HBTS", "NNUE_FUSION"]
+            blocks = [BLOCK_NNUE_IDX, BLOCK_TACTICAL_IDX, BLOCK_TERRAIN_IDX, BLOCK_SEARCH_IDX]
+            block_names = ["NNUE_FUSION", "TACTICAL_B2B_T2_T3_CD", "TERRAIN_DOWNSTACK", "SEARCH_PW_HBTS"]
+        else:
+            blocks = [BLOCK_TACTICAL_IDX, BLOCK_TERRAIN_IDX, BLOCK_SEARCH_IDX]
+            block_names = ["TACTICAL_B2B_T2_T3_CD", "TERRAIN_DOWNSTACK", "SEARCH_PW_HBTS"]
         b_idx = ((gen_id - 1) // 2) % len(blocks)
         target_active = blocks[b_idx]
         if cma.active_idx != target_active:
